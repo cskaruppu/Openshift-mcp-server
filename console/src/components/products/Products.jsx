@@ -101,7 +101,7 @@ export function Launcher({ user, products, theme, onToggleTheme, onOpen, onAdmin
             const tone = !ops ? "" : down ? "warn" : "ok";
             return (
               <section className="pl-card2 ops" aria-label={PRODUCTS.ops.name}>
-                <div className="pl-c-head"><span className="pl-logo">AO</span><div><h2>{PRODUCTS.ops.name}</h2><small>{PRODUCTS.ops.sub}</small></div></div>
+                <div className="pl-c-head"><span className="pl-logo">AO</span><div><h2>{PRODUCTS.ops.name}</h2><small>{PRODUCTS.ops.sub} · for IT operations and SRE</small></div><span className="pl-cat ops">Operations</span></div>
                 <p>Agents watch OpenShift, VMs and the cloud, find root causes, raise ServiceNow tickets and propose fixes you approve.</p>
                 <div className="pl-status">{ops ? <><i className={"pl-st " + tone} aria-hidden="true" /><span>
                   {`${ops.clusters} cluster${ops.clusters === 1 ? "" : "s"} · ${down ? `${down} not reachable` : "all reachable"}`}
@@ -118,7 +118,7 @@ export function Launcher({ user, products, theme, onToggleTheme, onOpen, onAdmin
             const tone = !ai || ai.off || ai.error ? "" : all ? "ok" : "warn";
             return (
               <section className="pl-card2 ai" aria-label={PRODUCTS.ai.name}>
-                <div className="pl-c-head"><span className="pl-logo">AI</span><div><h2>{PRODUCTS.ai.name}</h2><small>{PRODUCTS.ai.sub}</small></div></div>
+                <div className="pl-c-head"><span className="pl-logo">AI</span><div><h2>{PRODUCTS.ai.name}</h2><small>{PRODUCTS.ai.sub} · for AI platform teams</small></div><span className="pl-cat ai">AI infrastructure</span></div>
                 <p>Run open models on your own GPUs, with a private router and guardrails, and evidence of what stayed on-prem.</p>
                 <div className="pl-status">{!ai ? <Sk /> : ai.off ? <span>Switched off · turn it on in Settings → Private AI</span> : <><i className={"pl-st " + tone} aria-hidden="true" /><span>
                   {[ai.gpuClusters != null ? `${ai.gpuClusters} GPU cluster${ai.gpuClusters === 1 ? "" : "s"}` : null, ai.total ? (all ? "all models serving" : `${ai.total - ai.ready} model${ai.total - ai.ready === 1 ? "" : "s"} not ready`) : "no models connected"].filter(Boolean).join(" · ")}
