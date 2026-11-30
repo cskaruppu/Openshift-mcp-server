@@ -640,16 +640,23 @@ export async function handleDashboardAPI(pathname, req, res) {
       // ---- Cluster summary (top metrics) ----
       case "/api/cluster/summary": {
         const isOCP = getPlatform() === "openshift";
+        const _sumErr = [];
         const [clusterVersion, operators, nodes, namespaces, allPods] =
           await Promise.all([
             isOCP ? ocpGet("/apis/config.openshift.io/v1/clusterversions/version").catch(() => null) : Promise.resolve(null),
             isOCP ? ocpGet("/apis/config.openshift.io/v1/clusteroperators").catch(() => null) : Promise.resolve(null),
-            ocpGet("/api/v1/nodes"),
-            ocpGet("/api/v1/namespaces"),
-            ocpGet("/api/v1/pods").catch(() => ({ items: [] })),
+            // Each read on its own: one that fails (permission, timeout) no
+            // longer blanks the whole summary; the reason is returned instead.
+            ocpGet("/api/v1/nodes").catch((e) => { _sumErr.push(`nodes: ${String(e?.message || e).slice(0, 160)}`); return null; }),
+            ocpGet("/api/v1/namespaces").catch((e) => { _sumErr.push(`namespaces: ${String(e?.message || e).slice(0, 160)}`); return null; }),
+            ocpGet("/api/v1/pods").catch((e) => { _sumErr.push(`pods: ${String(e?.message || e).slice(0, 160)}`); return null; }),
           ]);
+        if (!nodes && !namespaces && !allPods) {
+          json(res, 502, { error: `The cluster API did not answer (${_sumErr.join("; ")})`, errors: _sumErr });
+          return;
+        }
 
-        const nodeList = nodes.items || [];
+        const nodeList = nodes?.items || [];
         const readyNodes = nodeList.filter((n) =>
           (n.status?.conditions || []).some(
             (c) => c.type === "Ready" && c.status === "True"
@@ -683,7 +690,7 @@ export async function handleDashboardAPI(pathname, req, res) {
           )
         );
 
-        const nsList = namespaces.items || [];
+        const nsList = namespaces?.items || [];
         const userNS = nsList.filter(
           (ns) =>
             !ns.metadata.name.startsWith("openshift-") &&
@@ -692,10 +699,11 @@ export async function handleDashboardAPI(pathname, req, res) {
             ns.metadata.name !== "openshift"
         );
 
-        const podItems = allPods.items || [];
+        const podItems = allPods?.items || [];
         const runningPods = podItems.filter((p) => p.status?.phase === "Running").length;
 
         json(res, 200, {
+          ...(_sumErr.length ? { errors: _sumErr } : {}),
           platform: getPlatform() || "kubernetes",
           isOpenShift: isOpenShiftFamily(getPlatform()),
           cluster: {

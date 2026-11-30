@@ -127,7 +127,15 @@ export function DashboardNext() {
   useEffect(() => () => store.set(visitKey, String(Date.now())), [visitKey]);
 
   const useQ = (path, ms) => useClusterQuery(path, { refetchInterval: ms });
-  const summary = useQ("/api/cluster/summary", REFRESH.VITALS).data;
+  const summaryQ = useQ("/api/cluster/summary", REFRESH.VITALS);
+  const summary = summaryQ.data;
+  // Why a figure is missing, said on the tile instead of a bare dash.
+  const sumWhy = summaryQ.error ? (() => {
+    const m = String(summaryQ.error.message || summaryQ.error);
+    const reason = m.match(/"error"\s*:\s*"([^"]+)"/)?.[1] || m.replace(/^\d{3}\s+[^:]*:?\s*/, "");
+    return `not available · ${reason.slice(0, 90)}`;
+  })() : null;
+  const partWhy = (k) => (summary?.errors || []).find((e) => e.startsWith(k)) ? `could not read ${k}` : null;
   const opsData = useQ("/api/cluster/operators", REFRESH.VITALS).data;
   const alertsData = useQ("/api/alerts", REFRESH.VITALS).data;
   const podsData = useQ("/api/pods/issues", REFRESH.VITALS).data;
@@ -195,13 +203,13 @@ export function DashboardNext() {
   const avail = ops.filter((o) => o.health === "available").length;
   const crit = alertsData?.summary?.critical || 0, warn = alertsData?.summary?.warning || 0;
   const tiles = [
-    { k: "health", label: "Health", value: health ? health[0].toUpperCase() + health.slice(1) : "—", sub: summary?.cluster?.version ? `OpenShift ${summary.cluster.version}` : "cluster status",
+    { k: "health", label: "Health", value: health ? health[0].toUpperCase() + health.slice(1) : "—", sub: summary?.cluster?.version ? `OpenShift ${summary.cluster.version}` : sumWhy || "cluster status",
       tone: health === "healthy" ? "ok" : health ? "warn" : "", node: <ClusterHealthWidget /> },
-    { k: "nodes", label: "Nodes", value: nodes?.total ? `${nodes.ready} / ${nodes.total}` : "—", sub: nodes ? `${nodes.totalCPU || 0} CPU · ${nodes.totalMemGi || 0} Gi` : "ready",
+    { k: "nodes", label: "Nodes", value: nodes?.total ? `${nodes.ready} / ${nodes.total}` : "—", sub: partWhy("nodes") || (nodes?.total ? `${nodes.totalCPU || 0} CPU · ${nodes.totalMemGi || 0} Gi` : sumWhy || "ready"),
       tone: nodes?.total && nodes.ready === nodes.total ? "ok" : nodes?.total ? "warn" : "", node: <NodesWidget /> },
-    { k: "pods", label: "Pods", value: podsSum?.total ? num(podsSum.running) : "—", sub: podsSum?.total ? `running of ${num(podsSum.total)}` : "running",
+    { k: "pods", label: "Pods", value: podsSum?.total ? num(podsSum.running) : "—", sub: partWhy("pods") || (podsSum?.total ? `running of ${num(podsSum.total)}` : sumWhy || "running"),
       tone: podsSum?.total && podsSum.running === podsSum.total ? "ok" : podsSum?.total ? "warn" : "", node: <PodsWidget /> },
-    { k: "ns", label: summary?.isOpenShift ? "Projects" : "Namespaces", value: ns ? num(ns.user) : "—", sub: ns ? `${num(ns.system)} system` : "user", tone: "", node: <NamespacesWidget /> },
+    { k: "ns", label: summary?.isOpenShift ? "Projects" : "Namespaces", value: ns?.total ? num(ns.user) : "—", sub: partWhy("namespaces") || (ns?.total ? `${num(ns.system)} system` : sumWhy || "user"), tone: "", node: <NamespacesWidget /> },
     { k: "ops", label: "Operators", value: ops.length ? `${avail} / ${ops.length}` : "—", sub: ops.length ? (degraded.length ? `${degraded.length} degraded` : "all available") : "not OpenShift",
       tone: ops.length ? (degraded.length ? "warn" : "ok") : "", node: <ClusterOperatorsWidget /> },
     { k: "alerts", label: "Alerts", value: alertsData ? num(alerts.length) : "—", sub: `${crit} critical · ${warn} warning`, tone: crit ? "crit" : alerts.length ? "warn" : alertsData ? "ok" : "", node: <ActiveAlertsWidget /> },
