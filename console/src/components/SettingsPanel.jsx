@@ -685,6 +685,21 @@ function VCenterSection() {
   );
 }
 
+/** The MCP endpoint other AI clients connect to (moved here from the launcher). */
+function McpEndpointSection() {
+  const url = `${window.location.origin}/sse`;
+  return (
+    <div className="settings-section" style={{ border: "1px solid var(--border)", borderRadius: 12, padding: 14, marginBottom: 14 }}>
+      <div style={{ fontWeight: 700, marginBottom: 4 }}>MCP endpoint</div>
+      <div style={{ fontSize: 12.5, color: "var(--text2)", marginBottom: 8 }}>Connect your own copilots and MCP clients (Claude, Copilot, ServiceNow agents) to every capability of the platform. Requests use the same sign-in and roles as the console.</div>
+      <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+        <code style={{ flex: 1, fontFamily: "var(--tcs-font-mono)", fontSize: 12.5, padding: "6px 10px", borderRadius: 8, background: "color-mix(in srgb, var(--text2) 10%, transparent)", wordBreak: "break-all" }}>{url}</code>
+        <button className="btn btn-secondary" onClick={() => navigator.clipboard?.writeText(url)}>Copy</button>
+      </div>
+    </div>
+  );
+}
+
 function IntegrationsTab() {
   const [integrations, setIntegrations] = useState(() => {
     const init = {};
@@ -760,6 +775,9 @@ function IntegrationsTab() {
 
       {/* vCenter — read-only, for tags and performance history */}
       <VCenterSection />
+
+      {/* MCP endpoint — for customers' own copilots and MCP clients */}
+      <McpEndpointSection />
 
       {INTEGRATION_DEFS.map((def) => {
         const integ = integrations[def.key];

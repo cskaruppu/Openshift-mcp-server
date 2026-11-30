@@ -2736,9 +2736,10 @@ async function startSSE() {
     })().finally(() => { _summary.running = null; });
     return _summary.running;
   };
-  const launcherSummary = async () => {
-    if (!_summary.at) await within(refreshSummary(), 6000, null);        // first ever read: wait a little
-    else if (Date.now() - _summary.at > 30_000) refreshSummary();        // stale: refresh behind the scenes
+  const launcherSummary = async ({ fresh = false } = {}) => {
+    if (fresh) await within(refreshSummary(), 15000, null);              // the Refresh button
+    else if (!_summary.at) await within(refreshSummary(), 6000, null);   // first ever read: wait a little
+    if (!fresh && _summary.at && Date.now() - _summary.at > 30_000) refreshSummary();   // stale: refresh behind the scenes
     const agents = [..._connectedAgents.values()];
     return {
       at: _summary.at ? new Date(_summary.at).toISOString() : null, ops: _summary.ops, ai: _summary.ai,
@@ -9600,7 +9601,7 @@ spec:
     // background every 30 s) so the launcher shows them instantly after login
     // instead of waiting on live cluster and GPU reads.
     if (req.method === "GET" && url.pathname === "/api/products/summary") {
-      return sendJson(res, 200, await launcherSummary());
+      return sendJson(res, 200, await launcherSummary({ fresh: url.searchParams.get("refresh") === "true" }));
     }
     if (req.method === "GET" && url.pathname === "/api/products") {
       let aiOn = null;
