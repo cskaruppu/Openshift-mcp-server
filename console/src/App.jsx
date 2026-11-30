@@ -5,7 +5,7 @@ import { LoginOverlay } from "./components/LoginOverlay";
 import { SettingsPanel } from "./components/SettingsPanel";
 import { AutomationHub } from "./components/AutomationHub";
 import { CommandCenter } from "./components/commandcenter/CommandCenter";
-import { Launcher, ProductSwitcher, ProductMark, useProducts, getDefaultProduct, PRODUCTS } from "./components/products/Products";
+import { Launcher, ProductSwitcher, ProductMark, ProductShortcut, useProducts, getDefaultProduct, PRODUCTS } from "./components/products/Products";
 import { UserManagementPanel } from "./components/UserManagementPanel";
 import { AgentRegistryModal } from "./components/AgentRegistryModal";
 import { ToastStack } from "./components/ToastStack";
@@ -231,7 +231,7 @@ export default function App() {
       )}
       {authenticated && product === "ops" && inClusterPicker && (
         <ClusterPickerView
-          productSwitcher={<ProductSwitcher current="ops" products={products} onSwitch={switchProduct} onAdmin={openAdmin} />}
+          productSwitcher={<><ProductShortcut to="ai" products={products} onSwitch={switchProduct} /><ProductSwitcher current="ops" products={products} onSwitch={switchProduct} onAdmin={openAdmin} /></>}
           onSelectCluster={handleSelectCluster}
           onLogout={handleLogout}
           onOpenSettings={() => setSettingsOpen(true)}
@@ -303,6 +303,7 @@ export default function App() {
               <button className="icon-btn" onClick={() => setKbdOpen(true)} title="Keyboard shortcuts (Ctrl+/)">
                 &#x2328;
               </button>
+              <ProductShortcut to="ai" products={products} onSwitch={switchProduct} />
               <ProductSwitcher current="ops" products={products} onSwitch={switchProduct} onAdmin={openAdmin} />
               {user && user.name !== "anonymous" && (
                 <>

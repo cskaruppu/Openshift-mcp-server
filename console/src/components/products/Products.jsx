@@ -214,3 +214,13 @@ export function Launcher({ user, products, theme, onToggleTheme, onOpen, onAdmin
     </div>
   );
 }
+
+/** One-click jump to the other product, next to the switcher. Shown only when both products are on. */
+export function ProductShortcut({ to, products, onSwitch }) {
+  if (!products?.ops || !products?.ai || !PRODUCTS[to]) return null;
+  return (
+    <button className={"ps-short " + to} onClick={() => onSwitch(to)} title={`Go to ${PRODUCTS[to].name} (${PRODUCTS[to].sub})`}>
+      <span className="ps-dot" aria-hidden="true" />{PRODUCTS[to].name}<span aria-hidden="true">↗</span>
+    </button>
+  );
+}
