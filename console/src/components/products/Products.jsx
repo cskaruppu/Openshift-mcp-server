@@ -98,13 +98,13 @@ export function Launcher({ user, products, theme, onToggleTheme, onOpen, onAdmin
         <div className={"pl-prods" + (products.ops && products.ai ? "" : " one")}>
           {products.ops && (() => {
             const down = ops ? ops.clusters - ops.healthy : 0;
-            const tone = !ops ? "" : down ? "warn" : ops.awaiting ? "info" : "ok";
+            const tone = !ops ? "" : down ? "warn" : "ok";
             return (
               <section className="pl-card2 ops" aria-label={PRODUCTS.ops.name}>
                 <div className="pl-c-head"><span className="pl-logo">AO</span><div><h2>{PRODUCTS.ops.name}</h2><small>{PRODUCTS.ops.sub}</small></div></div>
                 <p>Agents watch OpenShift, VMs and the cloud, find root causes, raise ServiceNow tickets and propose fixes you approve.</p>
                 <div className="pl-status">{ops ? <><i className={"pl-st " + tone} aria-hidden="true" /><span>
-                  {[`${ops.clusters} cluster${ops.clusters === 1 ? "" : "s"}${down ? ` · ${down} not reachable` : ""}`, ops.incidents != null ? `${ops.incidents} active incident${ops.incidents === 1 ? "" : "s"}` : null, ops.awaiting ? `${ops.awaiting} awaiting approval` : null].filter(Boolean).join(" · ")}
+                  {`${ops.clusters} cluster${ops.clusters === 1 ? "" : "s"} · ${down ? `${down} not reachable` : "all reachable"}`}
                 </span></> : <Sk />}</div>
                 <div className="pl-c-foot">
                   <button className="pl-open" onClick={() => onOpen("ops")}>Open</button>
@@ -121,7 +121,7 @@ export function Launcher({ user, products, theme, onToggleTheme, onOpen, onAdmin
                 <div className="pl-c-head"><span className="pl-logo">AI</span><div><h2>{PRODUCTS.ai.name}</h2><small>{PRODUCTS.ai.sub}</small></div></div>
                 <p>Run open models on your own GPUs, with a private router and guardrails, and evidence of what stayed on-prem.</p>
                 <div className="pl-status">{!ai ? <Sk /> : ai.off ? <span>Switched off · turn it on in Settings → Private AI</span> : <><i className={"pl-st " + tone} aria-hidden="true" /><span>
-                  {[ai.gpuClusters != null ? `${ai.gpuClusters} GPU cluster${ai.gpuClusters === 1 ? "" : "s"}` : null, ai.total ? `${ai.ready} of ${ai.total} models serving` : null, ai.onPrem != null ? `${ai.onPrem}% answered on-prem` : null].filter(Boolean).join(" · ")}
+                  {[ai.gpuClusters != null ? `${ai.gpuClusters} GPU cluster${ai.gpuClusters === 1 ? "" : "s"}` : null, ai.total ? (all ? "all models serving" : `${ai.total - ai.ready} model${ai.total - ai.ready === 1 ? "" : "s"} not ready`) : "no models connected"].filter(Boolean).join(" · ")}
                 </span></>}</div>
                 <div className="pl-c-foot">
                   <button className="pl-open" onClick={() => onOpen("ai")}>Open</button>
