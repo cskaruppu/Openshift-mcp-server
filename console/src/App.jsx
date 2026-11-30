@@ -5,7 +5,7 @@ import { LoginOverlay } from "./components/LoginOverlay";
 import { SettingsPanel } from "./components/SettingsPanel";
 import { AutomationHub } from "./components/AutomationHub";
 import { CommandCenter } from "./components/commandcenter/CommandCenter";
-import { Launcher, ProductSwitcher, ProductMark, ProductShortcut, useProducts, getDefaultProduct, PRODUCTS } from "./components/products/Products";
+import { Launcher, ProductSwitcher, LockName, useProducts, getDefaultProduct } from "./components/products/Products";
 import { UserManagementPanel } from "./components/UserManagementPanel";
 import { AgentRegistryModal } from "./components/AgentRegistryModal";
 import { ToastStack } from "./components/ToastStack";
@@ -201,15 +201,17 @@ export default function App() {
       )}
       {authenticated && product === "ai" && (
         <div className="app pf-app ai">
-          <header className="app-header pf-head ai">
+          <header className="app-header">
             <div className="header-left">
+              <button className="back-pill" onClick={() => setProduct("launcher")} title="Back to all products" aria-label="Back to all products">
+                <svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round"><path d="M8 1L3 6l5 5"/></svg>
+              </button>
               <div className="tcs-lock">
                 <img className="tcs-lock-logo" src="/brand/tcs-logo-white.png" alt="Tata Consultancy Services" width="1000" height="238" />
                 <span className="tcs-lock-rule" aria-hidden="true" />
-                <ProductMark product="ai" />
+                <LockName product="ai" />
               </div>
             </div>
-            <span className="pf-sub">{PRODUCTS.ai.sub}</span>
             <div className="header-actions">
               <button className="icon-btn" onClick={toggleTheme} title="Toggle theme" dangerouslySetInnerHTML={{ __html: theme === "light" ? "&#x2600;" : "&#x263E;" }} />
               <ProductSwitcher current="ai" products={products} onSwitch={switchProduct} onAdmin={openAdmin} />
@@ -231,7 +233,8 @@ export default function App() {
       )}
       {authenticated && product === "ops" && inClusterPicker && (
         <ClusterPickerView
-          productSwitcher={<><ProductShortcut to="ai" products={products} onSwitch={switchProduct} /><ProductSwitcher current="ops" products={products} onSwitch={switchProduct} onAdmin={openAdmin} /></>}
+          productSwitcher={<ProductSwitcher current="ops" products={products} onSwitch={switchProduct} onAdmin={openAdmin} />}
+          onBack={products.ops && products.ai ? () => setProduct("launcher") : null}
           onSelectCluster={handleSelectCluster}
           onLogout={handleLogout}
           onOpenSettings={() => setSettingsOpen(true)}
@@ -241,7 +244,7 @@ export default function App() {
         />
       )}
       {authenticated && product === "ops" && !inClusterPicker && (
-        <div className="app pf-app ops">
+        <div className="app">
           <header className="app-header">
             <div className="header-left">
               <button className="back-pill" onClick={handleBackToPicker} title="Back to cluster selection">
@@ -257,7 +260,7 @@ export default function App() {
                 <img className="tcs-lock-logo" src="/brand/tcs-logo-white.png"
                      alt="Tata Consultancy Services" width="1000" height="238" />
                 <span className="tcs-lock-rule" aria-hidden="true" />
-                <ProductMark product="ops" />
+                <LockName product="ops" />
               </div>
             </div>
             <nav className="nav-tabs">
@@ -303,7 +306,6 @@ export default function App() {
               <button className="icon-btn" onClick={() => setKbdOpen(true)} title="Keyboard shortcuts (Ctrl+/)">
                 &#x2328;
               </button>
-              <ProductShortcut to="ai" products={products} onSwitch={switchProduct} />
               <ProductSwitcher current="ops" products={products} onSwitch={switchProduct} onAdmin={openAdmin} />
               {user && user.name !== "anonymous" && (
                 <>

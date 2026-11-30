@@ -56,3 +56,12 @@ test("an open incident is found again after a restart, so it is not raised twice
   assert.equal(f.incident_id, "INC-20");
   assert.equal(await IM.findOpenIncident({ title: "Agent y canary failed", declaredBy: "someone-else" }), null);
 });
+
+test("time to resolve leaves out records the clean-up closed", async () => {
+  const resolvedRow = (id, mins) => ({ ...row(id, "real", { d: 1, src: "admin" }), status: "resolved", resolved_at: new Date(Date.now() - 1 * day + mins * 60000).toISOString() });
+  IM._seedIncidentsForTest([resolvedRow("INC-30", 10), resolvedRow("INC-31", 20), row("INC-32", "ancient", { d: 25, src: "admin" })]);
+  await IM.runCleanup({ olderThanDays: 7 });
+  const st = await IM.getIncidentStats({ days: 30 });
+  assert.equal(Math.round(st.avgMTTR), 15);
+  assert.equal((await IM.getIncident("INC-32")).resolved_at ?? null, null, "a closed-by-clean-up record is not marked resolved");
+});

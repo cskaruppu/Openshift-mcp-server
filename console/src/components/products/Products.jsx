@@ -72,76 +72,66 @@ export function ProductSwitcher({ current, products, onSwitch, onAdmin, tone = "
   );
 }
 
-/** The product name in a header, after the TCS lockup. */
-export function ProductMark({ product }) {
+/** The header title: always the platform name, with the product as a small second line. */
+export function LockName({ product = null }) {
   const p = PRODUCTS[product];
-  if (!p) return null;
-  return <span className={"ps-mark " + product}><span className="ps-dot" aria-hidden="true" />{p.name}</span>;
+  return (
+    <span className="pl-nm">
+      <span className="tcs-lock-name">{PLATFORM_NAME}</span>
+      {p && <span className={"pl-line " + product}><i aria-hidden="true" />{p.name}</span>}
+    </span>
+  );
 }
 
 const fmt = (n) => (n == null ? "—" : Number(n).toLocaleString());
 
-/** After login: choose where to work. */
+/** After login: choose where to work. Figures come from the hub's ready summary. */
 export function Launcher({ user, products, theme, onToggleTheme, onOpen, onAdmin, onClusters, onLogout }) {
   const [def, setDef] = useState(getDefaultProduct());
-  const [ops, setOps] = useState(null);
-  const [ai, setAi] = useState(null);
-  const [plat, setPlat] = useState(null);
+  const [sum, setSum] = useState(() => { try { return JSON.parse(sessionStorage.getItem("tcs-launch-sum") || "null"); } catch { return null; } });
+  const [now, setNow] = useState(Date.now());
   useEffect(() => {
     let live = true;
-    const set = (fn) => (v) => { if (live) fn(v); };
-    if (products.ops) {
-      Promise.allSettled([getJson("/api/intelligence/incident-sessions"), getJson("/api/intelligence/detected-incidents"), getJson("/api/incidents/stats?days=30")]).then(([s, d, st]) => {
-        const sessions = s.value?.sessions || [];
-        const awaiting = sessions.filter((x) => x.state === "awaiting_approval");
-        set(setOps)({
-          awaiting: s.status === "fulfilled" ? awaiting.length : null, top: awaiting[0]?.title || null,
-          incidents: d.status === "fulfilled" ? (d.value?.incidents || []).length : null,
-          mttr: st.value?.avgMTTR != null ? `${Math.round(st.value.avgMTTR)} min` : null,
-        });
-      });
-    }
-    if (products.ai) {
-      getJson("/api/command-center").then((d) => {
-        if (!d.enabled) return set(setAi)({ off: true });
-        const mods = [...(d.act1?.models || []), ...(d.act1?.embed ? [d.act1.embed] : [])];
-        const t = d.act1?.traffic || {};
-        set(setAi)({
-          ready: mods.filter((m) => m.health?.ok).length, total: mods.length,
-          gpu: d.scorecard?.gpuAvgUtil, onPrem: t.total ? Math.round(((t.onPrem ?? t.total) / t.total) * 100) : null,
-          tokens: d.scorecard?.tokens, saved: d.scorecard?.costAvoided,
-        });
-      }).catch(() => set(setAi)({ error: true }));
-    }
-    getJson("/api/agent/status").then((a) => set(setPlat)({ clusters: 1 + (Array.isArray(a.agents) ? a.agents.length : 0) })).catch(() => {});
-    return () => { live = false; };
-  }, [products.ops, products.ai]);
+    const read = () => getJson("/api/products/summary").then((j) => { if (!live) return; setSum(j); try { sessionStorage.setItem("tcs-launch-sum", JSON.stringify(j)); } catch { /* private window */ } }).catch(() => {});
+    read();
+    const t = setInterval(read, 30_000), c = setInterval(() => setNow(Date.now()), 5_000);
+    return () => { live = false; clearInterval(t); clearInterval(c); };
+  }, []);
+  const ops = sum?.ops ? { awaiting: sum.ops.awaiting ?? null, top: sum.ops.top || null, incidents: sum.ops.incidents ?? null, mttr: sum.ops.mttrMin != null ? `${sum.ops.mttrMin} min` : null } : null;
+  const ai = sum?.ai || null;
+  const plat = sum?.platform || null;
+  const age = sum?.at ? Math.max(0, Math.round((now - Date.parse(sum.at)) / 1000)) : null;
 
   const hour = new Date().getHours();
   const hello = hour < 12 ? "Good morning" : hour < 17 ? "Good afternoon" : "Good evening";
   const toggleDef = (p) => { const v = def === p ? null : p; setDefaultProduct(v); setDef(v); showToast(v ? `${PRODUCTS[p].name} opens by default` : "The launcher opens after login", "ok"); };
   const mcpUrl = `${window.location.origin}${products.mcp?.sse || "/sse"}`;
   const name = user && user.name !== "anonymous" ? user.display_name || user.name : null;
+  const Sk = () => <span className="pl-sk" aria-hidden="true" />;
 
   return (
-    <div className="pl-page">
-      <header className="pl-head">
-        <div className="tcs-lock">
+    <div className="cluster-picker pl-page">
+      <div className="cp-header">
+        <div className="cp-brand tcs-lock">
           <img className="tcs-lock-logo" src="/brand/tcs-logo-white.png" alt="Tata Consultancy Services" width="1000" height="238" />
           <span className="tcs-lock-rule" aria-hidden="true" />
-          <span className="tcs-lock-name">{PLATFORM_NAME}</span>
+          <LockName />
         </div>
-        <div className="pl-head-r">
-          {plat && <span className="pl-ws">{plat.clusters} cluster{plat.clusters === 1 ? "" : "s"} connected</span>}
-          <button className="pl-ic" onClick={onToggleTheme} title="Toggle theme" dangerouslySetInnerHTML={{ __html: theme === "light" ? "&#x2600;" : "&#x263E;" }} />
-          <ProductSwitcher current="launcher" products={products} onSwitch={(p) => (p === "launcher" ? null : onOpen(p))} onAdmin={onAdmin} />
-          {name && <><span className="pl-user">{name}</span><button className="pl-out" onClick={onLogout}>Sign out</button></>}
+        <div className="cp-user">
+          <div className="cp-header-actions">
+            <button className="cp-icon-btn" onClick={onToggleTheme} title="Toggle theme"><span dangerouslySetInnerHTML={{ __html: theme === "light" ? "&#x2600;" : "&#x263E;" }} /></button>
+            <ProductSwitcher current="launcher" products={products} onSwitch={(p) => (p === "launcher" ? null : onOpen(p))} onAdmin={onAdmin} />
+          </div>
+          {name && <><span className="cp-user-label">{name}</span><button className="cp-logout-btn" onClick={onLogout}>Sign Out</button></>}
         </div>
-      </header>
+      </div>
 
       <main className="pl-main">
         <h1>{hello}{name ? `, ${name}` : ""}</h1>
-        <p className="pl-sub">Choose where to work. You can switch at any time from the grid icon at the top right.</p>
+        <div className="pl-subrow">
+          <p className="pl-sub">Choose where to work. Switch any time from the grid icon at the top right.</p>
+          {age != null && <span className="pl-fresh"><i aria-hidden="true" />Updated {age < 60 ? `${age} s` : `${Math.round(age / 60)} min`} ago</span>}
+        </div>
 
         <div className={"pl-prods" + (products.ops && products.ai ? "" : " one")}>
           {products.ops && (
@@ -151,13 +141,13 @@ export function Launcher({ user, products, theme, onToggleTheme, onOpen, onAdmin
                 <p>Agents watch OpenShift, VMs and the cloud, find root causes, raise ServiceNow tickets and propose fixes you approve. Rehearse changes on Ops Twin, and govern who can access which cluster.</p>
               </div>
               <div className="pl-kpis">
-                <div className={ops?.awaiting ? "w" : ""}><b>{fmt(ops?.awaiting)}</b><span>needs your approval</span></div>
-                <div><b>{fmt(ops?.incidents)}</b><span>active incidents</span></div>
-                <div className="g"><b>{ops?.mttr || "—"}</b><span>mean time to resolve</span></div>
+                <div className={ops?.awaiting ? "w" : ""}>{ops ? <b>{fmt(ops.awaiting)}</b> : <Sk />}<span>need{ops?.awaiting === 1 ? "s" : ""} your approval</span></div>
+                <div>{ops ? <b>{fmt(ops.incidents)}</b> : <Sk />}<span>active incidents</span></div>
+                <div className="g">{ops ? <b>{ops.mttr || "—"}</b> : <Sk />}<span>mean time to resolve · 30 days</span></div>
               </div>
               <div className="pl-body">
                 {ops?.top ? <div className="pl-att"><b>{ops.awaiting}</b><span><b>{ops.top}</b> · fix ready to approve</span></div>
-                  : ops ? <div className="pl-att ok"><b>✓</b><span>Nothing is waiting for you</span></div> : <div className="pl-att idle">Reading the hub…</div>}
+                  : ops ? <div className="pl-att ok"><b>✓</b><span>Nothing is waiting for you</span></div> : <div className="pl-att idle"><Sk /></div>}
                 <div className="pl-lbl">Inside</div>
                 <div className="pl-mods">{["Dashboard", "AI Chat", "AI Operations", "Audit", "Ops Twin", "User & Access", "VM Migration", "ServiceNow", "Modernisation", "VM Security"].map((m) => <span key={m}>{m}</span>)}</div>
                 <div className="pl-foot">
@@ -174,15 +164,15 @@ export function Launcher({ user, products, theme, onToggleTheme, onOpen, onAdmin
                 <p>Run open models on your own GPUs: model catalogue and deployment, GPU sharing, a private router with guardrails, and usage, cost and evidence of what stayed on-prem.</p>
               </div>
               <div className="pl-kpis">
-                <div className={ai && ai.total && ai.ready === ai.total ? "g" : ""}><b>{ai?.total ? `${ai.ready} / ${ai.total}` : "—"}</b><span>models serving</span></div>
-                <div><b>{ai?.gpu != null ? `${Math.round(ai.gpu)}%` : "—"}</b><span>GPU utilisation</span></div>
-                <div className="g"><b>{ai?.onPrem != null ? `${ai.onPrem}%` : "—"}</b><span>answers kept on-prem</span></div>
+                <div className={ai && ai.total && ai.ready === ai.total ? "g" : ""}>{ai ? <b>{ai.total ? `${ai.ready} / ${ai.total}` : "—"}</b> : <Sk />}<span>models serving</span></div>
+                <div>{ai ? <b>{ai.gpu != null ? `${Math.round(ai.gpu)}%` : "—"}</b> : <Sk />}<span>GPU utilisation</span></div>
+                <div className="g">{ai ? <b>{ai.onPrem != null ? `${ai.onPrem}%` : "—"}</b> : <Sk />}<span>answers kept on-prem</span></div>
               </div>
               <div className="pl-body">
                 {ai?.off ? <div className="pl-att idle">Switched off. An admin turns it on in Administration → Settings → Private AI.</div>
                   : ai?.error ? <div className="pl-att idle">Could not read the Private AI Factory.</div>
                     : ai ? <div className={"pl-att" + (ai.total && ai.ready === ai.total ? " ok" : "")}><b>{ai.total && ai.ready === ai.total ? "✓" : "!"}</b><span><b>{ai.total && ai.ready === ai.total ? "All models healthy" : `${ai.total - ai.ready} model${ai.total - ai.ready === 1 ? "" : "s"} not ready`}</b>{ai.tokens ? ` · ${fmt(ai.tokens)} tokens this session` : ""}{ai.saved ? ` · $${fmt(ai.saved)} cloud cost avoided` : ""}</span></div>
-                      : <div className="pl-att idle">Reading the GPU cluster…</div>}
+                      : <div className="pl-att idle"><Sk /></div>}
                 <div className="pl-lbl">Inside</div>
                 <div className="pl-mods">{["Overview", "Models", "GPU infrastructure", "Usage & cost", "AI governance", "Demo centre"].map((m) => <span key={m}>{m}</span>)}</div>
                 <div className="pl-foot">
@@ -204,10 +194,10 @@ export function Launcher({ user, products, theme, onToggleTheme, onOpen, onAdmin
 
         <div className="pl-sec"><h3>Platform</h3><span>shared by both products</span></div>
         <div className="pl-plat">
-          <button className="pl-pl" onClick={onClusters}><span className="pl-pic">⎈</span><span><b>Clusters</b><small>Hub, spokes and GPU clusters; agents and connections</small></span></button>
-          <div className="pl-pl"><span className="pl-pic">⇆</span><span><b>Integrations</b><small>ServiceNow, Teams, e-mail, Prometheus, and the <b>MCP endpoint</b> for your own copilots:</small>
+          <button className="pl-pl" onClick={onClusters}><span className="pl-pic">⎈</span><span><b>Clusters</b><small>Hub, spokes and GPU clusters; agents and connections</small>{plat && <span className="pl-chips"><em>{plat.clusters} connected</em></span>}</span></button>
+          <div className="pl-pl"><span className="pl-pic">⇆</span><span><b>Integrations</b><small>ServiceNow, Teams, e-mail, Prometheus, and the <b>MCP endpoint</b> for your own copilots:</small>{plat && <span className="pl-chips"><em className={plat.servicenow ? "" : "off"}>{plat.servicenow ? "ServiceNow connected" : "ServiceNow not set up"}</em></span>}
             <code className="pl-mcp">{mcpUrl}<button onClick={() => navigator.clipboard?.writeText(mcpUrl).then(() => showToast("MCP endpoint copied", "ok"))} title="Copy">Copy</button></code></span></div>
-          <button className="pl-pl" onClick={onAdmin}><span className="pl-pic">⚙</span><span><b>Settings &amp; licences</b><small>Sign-in, products enabled, Private AI, theme and branding</small></span></button>
+          <button className="pl-pl" onClick={onAdmin}><span className="pl-pic">⚙</span><span><b>Settings &amp; licences</b><small>Sign-in, products enabled, Private AI, theme and branding</small>{plat && <span className="pl-chips"><em>{plat.products} product{plat.products === 1 ? "" : "s"} licensed</em></span>}</span></button>
         </div>
       </main>
       <footer className="app-footer">Powered by <strong>TCS</strong> · &copy; {new Date().getFullYear()} Tata Consultancy Services. All rights reserved.</footer>
@@ -215,12 +205,3 @@ export function Launcher({ user, products, theme, onToggleTheme, onOpen, onAdmin
   );
 }
 
-/** One-click jump to the other product, next to the switcher. Shown only when both products are on. */
-export function ProductShortcut({ to, products, onSwitch }) {
-  if (!products?.ops || !products?.ai || !PRODUCTS[to]) return null;
-  return (
-    <button className={"ps-short " + to} onClick={() => onSwitch(to)} title={`Go to ${PRODUCTS[to].name} (${PRODUCTS[to].sub})`}>
-      <span className="ps-dot" aria-hidden="true" />{PRODUCTS[to].name}<span aria-hidden="true">↗</span>
-    </button>
-  );
-}

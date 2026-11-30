@@ -388,8 +388,11 @@ export async function getIncidentStats({ days = 30, cluster } = {}) {
         cParams
       ),
       dbQuery(
+        // Records closed by the register clean-up were never resolved: they would
+        // turn "time to resolve" into "age of the backlog", so they are left out.
         `SELECT AVG(EXTRACT(EPOCH FROM (resolved_at - created_at)) / 60.0) AS mttr
-         FROM incidents WHERE resolved_at IS NOT NULL AND created_at >= $1${cWhere}`,
+         FROM incidents WHERE resolved_at IS NOT NULL AND created_at >= $1${cWhere}
+           AND COALESCE(resolution_note, '') NOT LIKE 'Closed by register clean-up%'`,
         cParams
       ),
       dbQuery(`SELECT COUNT(*)::int AS count FROM incidents WHERE created_at >= $1${cWhere}`, weekParams),
@@ -423,7 +426,7 @@ export async function getIncidentStats({ days = 30, cluster } = {}) {
       .sort((a, b) => b.count - a.count);
   };
 
-  const resolved = recent.filter((e) => e.resolved_at);
+  const resolved = recent.filter((e) => e.resolved_at && !String(e.resolution_note || "").startsWith("Closed by register clean-up"));
   let avgMTTR = null;
   if (resolved.length > 0) {
     const totalMins = resolved.reduce(
@@ -644,7 +647,7 @@ export async function runCleanup({ olderThanDays = 7, duplicates = true, cluster
         const event = { ts: now, actor, action: "closed", note };
         const res = await dbQuery(
           `UPDATE incidents
-              SET status = 'closed', updated_at = $1, resolved_at = COALESCE(resolved_at, $1),
+              SET status = 'closed', updated_at = $1,
                   resolution_note = COALESCE(resolution_note, $2), timeline = timeline || $3::jsonb
             WHERE incident_id = ANY($4) AND status = ANY($5)`,
           [now, note, JSON.stringify([event]), ids, OPEN_STATUSES]
@@ -656,7 +659,7 @@ export async function runCleanup({ olderThanDays = 7, duplicates = true, cluster
     for (const c of plan.close) {
       const e = _ring.find((x) => x.incident_id === c.id);
       if (!e || !OPEN_STATUSES.includes(e.status)) continue;
-      Object.assign(e, { status: "closed", updated_at: now, resolved_at: e.resolved_at || now, resolution_note: e.resolution_note || noteOf(c) });
+      Object.assign(e, { status: "closed", updated_at: now, resolution_note: e.resolution_note || noteOf(c) });
       e.timeline = [...(e.timeline || []), { ts: now, actor, action: "closed", note: noteOf(c) }];
       closed++;
     }

@@ -921,7 +921,7 @@ function ConnectClusterModal({ open, onClose, onConnected, editCluster }) {
 
 
 // ─── Main View ──────────────────────────────────────────────────────────
-export function ClusterPickerView({ onSelectCluster, onLogout, onOpenSettings, onOpenAgentRegistry, onOpenUserMgmt, onOpenAutomation, productSwitcher = null }) {
+export function ClusterPickerView({ onSelectCluster, onLogout, onOpenSettings, onOpenAgentRegistry, onOpenUserMgmt, onOpenAutomation, productSwitcher = null, onBack = null }) {
   const { enabled: ccEnabled } = useCommandCenterEnabled();
   const user = useAuthStore((s) => s.user);
   const theme = useThemeStore((s) => s.theme);
@@ -996,11 +996,18 @@ export function ClusterPickerView({ onSelectCluster, onLogout, onOpenSettings, o
             replaces a rainbow-striped circle that existed only here, and the
             "Enterprise Intelligence Platform" strapline that was retired on
             the login. */}
+        {onBack && (
+          <button className="back-pill cp-back" onClick={onBack} title="Back to all products" aria-label="Back to all products">
+            <svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round"><path d="M8 1L3 6l5 5"/></svg>
+          </button>
+        )}
         <div className="cp-brand tcs-lock">
           <img className="tcs-lock-logo" src="/brand/tcs-logo-white.png"
                alt="Tata Consultancy Services" width="1000" height="238" />
           <span className="tcs-lock-rule" aria-hidden="true" />
-          {productSwitcher ? <span className="ps-mark ops"><span className="ps-dot" aria-hidden="true" />Agentic Operations</span> : <span className="tcs-lock-name">TCS Agentic AI for Hybrid Infrastructure</span>}
+          {productSwitcher
+            ? <span className="pl-nm"><span className="tcs-lock-name">TCS Agentic AI for Hybrid Infrastructure</span><span className="pl-line ops"><i aria-hidden="true" />Agentic Operations</span></span>
+            : <span className="tcs-lock-name">TCS Agentic AI for Hybrid Infrastructure</span>}
         </div>
         <div className="cp-user">
           <div className="cp-header-actions">

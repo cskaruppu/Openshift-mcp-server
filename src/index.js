@@ -2668,6 +2668,64 @@ async function startSSE() {
   // instance (the SDK ties one transport to one server).
   const sessions = new Map();
 
+  // ── Launcher summary (products) ──
+  const _summary = { at: 0, ops: null, ai: null, running: null };
+  const within = (p, ms, fallback = null) => Promise.race([p.catch(() => fallback), new Promise((r) => { const t = setTimeout(() => r(fallback), ms); if (t.unref) t.unref(); })]);
+  const refreshSummary = () => {
+    if (_summary.running) return _summary.running;
+    _summary.running = (async () => {
+      const ops = {};
+      try {
+        const OR = await import("./services/incident-orchestrator.js");
+        const sessions = (await within(OR.listSessions({}), 8000, [])) || [];
+        const awaiting = sessions.filter((x) => x.state === "awaiting_approval");
+        ops.awaiting = awaiting.length; ops.top = awaiting[0]?.title || null;
+      } catch { /* optional */ }
+      try {
+        if (featureFlags.incidentAutoDetect()) {
+          const { detectIncidents } = await import("./services/incident-detector.js");
+          const d = await within(detectIncidents(), 15000, null);
+          if (d) ops.incidents = (d.incidents || []).length;
+        }
+      } catch { /* optional */ }
+      try { const st = await within(getLifecycleIncidentStats({ days: 30 }), 8000, null); ops.mttrMin = st?.avgMTTR != null ? Math.round(st.avgMTTR) : null; } catch { /* optional */ }
+      let ai = null;
+      try {
+        const CC = await import("./services/private-ai/command-center.js");
+        if (!CC.commandCenterEnabled()) ai = { off: true };
+        else {
+          const cl = (await import("./services/private-ai/settings.js")).effectiveSettings().cluster;
+          const d = await within(CC.commandCenterState({ cluster: cl }), 25000, null);
+          if (d) {
+            const mods = [...(d.act1?.models || []), ...(d.act1?.embed ? [d.act1.embed] : [])];
+            const t = d.act1?.traffic || {};
+            ai = { ready: mods.filter((m) => m.health?.ok).length, total: mods.length, gpu: d.scorecard?.gpuAvgUtil ?? null,
+              onPrem: t.total ? Math.round(((t.onPrem ?? t.total) / t.total) * 100) : null, tokens: d.scorecard?.tokens ?? null, saved: d.scorecard?.costAvoided ?? null };
+          } else ai = _summary.ai;   // keep the last good read
+        }
+      } catch { ai = _summary.ai; }
+      _summary.ops = ops; _summary.ai = ai; _summary.at = Date.now();
+    })().finally(() => { _summary.running = null; });
+    return _summary.running;
+  };
+  const launcherSummary = async () => {
+    if (!_summary.at) await within(refreshSummary(), 6000, null);        // first ever read: wait a little
+    else if (Date.now() - _summary.at > 30_000) refreshSummary();        // stale: refresh behind the scenes
+    const agents = [..._connectedAgents.values()];
+    return {
+      at: _summary.at ? new Date(_summary.at).toISOString() : null, ops: _summary.ops, ai: _summary.ai,
+      platform: {
+        clusters: 1 + agents.filter((a) => a.clusterName !== HUB_AGENT_CLUSTER).length,
+        servicenow: !!process.env.SERVICENOW_INSTANCE,
+        products: ["PRODUCT_AGENTIC_OPS", "PRODUCT_PRIVATE_AI"].filter((k) => String(process.env[k] ?? "").toLowerCase() !== "false").length,
+      },
+    };
+  };
+  if (MCP_MODE !== "spoke") {
+    const ts0 = setTimeout(() => refreshSummary().catch(() => {}), 20_000); if (ts0.unref) ts0.unref();
+    const ts = setInterval(() => refreshSummary().catch(() => {}), 30_000); if (ts.unref) ts.unref();
+  }
+
   const httpServer = createServer(async (req, res) => withAgentContext(async () => {
    try {
     // Stash accept-encoding so downstream json() helpers can gzip responses
@@ -2790,7 +2848,7 @@ async function startSSE() {
         // User & Access runs on the hub and reaches each cluster itself.
         p.startsWith("/api/user-access") ||
         // The product list is the hub's.
-        p === "/api/products" ||
+        p === "/api/products" || p === "/api/products/summary" ||
         p.startsWith("/api/auth");
 
       // Spoke proxy: forward live-data API requests to the spoke's MCP server.
@@ -9510,6 +9568,12 @@ spec:
     // Products in this installation (the launcher and the product switcher).
     // PRODUCT_AGENTIC_OPS / PRODUCT_PRIVATE_AI = false hides a product that is
     // not licensed; aiOn says whether Private AI is switched on in Settings.
+    // The launcher's figures, kept ready on the hub (refreshed in the
+    // background every 30 s) so the launcher shows them instantly after login
+    // instead of waiting on live cluster and GPU reads.
+    if (req.method === "GET" && url.pathname === "/api/products/summary") {
+      return sendJson(res, 200, await launcherSummary());
+    }
     if (req.method === "GET" && url.pathname === "/api/products") {
       let aiOn = null;
       try { aiOn = (await import("./services/private-ai/command-center.js")).commandCenterEnabled(); } catch { /* optional */ }
