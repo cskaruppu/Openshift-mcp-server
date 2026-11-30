@@ -2674,34 +2674,62 @@ async function startSSE() {
   const refreshSummary = () => {
     if (_summary.running) return _summary.running;
     _summary.running = (async () => {
-      const ops = {};
+      // ── Agentic Operations: every cluster, not just the hub ──
+      const SP = await import("./services/spoke-proxy.js");
+      const spokes = SP.getAllSpokes();
+      const agentOf = (name) => [..._connectedAgents.values()].find((a) => a.clusterName === name || String(a.clusterName).toLowerCase() === String(name).toLowerCase());
+      const fresh = (a) => !!(a?.lastHeartbeat && Date.now() - Date.parse(a.lastHeartbeat) < 300_000);
+      const readSpoke = async (name, path) => {
+        const base = spokes[name]?.url || spokes[name]?.spokeUrl || spokes[name];
+        if (!base || typeof base !== "string") return null;
+        const headers = { Accept: "application/json" };
+        if (process.env.USER_ACCESS_SPOKE_TOKEN) headers.Authorization = `Bearer ${process.env.USER_ACCESS_SPOKE_TOKEN}`;
+        const r = await within(SP.fedFetch(new URL(path, base).toString(), { headers, signal: AbortSignal.timeout(8000) }), 9000, null);
+        return r && r.ok ? r.json().catch(() => null) : null;
+      };
+      const rows = [];
       try {
         const OR = await import("./services/incident-orchestrator.js");
-        const sessions = (await within(OR.listSessions({}), 8000, [])) || [];
-        const awaiting = sessions.filter((x) => x.state === "awaiting_approval");
-        ops.awaiting = awaiting.length; ops.top = awaiting[0]?.title || null;
-      } catch { /* optional */ }
-      try {
-        if (featureFlags.incidentAutoDetect()) {
-          const { detectIncidents } = await import("./services/incident-detector.js");
-          const d = await within(detectIncidents(), 15000, null);
-          if (d) ops.incidents = (d.incidents || []).length;
-        }
-      } catch { /* optional */ }
-      try { const st = await within(getLifecycleIncidentStats({ days: 30 }), 8000, null); ops.mttrMin = st?.avgMTTR != null ? Math.round(st.avgMTTR) : null; } catch { /* optional */ }
+        const { detectIncidents } = await import("./services/incident-detector.js");
+        const [sess, det] = await Promise.all([within(OR.listSessions({}), 8000, []), featureFlags.incidentAutoDetect() ? within(detectIncidents(), 15000, null) : Promise.resolve(null)]);
+        const aw = (sess || []).filter((x) => x.state === "awaiting_approval");
+        rows.push({ cluster: "local", reachable: true, awaiting: aw.length, top: aw[0]?.title || null, incidents: det ? (det.incidents || []).length : null });
+      } catch { rows.push({ cluster: "local", reachable: true, awaiting: null, incidents: null }); }
+      const names = [...new Set([...Object.keys(spokes), ...[..._connectedAgents.values()].map((a) => a.clusterName)])].filter((n) => n && n !== "local" && n !== HUB_AGENT_CLUSTER);
+      await Promise.all(names.map(async (n) => {
+        const [se, de] = spokes[n] ? await Promise.all([readSpoke(n, "/api/intelligence/incident-sessions"), readSpoke(n, "/api/intelligence/detected-incidents")]) : [null, null];
+        const aw = (se?.sessions || []).filter((x) => x.state === "awaiting_approval");
+        rows.push({ cluster: n, reachable: !!(se || de) || fresh(agentOf(n)) || spokes[n]?.healthy === true, live: !!(se || de), awaiting: se ? aw.length : null, top: aw[0]?.title || null, incidents: de ? (de.incidents || []).length : null });
+      }));
+      const sum = (k) => rows.reduce((a, r) => a + (r[k] || 0), 0);
+      let mttrMin = null;
+      try { const st = await within(getLifecycleIncidentStats({ days: 30 }), 8000, null); mttrMin = st?.avgMTTR != null ? Math.round(st.avgMTTR) : null; } catch { /* optional */ }
+      const topRow = rows.find((r) => r.top);
+      const ops = { clusters: rows.length, healthy: rows.filter((r) => r.reachable).length, awaiting: sum("awaiting"), incidents: sum("incidents"),
+        top: topRow ? { title: topRow.top, cluster: topRow.cluster } : null, mttrMin,
+        rows: rows.sort((a, b) => (b.awaiting || 0) - (a.awaiting || 0) || (b.incidents || 0) - (a.incidents || 0)) };
+
+      // ── Private AI Factory: every GPU cluster ──
       let ai = null;
       try {
         const CC = await import("./services/private-ai/command-center.js");
         if (!CC.commandCenterEnabled()) ai = { off: true };
         else {
+          const FY = await import("./services/private-ai/factory.js");
+          const FL = await import("./services/private-ai/fleet.js");
           const cl = (await import("./services/private-ai/settings.js")).effectiveSettings().cluster;
-          const d = await within(CC.commandCenterState({ cluster: cl }), 25000, null);
-          if (d) {
-            const mods = [...(d.act1?.models || []), ...(d.act1?.embed ? [d.act1.embed] : [])];
-            const t = d.act1?.traffic || {};
-            ai = { ready: mods.filter((m) => m.health?.ok).length, total: mods.length, gpu: d.scorecard?.gpuAvgUtil ?? null,
-              onPrem: t.total ? Math.round(((t.onPrem ?? t.total) / t.total) * 100) : null, tokens: d.scorecard?.tokens ?? null, saved: d.scorecard?.costAvoided ?? null };
-          } else ai = _summary.ai;   // keep the last good read
+          const [fleet, d] = await Promise.all([within(FY.fleetWithHealth(FL), 20000, null), within(CC.commandCenterState({ cluster: cl }), 25000, null)]);
+          if (fleet || d) {
+            const t = d?.act1?.traffic || {};
+            const mods = d ? [...(d.act1?.models || []), ...(d.act1?.embed ? [d.act1.embed] : [])] : [];
+            ai = {
+              ready: fleet?.totals?.modelsReady ?? mods.filter((m) => m.health?.ok).length, total: fleet?.totals?.models ?? mods.length,
+              gpuClusters: fleet?.totals?.clusters ?? 1, cards: fleet?.totals?.cards ?? null, memUsedPct: fleet?.totals?.memUsedPct ?? null,
+              gpu: d?.scorecard?.gpuAvgUtil ?? null, onPrem: t.total ? Math.round(((t.onPrem ?? t.total) / t.total) * 100) : null,
+              tokens: d?.scorecard?.tokens ?? null, saved: d?.scorecard?.costAvoided ?? null,
+              rows: (fleet?.clusters || []).map((c) => ({ cluster: c.cluster, label: c.label, cards: c.cards, gpuModel: c.gpuModel, util: c.avgUtilPct ?? null, ready: (c.models || []).filter((m) => m.ready).length, total: (c.models || []).length, preferred: !!c.preferred })),
+            };
+          } else ai = _summary.ai;
         }
       } catch { ai = _summary.ai; }
       _summary.ops = ops; _summary.ai = ai; _summary.at = Date.now();
