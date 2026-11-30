@@ -143,7 +143,7 @@ export function DashboardView() {
               linkTo="audit"
               linkLabel="View in Audit"
               refreshMs={REFRESH.SCAN}
-              map={(d) => ({ value: `${d.score}/100`, grade: d.grade, label: `${(d.findings || []).length} findings` })}
+              map={(d) => ({ value: d.score != null ? `${d.score}/100` : "—", grade: d.grade, label: `${(d.findings || []).length} findings` })}
             />
             </FocusableWidget>
           </div>
@@ -152,7 +152,7 @@ export function DashboardView() {
             <ScoreWidget
               title="GitOps Sync Status"
               path="/api/dashboard/gitops"
-              map={(d) => ({ value: `${d.synced}/${d.total}`, label: `${d.outOfSync || 0} out-of-sync · ${d.degraded || 0} degraded` })}
+              map={(d) => ({ value: d.total != null ? `${d.synced ?? 0}/${d.total}` : "—", label: d.total != null ? `${d.outOfSync || 0} out-of-sync · ${d.degraded || 0} degraded` : "No GitOps (Argo CD) applications found" })}
             />
             </FocusableWidget>
           </div>
@@ -161,7 +161,7 @@ export function DashboardView() {
             <ScoreWidget
               title="DR Readiness"
               path="/api/dashboard/dr"
-              map={(d) => ({ value: `${d.score}/100`, grade: d.grade, label: `${d.completed || 0} backups · ${d.failed || 0} failed` })}
+              map={(d) => ({ value: d.score != null ? `${d.score}/100` : "—", grade: d.grade, label: `${d.completed || 0} backups · ${d.failed || 0} failed` })}
             />
             </FocusableWidget>
           </div>
