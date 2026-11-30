@@ -40,7 +40,9 @@ data:
   # AZURE_OPENAI_DEPLOYMENT: deployment name in Azure portal
   # AZURE_OPENAI_API_VERSION: "2024-12-01-preview"
   # ---- Cache & DB (optional — falls back to stateless if unset) ----
-  REDIS_URL: "redis://mcp-redis.openshift-mcp.svc.cluster.local:6379"
+  # rediss:// = TLS (certificate verified with the OpenShift service CA).
+  # The password is REDIS_PASSWORD from Secret mcp-redis-auth, not this file.
+  REDIS_URL: "rediss://mcp-redis.openshift-mcp.svc.cluster.local:6379"
   CHAT_CACHE_TTL: "60"
   CONTEXT_CACHE_TTL: "30"
   # ---- HTTP Proxy (route LLM calls through a machine with stable Azure access) ----

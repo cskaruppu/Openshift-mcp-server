@@ -16,6 +16,8 @@ spec:
     metadata:
       labels:
         app.kubernetes.io/name: agentic-ai-server
+        # Allowed through the Redis NetworkPolicy (redis.yaml).
+        mcp-redis-client: "true"
     spec:
       serviceAccountName: agentic-ai-server
       securityContext:
@@ -59,6 +61,12 @@ spec:
           env:
             - name: NODE_EXTRA_CA_CERTS
               value: "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: mcp-redis-auth
+                  key: password
+                  optional: true
             - name: PGUSER
               valueFrom:
                 secretKeyRef:

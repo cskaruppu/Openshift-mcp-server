@@ -1,6 +1,14 @@
 # Redis — query cache for the OpenShift MCP Server.
 # Used to cache cluster context and chat replies with a short TTL so repeated
 # user queries are answered without re-hitting the API server.
+#
+# Secured three ways:
+#   - password: requirepass from Secret "mcp-redis-auth" (key "password").
+#     deploy.sh creates it with a random value if it does not exist; it is
+#     never stored in this repository.
+#   - TLS: the OpenShift service CA issues the serving certificate (Secret
+#     "mcp-redis-tls", from the annotation below); clients verify it.
+#   - network: only the control plane pods may connect (NetworkPolicy below).
 ---
 apiVersion: v1
 kind: Service
@@ -9,6 +17,8 @@ metadata:
   namespace: openshift-mcp
   labels:
     app.kubernetes.io/name: mcp-redis
+  annotations:
+    service.beta.openshift.io/serving-cert-secret-name: mcp-redis-tls
 spec:
   selector:
     app.kubernetes.io/name: mcp-redis
@@ -48,9 +58,36 @@ spec:
             - containerPort: 6379
               name: redis
           command: ["redis-server"]
+          env:
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: mcp-redis-auth
+                  key: password
           args:
-            - "--protected-mode"
+            # TLS only: the plain port is closed.
+            - "--port"
+            - "0"
+            - "--tls-port"
+            - "6379"
+            - "--tls-cert-file"
+            - "/etc/redis-tls/tls.crt"
+            - "--tls-key-file"
+            - "/etc/redis-tls/tls.key"
+            - "--tls-auth-clients"
             - "no"
+            - "--requirepass"
+            - "$(REDIS_PASSWORD)"
+            # Dangerous admin commands are switched off for this cache.
+            - "--rename-command"
+            - "FLUSHALL"
+            - ""
+            - "--rename-command"
+            - "CONFIG"
+            - ""
+            - "--rename-command"
+            - "DEBUG"
+            - ""
             # Cache-only mode: disable all on-disk persistence. This avoids
             # MISCONF errors when the container's data dir isn't writable
             # (OpenShift runs pods as a random UID with read-only rootfs).
@@ -83,7 +120,40 @@ spec:
               port: 6379
             initialDelaySeconds: 15
             periodSeconds: 30
+          volumeMounts:
+            - name: tls
+              mountPath: /etc/redis-tls
+              readOnly: true
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:
               drop: ["ALL"]
+      volumes:
+        - name: tls
+          secret:
+            secretName: mcp-redis-tls
+---
+# Only the control plane may reach Redis. The namespace-wide
+# "mcp-allow-ingress" policy (networkpolicy.yaml) excludes the Redis pod, so
+# this is the only policy that admits traffic to it.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mcp-redis-clients
+  namespace: openshift-mcp
+  labels:
+    app.kubernetes.io/part-of: mcp-ai-assistant
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: mcp-redis
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              mcp-redis-client: "true"
+      ports:
+        - protocol: TCP
+          port: 6379

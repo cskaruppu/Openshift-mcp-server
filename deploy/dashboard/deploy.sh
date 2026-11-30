@@ -350,6 +350,14 @@ next "Deploying PostgreSQL and Redis..."
 # Persistence lives here: PostgreSQL's StatefulSet volumeClaimTemplate.
 # Dashboard and MCP server pods are stateless and carry no PVC.
 $CLI apply -f "$K8S_DIR/postgres.yaml" 2>&1 | grep -v "is invalid" || true
+# Redis password: created once with a random value, kept across redeploys,
+# never written to the repository or printed.
+if ! $CLI get secret mcp-redis-auth -n "$NS" &>/dev/null; then
+  REDIS_PW=$(openssl rand -hex 24 2>/dev/null || head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')
+  printf '%s' "$REDIS_PW" | $CLI create secret generic mcp-redis-auth -n "$NS" --from-file=password=/dev/stdin >/dev/null \
+    && echo "  ✓ Redis password created (Secret mcp-redis-auth)"
+  unset REDIS_PW
+fi
 $CLI apply -f "$K8S_DIR/redis.yaml" 2>&1 | grep -v "is invalid" || true
 
 # 7. Control Plane deployment (MCP_MODE=control — global routes, persistence,

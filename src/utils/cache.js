@@ -6,6 +6,8 @@
  * works without caching.
  */
 
+import { readFileSync } from "node:fs";
+
 let _client = null;
 let _initPromise = null;
 let _enabled = false;
@@ -13,6 +15,25 @@ let _initFailed = false;
 
 function getRedisUrl() {
   return process.env.REDIS_URL || process.env.CACHE_URL || null;
+}
+
+// Connection options beyond the URL. The password comes from REDIS_PASSWORD
+// (a Secret), never from the URL in the ConfigMap. A rediss:// URL turns on
+// TLS; the CA is the OpenShift service CA (or REDIS_CA_FILE) so the Redis
+// serving certificate is verified, not skipped.
+export function redisOptions(env = process.env, readFile = readFileSync) {
+  const opts = {};
+  if (env.REDIS_PASSWORD) opts.password = env.REDIS_PASSWORD;
+  const url = env.REDIS_URL || env.CACHE_URL || "";
+  if (/^rediss:\/\//i.test(url)) {
+    const tls = {};
+    const caFiles = [env.REDIS_CA_FILE, "/var/run/secrets/kubernetes.io/serviceaccount/service-ca.crt"].filter(Boolean);
+    for (const f of caFiles) {
+      try { tls.ca = readFile(f, "utf8"); break; } catch { /* try next */ }
+    }
+    opts.tls = tls;
+  }
+  return opts;
 }
 
 async function init() {
@@ -30,6 +51,7 @@ async function init() {
       const ioredisModule = await import("ioredis");
       const Redis = ioredisModule.default || ioredisModule;
       _client = new Redis(url, {
+        ...redisOptions(),
         lazyConnect: true,
         maxRetriesPerRequest: 2,
         connectTimeout: 5000,

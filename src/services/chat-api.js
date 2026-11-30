@@ -69,7 +69,8 @@ import { createIncident as createServiceNowIncident, resolveIncident as snowReso
 import { notifyAll } from "./integrations.js";
 import { getKevSet, kevStatus } from "./kev-feed.js";
 import { parseImageRef, isConcreteImageRef, sameImage, verifyImageExists, citedCves, suggestUpgrades } from "./image-verify.js";
-import { checkPermission } from "./auth.js";
+import { checkPermission, getUserRole, getUserNamespaces } from "./auth.js";
+import { chatCacheScope } from "../utils/chat-cache-scope.js";
 import { callLLM, callLLMStream, classifyJSON, llmEnabled, normaliseUsage, normaliseStopReason } from "./llm.js";
 import { resolveLLMOpts } from "./dashboard-api.js";
 import { diagnosePod } from "./pod-doctor.js";
@@ -16226,7 +16227,10 @@ export async function handleChatAPI(req, res) {
     const isHealthScope = parsed.scope === "health" || /\bhealth\b|\bstatus\b|\bdiagnos|\btroubleshoot/.test(userMessage.toLowerCase());
     const isMutating = CACHE_BYPASS_INTENTS.has(parsed.intent) || isHealthScope;
     const activeClusterForCache = _remoteClusterContext?.clusterName || _chatCluster;
-    const cacheKey = `${activeClusterForCache}:${cacheKeyForChat(userMessage, activeProvider)}`;
+    // The scope (role + namespaces) keeps a restricted user from being served
+    // a reply cached for someone with wider access.
+    const _cacheScope = chatCacheScope(req.user, { getRole: getUserRole, getNamespaces: getUserNamespaces });
+    const cacheKey = `${activeClusterForCache}:${_cacheScope}:${cacheKeyForChat(userMessage, activeProvider)}`;
 
     if (!isMutating) {
       const cached = await cacheGet(cacheKey);
@@ -17804,7 +17808,7 @@ export async function handleChatAPI(req, res) {
         /\b(show|list|get|describe|check|status|health|my\s+cluster|this\s+cluster|our\s+cluster)\b/i.test(userMessage);
 
       const activeCluster = _remoteClusterContext?.clusterName || _chatCluster;
-      const ctxKey = `ctx:${activeCluster}:${cacheKeyForChat(userMessage, "ctx")}`;
+      const ctxKey = `ctx:${activeCluster}:${_cacheScope}:${cacheKeyForChat(userMessage, "ctx")}`;
       let context;
       if (!needsClusterData) {
         context = { intents: ["knowledge"], _skippedClusterContext: true };

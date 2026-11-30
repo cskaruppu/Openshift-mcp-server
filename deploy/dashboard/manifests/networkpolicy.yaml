@@ -3,7 +3,8 @@
 # Egress: allow-all so the MCP server can reach the Kubernetes API (port 6443),
 # external LLM APIs (port 443), DNS (port 53), and internal services.
 #
-# Ingress: OpenShift router + intra-namespace traffic only.
+# Ingress: OpenShift router + intra-namespace traffic only. The Redis pod is
+# excluded here; its own policy (redis.yaml) admits only the control plane.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -26,7 +27,11 @@ metadata:
   labels:
     app.kubernetes.io/part-of: mcp-ai-assistant
 spec:
-  podSelector: {}
+  podSelector:
+    matchExpressions:
+      - key: app.kubernetes.io/name
+        operator: NotIn
+        values: ["mcp-redis"]
   policyTypes:
     - Ingress
   ingress:
