@@ -95,7 +95,7 @@ export function useCommandCenterEnabled() {
 const CC_THEMES = { auto: "Auto", dark: "Dark", light: "Light" };
 const CC_NEXT = { auto: "dark", dark: "light", light: "auto" };
 
-export function CommandCenter({ open, onClose }) {
+export function CommandCenter({ open, onClose, embedded = false }) {
   const [act, setActRaw] = useState(() => { try { const t = localStorage.getItem("cc-tab"); return t && (PLATFORM_TABS.some(([k]) => k === t) || DEMO_KEYS.includes(t)) ? t : "floor"; } catch { return "floor"; } });
   const setAct = (t) => { setActRaw(t); setDemoOpen(false); try { localStorage.setItem("cc-tab", t); } catch { /* private window */ } };
   const [demoOpen, setDemoOpen] = useState(false);
@@ -161,7 +161,7 @@ export function CommandCenter({ open, onClose }) {
     load();
     timer.current = setInterval(load, 3000);
     const tick = setInterval(() => setNow(Date.now()), 1000);
-    const onKey = (e) => { if (e.key === "Escape") { e.stopPropagation(); onClose(); } };
+    const onKey = (e) => { if (e.key === "Escape" && !embedded) { e.stopPropagation(); onClose(); } };
     window.addEventListener("keydown", onKey, true);
     return () => { clearInterval(timer.current); clearInterval(tick); window.removeEventListener("keydown", onKey, true); };
   }, [open, minimized, load, onClose]);
@@ -180,13 +180,10 @@ export function CommandCenter({ open, onClose }) {
   // Models badge: ready / connected, from the same health checks the Overview uses.
   const mods = d?.act1 ? [...(d.act1.models || []), ...(d.act1.embed ? [d.act1.embed] : [])] : [];
   const modsReady = mods.filter((m) => m.health?.ok).length;
-  const node = (
+  const inner = (
     <>
-      {minimized && <DockChip label="Private AI Factory" onRestore={() => setMinimized(false)} />}
-      <div className="vc-overlay cc-overlay" style={{ display: minimized ? "none" : "flex" }} onClick={onClose}>
-        <div ref={shellRef} className={"vc-shell cc-shell" + (maximized ? " max" : "") + (stage ? " cc-stage" : "")} data-cc-theme={look} onClick={(e) => e.stopPropagation()} role="dialog" aria-label="Private AI Factory">
-          <div className="ah-head vc-head cc-head" onDoubleClick={(e) => { if (!e.target.closest("button")) setMaximized((v) => !v); }}>
-            <div className="ah-lockup cc-lockup">
+          <div className={"ah-head vc-head cc-head" + (embedded ? " cc-head-embed" : "")} onDoubleClick={(e) => { if (!embedded && !e.target.closest("button")) setMaximized((v) => !v); }}>
+            {!embedded && <div className="ah-lockup cc-lockup">
               <span className="tcs-lock">
                 <img className="tcs-lock-logo" src="/brand/tcs-logo-white.png" alt="Tata Consultancy Services" width="1000" height="238" />
                 <span className="tcs-lock-rule" aria-hidden="true" />
@@ -194,7 +191,7 @@ export function CommandCenter({ open, onClose }) {
               </span>
               <span className="ah-lockup-rule" aria-hidden="true" />
               <span className="ah-lockup-mod"><span className="ah-lockup-module cc-title">Private AI Factory</span></span>
-            </div>
+            </div>}
             <div className="cc-more">
               <button className={"cc-tool" + (moreOpen ? " on" : "")} onClick={() => setMoreOpen((v) => !v)} aria-haspopup="menu" aria-expanded={moreOpen} title="More: present, export report, theme, reset" aria-label="More actions">
                 <Icon d={<><circle cx="5" cy="12" r="1.3" /><circle cx="12" cy="12" r="1.3" /><circle cx="19" cy="12" r="1.3" /></>} />
@@ -213,13 +210,13 @@ export function CommandCenter({ open, onClose }) {
                 </div>
               )}
             </div>
-            <div className="ah-winbtns">
+            {!embedded && <div className="ah-winbtns">
               <button className="ah-winbtn" onClick={() => setMinimized(true)} title="Minimise" aria-label="Minimise"><svg viewBox="0 0 10 10" width="10" height="10" aria-hidden="true"><path d="M0 5h10" stroke="currentColor" strokeWidth="1" /></svg></button>
               <button className="ah-winbtn" onClick={() => setMaximized((v) => !v)} title={maximized ? "Restore down" : "Maximise"} aria-label={maximized ? "Restore down" : "Maximise"}>
                 {maximized ? <svg viewBox="0 0 10 10" width="10" height="10" aria-hidden="true"><path d="M2.5 2.5V.5h7v7h-2M.5 2.5h7v7h-7z" fill="none" stroke="currentColor" strokeWidth="1" /></svg> : <svg viewBox="0 0 10 10" width="10" height="10" aria-hidden="true"><rect x=".5" y=".5" width="9" height="9" fill="none" stroke="currentColor" strokeWidth="1" /></svg>}
               </button>
               <button className="ah-winbtn close" onClick={onClose} title="Close (Esc)" aria-label="Close"><svg viewBox="0 0 10 10" width="10" height="10" aria-hidden="true"><path d="M.5.5l9 9M9.5.5l-9 9" stroke="currentColor" strokeWidth="1" /></svg></button>
-            </div>
+            </div>}
           </div>
 
           <div className="cc-ctx" aria-label="GPU cluster">
@@ -294,6 +291,18 @@ export function CommandCenter({ open, onClose }) {
             {d?.enabled && !demoHidden && act === "act4" && <Act4 d={d} busy={busy} act$={act$} />}
             {d?.enabled && !demoHidden && act === "score" && <Scorecard d={d} />}
           </div>
+    </>
+  );
+  // Inside the Private AI Factory product: a page, not a window.
+  if (embedded) {
+    return <div ref={shellRef} className={"cc-shell cc-embed" + (stage ? " cc-stage" : "")} data-cc-theme={look} role="region" aria-label="Private AI Factory">{inner}</div>;
+  }
+  const node = (
+    <>
+      {minimized && <DockChip label="Private AI Factory" onRestore={() => setMinimized(false)} />}
+      <div className="vc-overlay cc-overlay" style={{ display: minimized ? "none" : "flex" }} onClick={onClose}>
+        <div ref={shellRef} className={"vc-shell cc-shell" + (maximized ? " max" : "") + (stage ? " cc-stage" : "")} data-cc-theme={look} onClick={(e) => e.stopPropagation()} role="dialog" aria-label="Private AI Factory">
+          {inner}
         </div>
       </div>
     </>

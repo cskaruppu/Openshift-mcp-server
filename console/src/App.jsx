@@ -4,7 +4,8 @@ import { apiGet } from "./api/client";
 import { LoginOverlay } from "./components/LoginOverlay";
 import { SettingsPanel } from "./components/SettingsPanel";
 import { AutomationHub } from "./components/AutomationHub";
-import { CommandCenterHost } from "./components/commandcenter/CommandCenter";
+import { CommandCenter } from "./components/commandcenter/CommandCenter";
+import { Launcher, ProductSwitcher, ProductMark, useProducts, getDefaultProduct, PRODUCTS } from "./components/products/Products";
 import { UserManagementPanel } from "./components/UserManagementPanel";
 import { AgentRegistryModal } from "./components/AgentRegistryModal";
 import { ToastStack } from "./components/ToastStack";
@@ -45,6 +46,10 @@ class ErrorBoundary extends Component {
   }
 }
 
+// One platform, two products (see components/products): after login a
+// launcher; Agentic Operations is the cluster picker and the four tabs below;
+// Private AI Factory is its own page. A product switcher sits in every header.
+//
 // Per-cluster views only. AI Hub / Agent Registry / Settings are fleet-level
 // and live on the centralized cluster-picker screen, not inside a cluster.
 const NAV = [
@@ -68,6 +73,25 @@ export default function App() {
   const [automationOpen, setAutomationOpen] = useState(false);
   const [inClusterPicker, setInClusterPicker] = useState(true);
   const { kbdOpen, setKbdOpen } = useKeyboardShortcuts();
+  // Which product is open: "launcher", "ops" or "ai". The remembered default skips the launcher.
+  const [product, setProduct] = useState(() => getDefaultProduct() || "launcher");
+  const products = useProducts(authenticated);
+  // A licence with only one product goes straight to it; a product that is off is never shown.
+  useEffect(() => {
+    if (!products.loaded) return;
+    const on = ["ops", "ai"].filter((k) => products[k]);
+    if (on.length === 1 && product !== on[0]) setProduct(on[0]);
+    else if (product !== "launcher" && !products[product]) setProduct("launcher");
+  }, [products, product]);
+  const switchProduct = useCallback((p) => setProduct(p), []);
+  const openAdmin = useCallback(() => setSettingsOpen(true), []);
+  const noop = useCallback(() => {}, []);
+  // Older entry points (dashboard banner, Ctrl+K, the picker's button) open the product now.
+  useEffect(() => {
+    const go = () => setProduct("ai");
+    window.addEventListener("open-command-center", go);
+    return () => window.removeEventListener("open-command-center", go);
+  }, []);
 
   const { data: agentData } = useQuery({
     queryKey: ["/api/agent/status"],
@@ -153,6 +177,7 @@ export default function App() {
     useAuthStore.getState().logout();
     useAuthStore.getState().setUnauthenticated("password");
     setInClusterPicker(true);
+    setProduct(getDefaultProduct() || "launcher");
     showToast("Signed out", "ok");
   }, []);
 
@@ -169,8 +194,44 @@ export default function App() {
   return (
     <ErrorBoundary>
       <LoginOverlay />
-      {authenticated && inClusterPicker && (
+      {authenticated && product === "launcher" && (
+        <Launcher user={user} products={products} theme={theme} onToggleTheme={toggleTheme}
+          onOpen={switchProduct} onAdmin={openAdmin} onLogout={handleLogout}
+          onClusters={() => { setInClusterPicker(true); setProduct("ops"); }} />
+      )}
+      {authenticated && product === "ai" && (
+        <div className="app pf-app ai">
+          <header className="app-header pf-head ai">
+            <div className="header-left">
+              <div className="tcs-lock">
+                <img className="tcs-lock-logo" src="/brand/tcs-logo-white.png" alt="Tata Consultancy Services" width="1000" height="238" />
+                <span className="tcs-lock-rule" aria-hidden="true" />
+                <ProductMark product="ai" />
+              </div>
+            </div>
+            <span className="pf-sub">{PRODUCTS.ai.sub}</span>
+            <div className="header-actions">
+              <button className="icon-btn" onClick={toggleTheme} title="Toggle theme" dangerouslySetInnerHTML={{ __html: theme === "light" ? "&#x2600;" : "&#x263E;" }} />
+              <ProductSwitcher current="ai" products={products} onSwitch={switchProduct} onAdmin={openAdmin} />
+              {user && user.name !== "anonymous" && (
+                <>
+                  <span className="user-badge">{user.display_name || user.name}</span>
+                  <button className="icon-btn logout-btn" onClick={handleLogout} title="Sign out">&#x23FB;</button>
+                </>
+              )}
+            </div>
+          </header>
+          <main className="main-area pf-main">
+            <CommandCenter open embedded onClose={noop} />
+          </main>
+          <footer className="app-footer">
+            Powered by <strong>TCS</strong> · &copy; {new Date().getFullYear()} Tata Consultancy Services. All rights reserved.
+          </footer>
+        </div>
+      )}
+      {authenticated && product === "ops" && inClusterPicker && (
         <ClusterPickerView
+          productSwitcher={<ProductSwitcher current="ops" products={products} onSwitch={switchProduct} onAdmin={openAdmin} />}
           onSelectCluster={handleSelectCluster}
           onLogout={handleLogout}
           onOpenSettings={() => setSettingsOpen(true)}
@@ -179,8 +240,8 @@ export default function App() {
           onOpenAutomation={() => setAutomationOpen(true)}
         />
       )}
-      {authenticated && !inClusterPicker && (
-        <div className="app">
+      {authenticated && product === "ops" && !inClusterPicker && (
+        <div className="app pf-app ops">
           <header className="app-header">
             <div className="header-left">
               <button className="back-pill" onClick={handleBackToPicker} title="Back to cluster selection">
@@ -196,7 +257,7 @@ export default function App() {
                 <img className="tcs-lock-logo" src="/brand/tcs-logo-white.png"
                      alt="Tata Consultancy Services" width="1000" height="238" />
                 <span className="tcs-lock-rule" aria-hidden="true" />
-                <span className="tcs-lock-name">TCS Agentic AI for Hybrid Infrastructure</span>
+                <ProductMark product="ops" />
               </div>
             </div>
             <nav className="nav-tabs">
@@ -242,6 +303,7 @@ export default function App() {
               <button className="icon-btn" onClick={() => setKbdOpen(true)} title="Keyboard shortcuts (Ctrl+/)">
                 &#x2328;
               </button>
+              <ProductSwitcher current="ops" products={products} onSwitch={switchProduct} onAdmin={openAdmin} />
               {user && user.name !== "anonymous" && (
                 <>
                   <span className="user-badge">{user.display_name || user.name}</span>
@@ -272,9 +334,6 @@ export default function App() {
       <UserManagementPanel open={userMgmtOpen} onClose={handleCloseUserMgmt} />
       <SettingsPanel open={settingsOpen} onClose={() => setSettingsOpen(false)} />
       <AutomationHub open={automationOpen} onClose={() => setAutomationOpen(false)} />
-      {/* Private AI Operations Center: opens on the "open-command-center" event
-          (workspace header, dashboard banner, Ctrl+K). Renders nothing until then. */}
-      {authenticated && <CommandCenterHost />}
       <KbdOverlay open={kbdOpen} onClose={() => setKbdOpen(false)} />
       <ToastStack />
     </ErrorBoundary>

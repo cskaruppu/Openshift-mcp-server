@@ -2789,6 +2789,8 @@ async function startSSE() {
         p === "/api/ops-twin/failover" ||
         // User & Access runs on the hub and reaches each cluster itself.
         p.startsWith("/api/user-access") ||
+        // The product list is the hub's.
+        p === "/api/products" ||
         p.startsWith("/api/auth");
 
       // Spoke proxy: forward live-data API requests to the spoke's MCP server.
@@ -9505,6 +9507,15 @@ spec:
     // ── Private AI Operations Center (services/private-ai/) ──
     // Off unless switched on (Settings → Private AI, or PRIVATE_AI_OPS=true):
     // the launchers ask /api/command-center first and stay hidden when it says disabled.
+    // Products in this installation (the launcher and the product switcher).
+    // PRODUCT_AGENTIC_OPS / PRODUCT_PRIVATE_AI = false hides a product that is
+    // not licensed; aiOn says whether Private AI is switched on in Settings.
+    if (req.method === "GET" && url.pathname === "/api/products") {
+      let aiOn = null;
+      try { aiOn = (await import("./services/private-ai/command-center.js")).commandCenterEnabled(); } catch { /* optional */ }
+      const off = (v) => String(v ?? "").toLowerCase() === "false";
+      return sendJson(res, 200, { ops: !off(process.env.PRODUCT_AGENTIC_OPS), ai: !off(process.env.PRODUCT_PRIVATE_AI), aiOn, mcp: { sse: "/sse", message: "/message" } });
+    }
     if (url.pathname === "/api/command-center" || url.pathname.startsWith("/api/command-center/") || url.pathname === "/api/private-ai/traffic") {
       const CC = await import("./services/private-ai/command-center.js");
       // The GPU cluster chosen in Settings → Private AI, unless the request names one.

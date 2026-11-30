@@ -921,7 +921,7 @@ function ConnectClusterModal({ open, onClose, onConnected, editCluster }) {
 
 
 // ─── Main View ──────────────────────────────────────────────────────────
-export function ClusterPickerView({ onSelectCluster, onLogout, onOpenSettings, onOpenAgentRegistry, onOpenUserMgmt, onOpenAutomation }) {
+export function ClusterPickerView({ onSelectCluster, onLogout, onOpenSettings, onOpenAgentRegistry, onOpenUserMgmt, onOpenAutomation, productSwitcher = null }) {
   const { enabled: ccEnabled } = useCommandCenterEnabled();
   const user = useAuthStore((s) => s.user);
   const theme = useThemeStore((s) => s.theme);
@@ -1000,11 +1000,11 @@ export function ClusterPickerView({ onSelectCluster, onLogout, onOpenSettings, o
           <img className="tcs-lock-logo" src="/brand/tcs-logo-white.png"
                alt="Tata Consultancy Services" width="1000" height="238" />
           <span className="tcs-lock-rule" aria-hidden="true" />
-          <span className="tcs-lock-name">TCS Agentic AI for Hybrid Infrastructure</span>
+          {productSwitcher ? <span className="ps-mark ops"><span className="ps-dot" aria-hidden="true" />Agentic Operations</span> : <span className="tcs-lock-name">TCS Agentic AI for Hybrid Infrastructure</span>}
         </div>
         <div className="cp-user">
           <div className="cp-header-actions">
-            {ccEnabled && (
+            {ccEnabled && !productSwitcher && (
               <button className="cc-launch" onClick={() => window.dispatchEvent(new Event("open-command-center"))}
                 title="Private AI Factory — AI on your own GPUs: incidents, security and modernisation, live">
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="2.5" y="4" width="19" height="13" rx="2" /><path d="M8 21h8M12 17v4" /><path d="M6 13l3-3 2.5 2.5L16 8l2 2" /></svg>
@@ -1044,6 +1044,7 @@ export function ClusterPickerView({ onSelectCluster, onLogout, onOpenSettings, o
             <button className="cp-icon-btn" onClick={toggleTheme} title="Toggle theme">
               <span dangerouslySetInnerHTML={{ __html: theme === "light" ? "&#x2600;" : "&#x263E;" }} />
             </button>
+            {productSwitcher}
           </div>
           {user && user.name !== "anonymous" && (
             <>
