@@ -37,9 +37,25 @@ export async function apiGet(path, { cluster, signal } = {}) {
   }
   if (!res.ok) {
     const body = await res.text().catch(() => "");
-    throw new Error(`${res.status} ${res.statusText}${body ? ": " + body.slice(0, 200) : ""}`);
+    throw new Error(readableError(res.status, res.statusText, body));
   }
   return res.json();
+}
+
+/**
+ * A short, readable error. An HTML page (the OpenShift router's
+ * "Application is not available", a proxy error page) becomes a sentence
+ * instead of raw markup; a JSON body gives its "error" field.
+ */
+export function readableError(status, statusText, body = "") {
+  const b = String(body || "").trim();
+  if (b.startsWith("<")) {
+    if (status === 503 || /Application is not available/i.test(b)) return `${status} The cluster's agent is not answering (its route has no running pod behind it). Check the agent pod on that cluster.`;
+    if (status === 502 || status === 504) return `${status} The cluster's agent did not respond in time.`;
+    return `${status} ${statusText || "Request failed"}`;
+  }
+  try { const j = JSON.parse(b); if (j && (j.error || j.message)) return `${status} ${j.error || j.message}`; } catch { /* not JSON */ }
+  return `${status} ${statusText}${b ? ": " + b.slice(0, 200) : ""}`;
 }
 
 let _recheckPending = false;

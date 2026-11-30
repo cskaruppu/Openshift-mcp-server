@@ -132,7 +132,7 @@ export function DashboardNext() {
   // Why a figure is missing, said on the tile instead of a bare dash.
   const sumWhy = summaryQ.error ? (() => {
     const m = String(summaryQ.error.message || summaryQ.error);
-    const reason = m.match(/"error"\s*:\s*"([^"]+)"/)?.[1] || m.replace(/^\d{3}\s+[^:]*:?\s*/, "");
+    const reason = m.match(/"error"\s*:\s*"([^"]+)"/)?.[1] || m.replace(/^\d{3}\s+/, "");
     return `not available · ${reason.slice(0, 90)}`;
   })() : null;
   const partWhy = (k) => (summary?.errors || []).find((e) => e.startsWith(k)) ? `could not read ${k}` : null;
