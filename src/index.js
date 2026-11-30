@@ -2733,6 +2733,7 @@ async function startSSE() {
     if (ts.unref) ts.unref();
   }
 
+  const _probeState = { db: null, cache: null, at: 0, running: false };
   const httpServer = createServer(async (req, res) => withAgentContext(async () => {
    try {
     // Stash accept-encoding so downstream json() helpers can gzip responses
@@ -2898,17 +2899,18 @@ async function startSSE() {
 
     // Health check endpoint for K8s probes
     if (url.pathname === "/healthz" || url.pathname === "/readyz") {
+      // Probes must answer at once: database and cache status come from the
+      // last background check, never a live connection made by the probe
+      // (a slow database or an instrumented, busy container would otherwise
+      // fail readiness and take the pod out of its Route).
       res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(
-        JSON.stringify({
-          status: "ok",
-          mcpVersion: MCP_VERSION,
-          buildHash: _MCP_BUILD_HASH,
-          startedAt: _MCP_STARTED_AT,
-          db: await isHistoryEnabled(),
-          cache: await cacheReady(),
-        })
-      );
+      res.end(JSON.stringify({ status: "ok", mcpVersion: MCP_VERSION, buildHash: _MCP_BUILD_HASH, startedAt: _MCP_STARTED_AT, db: _probeState.db, cache: _probeState.cache, checkedAt: _probeState.at }));
+      if (Date.now() - _probeState.at > 30_000 && !_probeState.running) {
+        _probeState.running = true;
+        Promise.all([isHistoryEnabled().catch(() => false), cacheReady().catch(() => false)])
+          .then(([db, cache]) => Object.assign(_probeState, { db, cache, at: Date.now() }))
+          .finally(() => { _probeState.running = false; });
+      }
       return;
     }
 
