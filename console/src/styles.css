@@ -10906,3 +10906,4 @@ button.pl-pl { cursor: pointer; } button.pl-pl:hover { border-color: #2f7fe0; }
 .light-theme .cp-header .cp-user .ps-ic.ops, .light-theme .cp-header .cp-user .ps-ic.ai { color: #fff; }
 .light-theme .cp-header .cp-user .ps-ck { color: #1f6fe0; }
 .ps-menu { opacity: 1; }
+.light-theme .cp-header .cp-back { background: rgba(255,255,255,.06); border: 1px solid rgba(255,255,255,.16); color: #dfe6f3; }

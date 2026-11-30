@@ -5,7 +5,7 @@ import { LoginOverlay } from "./components/LoginOverlay";
 import { SettingsPanel } from "./components/SettingsPanel";
 import { AutomationHub } from "./components/AutomationHub";
 import { CommandCenter } from "./components/commandcenter/CommandCenter";
-import { Launcher, ProductSwitcher, LockName, useProducts, getDefaultProduct } from "./components/products/Products";
+import { Launcher, LockName, useProducts, getDefaultProduct } from "./components/products/Products";
 import { UserManagementPanel } from "./components/UserManagementPanel";
 import { AgentRegistryModal } from "./components/AgentRegistryModal";
 import { ToastStack } from "./components/ToastStack";
@@ -214,7 +214,6 @@ export default function App() {
             </div>
             <div className="header-actions">
               <button className="icon-btn" onClick={toggleTheme} title="Toggle theme" dangerouslySetInnerHTML={{ __html: theme === "light" ? "&#x2600;" : "&#x263E;" }} />
-              <ProductSwitcher current="ai" products={products} onSwitch={switchProduct} onAdmin={openAdmin} />
               {user && user.name !== "anonymous" && (
                 <>
                   <span className="user-badge">{user.display_name || user.name}</span>
@@ -233,7 +232,7 @@ export default function App() {
       )}
       {authenticated && product === "ops" && inClusterPicker && (
         <ClusterPickerView
-          productSwitcher={<ProductSwitcher current="ops" products={products} onSwitch={switchProduct} onAdmin={openAdmin} />}
+          productLabel
           onBack={products.ops && products.ai ? () => setProduct("launcher") : null}
           onSelectCluster={handleSelectCluster}
           onLogout={handleLogout}
@@ -306,7 +305,6 @@ export default function App() {
               <button className="icon-btn" onClick={() => setKbdOpen(true)} title="Keyboard shortcuts (Ctrl+/)">
                 &#x2328;
               </button>
-              <ProductSwitcher current="ops" products={products} onSwitch={switchProduct} onAdmin={openAdmin} />
               {user && user.name !== "anonymous" && (
                 <>
                   <span className="user-badge">{user.display_name || user.name}</span>

@@ -10,14 +10,15 @@ One platform, **TCS Agentic AI for Hybrid Infrastructure**, with two products:
   (`CommandCenter` with `embedded`).
 
 After login a **launcher** (`components/products/Products.jsx`) lets people choose; a
-**product switcher** (grid icon) sits in every header; a remembered default skips the
-launcher. Administration (clusters, integrations, MCP endpoint, licences) is shared.
+**back arrow** returns to it (from the cluster list and from Private AI Factory); a
+remembered default skips the launcher. Headers keep the original glass style and the title
+"TCS Agentic AI for Hybrid Infrastructure", with the product as a small second line. Administration (clusters, integrations, MCP endpoint, licences) is shared.
 Products can be hidden per installation with `PRODUCT_AGENTIC_OPS=false` /
 `PRODUCT_PRIVATE_AI=false` (`/api/products`).
 
 ## PROTECTED — Do NOT Modify These
 
-1. **App.jsx** — Header with 4 tabs (Dashboard, AI Chat, Audit, AI Intelligence), back pill, product mark + switcher, actions; the launcher / product routing
+1. **App.jsx** — Header with 4 tabs (Dashboard, AI Chat, Audit, AI Intelligence), back pill, title with product line, actions; the launcher / product routing
 2. **ClusterPickerView.jsx** — Workspace selection screen with cluster cards, kebab menus, platform detection
 3. **LoginOverlay.jsx** — Auth gate with password + token tabs, TCS branding
 4. **styles.css** — All existing CSS classes (.app-header, .nav-tab, .brand, .login-*, .dash-*, .cp-*, .ac-*, .aud-*, .intel-*)

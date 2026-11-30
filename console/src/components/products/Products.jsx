@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect } from "react";
 import { showToast } from "../../store/toastStore";
 
 // One platform, two products: Agentic Operations (AIOps for hybrid
@@ -30,46 +30,6 @@ export function useProducts(enabled = true) {
     return () => { live = false; };
   }, [enabled]);
   return p;
-}
-
-const GridIcon = () => (
-  <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">{[0, 6, 12].flatMap((y) => [0, 6, 12].map((x) => <rect key={`${x}${y}`} x={x + 1} y={y + 1} width="3" height="3" rx="0.8" fill="currentColor" />))}</svg>
-);
-
-/** The grid button and its menu: the products, Administration, and the launcher. */
-export function ProductSwitcher({ current, products, onSwitch, onAdmin, tone = "dark" }) {
-  const [open, setOpen] = useState(false);
-  const ref = useRef(null);
-  useEffect(() => {
-    if (!open) return undefined;
-    const close = (e) => { if (ref.current && !ref.current.contains(e.target)) setOpen(false); };
-    const esc = (e) => { if (e.key === "Escape") setOpen(false); };
-    document.addEventListener("mousedown", close); document.addEventListener("keydown", esc);
-    return () => { document.removeEventListener("mousedown", close); document.removeEventListener("keydown", esc); };
-  }, [open]);
-  const item = (key, label, sub, icon, cls, onClick) => (
-    <button key={key} role="menuitem" className={"ps-item" + (current === key ? " on" : "")} onClick={() => { setOpen(false); onClick(); }}>
-      <span className={"ps-ic " + cls}>{icon}</span>
-      <span className="ps-tx"><b>{label}</b><small>{sub}</small></span>
-      {current === key && <span className="ps-ck" aria-label="current">✓</span>}
-    </button>
-  );
-  return (
-    <div className={"ps " + tone} ref={ref}>
-      <button className="ps-btn" onClick={() => setOpen((v) => !v)} aria-haspopup="menu" aria-expanded={open} title="Switch product">
-        <GridIcon />
-      </button>
-      {open && (
-        <div className="ps-menu" role="menu">
-          {products.ops && item("ops", PRODUCTS.ops.name, PRODUCTS.ops.sub, "AO", "ops", () => onSwitch("ops"))}
-          {products.ai && item("ai", PRODUCTS.ai.name, PRODUCTS.ai.sub, "AI", "ai", () => onSwitch("ai"))}
-          <div className="ps-sep" />
-          {onAdmin && item("admin", "Administration", "Clusters · integrations · MCP · licences", "⚙", "adm", onAdmin)}
-          {item("launcher", "All products", "Back to the launcher", "⌂", "adm", () => onSwitch("launcher"))}
-        </div>
-      )}
-    </div>
-  );
 }
 
 /** The header title: always the platform name, with the product as a small second line. */
@@ -123,7 +83,6 @@ export function Launcher({ user, products, theme, onToggleTheme, onOpen, onAdmin
         <div className="cp-user">
           <div className="cp-header-actions">
             <button className="cp-icon-btn" onClick={onToggleTheme} title="Toggle theme"><span dangerouslySetInnerHTML={{ __html: theme === "light" ? "&#x2600;" : "&#x263E;" }} /></button>
-            <ProductSwitcher current="launcher" products={products} onSwitch={(p) => (p === "launcher" ? null : onOpen(p))} onAdmin={onAdmin} />
           </div>
           {name && <><span className="cp-user-label">{name}</span><button className="cp-logout-btn" onClick={onLogout}>Sign Out</button></>}
         </div>
@@ -132,7 +91,7 @@ export function Launcher({ user, products, theme, onToggleTheme, onOpen, onAdmin
       <main className="pl-main">
         <h1>{hello}{name ? `, ${name}` : ""}</h1>
         <div className="pl-subrow">
-          <p className="pl-sub">Choose where to work. Switch any time from the grid icon at the top right.</p>
+          <p className="pl-sub">Choose where to work. The back arrow in each product brings you here.</p>
           {age != null && <span className="pl-fresh"><i aria-hidden="true" />Updated {age < 60 ? `${age} s` : `${Math.round(age / 60)} min`} ago</span>}
         </div>
 
