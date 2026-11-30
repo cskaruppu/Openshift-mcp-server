@@ -10907,3 +10907,19 @@ button.pl-pl { cursor: pointer; } button.pl-pl:hover { border-color: #2f7fe0; }
 .light-theme .cp-header .cp-user .ps-ck { color: #1f6fe0; }
 .ps-menu { opacity: 1; }
 .light-theme .cp-header .cp-back { background: rgba(255,255,255,.06); border: 1px solid rgba(255,255,255,.16); color: #dfe6f3; }
+
+/* Launcher product tiles: calm, one status line, the detail lives inside the product */
+.pl-card2 { background: var(--card); border: 1px solid var(--border); border-radius: 16px; padding: 22px 24px 20px; display: flex; flex-direction: column; gap: 12px; position: relative; overflow: hidden; transition: border-color .15s, box-shadow .15s; }
+.pl-card2::before { content: ""; position: absolute; left: 0; right: 0; top: 0; height: 3px; }
+.pl-card2.ops::before { background: linear-gradient(90deg, #2f7fe0, transparent); } .pl-card2.ai::before { background: linear-gradient(90deg, #7c4ddf, transparent); }
+.pl-card2:hover { border-color: color-mix(in srgb, var(--text2) 40%, var(--border)); box-shadow: 0 8px 24px rgba(0,0,0,.12); }
+.pl-c-head { display: flex; align-items: center; gap: 14px; }
+.pl-c-head h2 { margin: 0; font-size: 19px; font-weight: 800; letter-spacing: -.2px; }
+.pl-c-head small { display: block; color: var(--text2); font-size: 12.5px; margin-top: 2px; }
+.pl-card2 p { margin: 0; color: var(--text2); font-size: 13.5px; line-height: 1.55; }
+.pl-status { display: flex; align-items: center; gap: 8px; min-height: 22px; font-size: 12.5px; color: var(--text); padding-top: 10px; border-top: 1px solid var(--border); }
+.pl-status .pl-st { margin: 0; flex: none; }
+.pl-status .pl-st.info { background: #2f7fe0; }
+.pl-status .pl-sk { height: 12px; width: 60%; margin: 0; }
+.pl-c-foot { display: flex; align-items: center; gap: 12px; margin-top: 2px; }
+.pl-c-foot .pl-open { padding: 9px 22px; }

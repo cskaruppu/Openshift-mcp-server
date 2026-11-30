@@ -96,74 +96,40 @@ export function Launcher({ user, products, theme, onToggleTheme, onOpen, onAdmin
         </div>
 
         <div className={"pl-prods" + (products.ops && products.ai ? "" : " one")}>
-          {products.ops && (
-            <section className="pl-card ops" aria-label={PRODUCTS.ops.name}>
-              <div className="pl-top">
-                <div className="pl-ph"><span className="pl-logo">AO</span><div><h2>{PRODUCTS.ops.name}</h2><small>{PRODUCTS.ops.sub} · {PRODUCTS.ops.who}</small></div><span className="pl-tag">Operations</span></div>
-                <p>Agents watch OpenShift, VMs and the cloud, find root causes, raise ServiceNow tickets and propose fixes you approve. Rehearse changes on Ops Twin, and govern who can access which cluster.</p>
-              </div>
-              <div className="pl-kpis">
-                <div className={ops?.awaiting ? "w" : ""}>{ops ? <b>{fmt(ops.awaiting)}</b> : <Sk />}<span>need{ops?.awaiting === 1 ? "s" : ""} your approval · all clusters</span></div>
-                <div>{ops ? <b>{fmt(ops.incidents)}</b> : <Sk />}<span>active incidents · all clusters</span></div>
-                <div className={ops && ops.healthy === ops.clusters ? "g" : ops ? "w" : ""}>{ops ? <b>{ops.healthy} / {ops.clusters}</b> : <Sk />}<span>clusters reachable</span></div>
-              </div>
-              <div className="pl-body">
-                {ops?.top ? <div className="pl-att"><b>{ops.awaiting}</b><span><b>{ops.top.title || ops.top}</b>{ops.top.cluster ? ` on ${lbl(ops.top.cluster)}` : ""} · fix ready to approve</span></div>
-                  : ops ? <div className="pl-att ok"><b>✓</b><span>Nothing is waiting for you</span></div> : <div className="pl-att idle"><Sk /></div>}
-                {ops?.rows?.length > 0 && (
-                  <table className="pl-fleet" aria-label="Clusters">
-                    <thead><tr><th>Cluster</th><th>Incidents</th><th>Approvals</th></tr></thead>
-                    <tbody>{ops.rows.slice(0, 4).map((r) => (
-                      <tr key={r.cluster}><td><i className={"pl-st " + (r.reachable ? "ok" : "bad")} aria-label={r.reachable ? "reachable" : "not reachable"} />{lbl(r.cluster)}</td>
-                        <td>{r.incidents ?? <span className="pl-na" title="No live data from this cluster">—</span>}</td><td className={r.awaiting ? "w" : ""}>{r.awaiting ?? <span className="pl-na">—</span>}</td></tr>
-                    ))}</tbody>
-                  </table>
-                )}
-                {ops?.rows?.length > 4 && <span className="pl-more">and {ops.rows.length - 4} more cluster{ops.rows.length - 4 === 1 ? "" : "s"}</span>}
-                <div className="pl-line2">{ops?.mttr ? <>Mean time to resolve <b>{ops.mttr}</b> · last 30 days, all clusters</> : null}</div>
-                <div className="pl-lbl">Inside</div>
-                <div className="pl-mods">{["Dashboard", "AI Chat", "AI Operations", "Audit", "Ops Twin", "User & Access", "VM Migration", "ServiceNow"].map((m) => <span key={m}>{m}</span>)}</div>
-                <div className="pl-foot">
-                  <button className="pl-open" onClick={() => onOpen("ops")}>Open {PRODUCTS.ops.name} →</button>
-                  <label className="pl-def"><input type="checkbox" checked={def === "ops"} onChange={() => toggleDef("ops")} /> Open this by default</label>
+          {products.ops && (() => {
+            const down = ops ? ops.clusters - ops.healthy : 0;
+            const tone = !ops ? "" : down ? "warn" : ops.awaiting ? "info" : "ok";
+            return (
+              <section className="pl-card2 ops" aria-label={PRODUCTS.ops.name}>
+                <div className="pl-c-head"><span className="pl-logo">AO</span><div><h2>{PRODUCTS.ops.name}</h2><small>{PRODUCTS.ops.sub}</small></div></div>
+                <p>Agents watch OpenShift, VMs and the cloud, find root causes, raise ServiceNow tickets and propose fixes you approve.</p>
+                <div className="pl-status">{ops ? <><i className={"pl-st " + tone} aria-hidden="true" /><span>
+                  {[`${ops.clusters} cluster${ops.clusters === 1 ? "" : "s"}${down ? ` · ${down} not reachable` : ""}`, ops.incidents != null ? `${ops.incidents} active incident${ops.incidents === 1 ? "" : "s"}` : null, ops.awaiting ? `${ops.awaiting} awaiting approval` : null].filter(Boolean).join(" · ")}
+                </span></> : <Sk />}</div>
+                <div className="pl-c-foot">
+                  <button className="pl-open" onClick={() => onOpen("ops")}>Open</button>
+                  <label className="pl-def"><input type="checkbox" checked={def === "ops"} onChange={() => toggleDef("ops")} /> Open by default</label>
                 </div>
-              </div>
-            </section>
-          )}
-          {products.ai && (
-            <section className="pl-card ai" aria-label={PRODUCTS.ai.name}>
-              <div className="pl-top">
-                <div className="pl-ph"><span className="pl-logo">AI</span><div><h2>{PRODUCTS.ai.name}</h2><small>{PRODUCTS.ai.sub} · {PRODUCTS.ai.who}</small></div><span className="pl-tag">AI infrastructure</span></div>
-                <p>Run open models on your own GPUs: model catalogue and deployment, GPU sharing, a private router with guardrails, and usage, cost and evidence of what stayed on-prem.</p>
-              </div>
-              <div className="pl-kpis">
-                <div className={ai && ai.total && ai.ready === ai.total ? "g" : ""}>{ai ? <b>{ai.total ? `${ai.ready} / ${ai.total}` : "—"}</b> : <Sk />}<span>models serving · all GPU clusters</span></div>
-                <div>{ai ? <b>{ai.memUsedPct != null ? `${ai.memUsedPct}%` : ai.gpu != null ? `${Math.round(ai.gpu)}%` : "—"}</b> : <Sk />}<span>{ai?.memUsedPct != null ? `GPU memory in use${ai.cards ? ` · ${ai.cards} GPUs` : ""}` : "GPU utilisation"}</span></div>
-                <div className="g">{ai ? <b>{ai.onPrem != null ? `${ai.onPrem}%` : "—"}</b> : <Sk />}<span>answers kept on-prem</span></div>
-              </div>
-              <div className="pl-body">
-                {ai?.off ? <div className="pl-att idle">Switched off. An admin turns it on in Administration → Settings → Private AI.</div>
-                  : ai?.error ? <div className="pl-att idle">Could not read the Private AI Factory.</div>
-                    : ai ? <div className={"pl-att" + (ai.total && ai.ready === ai.total ? " ok" : "")}><b>{ai.total && ai.ready === ai.total ? "✓" : "!"}</b><span><b>{ai.total && ai.ready === ai.total ? "All models healthy" : `${ai.total - ai.ready} model${ai.total - ai.ready === 1 ? "" : "s"} not ready`}</b>{ai.tokens ? ` · ${fmt(ai.tokens)} tokens this session` : ""}{ai.saved ? ` · $${fmt(ai.saved)} cloud cost avoided` : ""}</span></div>
-                      : <div className="pl-att idle"><Sk /></div>}
-                {ai?.rows?.length > 0 && (
-                  <table className="pl-fleet" aria-label="GPU clusters">
-                    <thead><tr><th>GPU cluster</th><th>GPUs</th><th>Models</th><th>Utilisation</th></tr></thead>
-                    <tbody>{ai.rows.slice(0, 4).map((r) => (
-                      <tr key={r.cluster}><td><i className={"pl-st " + (r.total && r.ready === r.total ? "ok" : r.ready ? "warn" : "bad")} />{r.label || lbl(r.cluster)}{r.preferred ? <span className="pl-pref">primary</span> : null}</td>
-                        <td>{r.cards ? `${r.cards}${r.gpuModel ? ` × ${r.gpuModel}` : ""}` : "—"}</td><td>{r.total ? `${r.ready} / ${r.total}` : "—"}</td><td>{r.util != null ? `${r.util}%` : "—"}</td></tr>
-                    ))}</tbody>
-                  </table>
-                )}
-                <div className="pl-lbl">Inside</div>
-                <div className="pl-mods">{["Overview", "Models", "GPU infrastructure", "Usage & cost", "AI governance", "Demo centre"].map((m) => <span key={m}>{m}</span>)}</div>
-                <div className="pl-foot">
-                  <button className="pl-open" onClick={() => onOpen("ai")}>Open {PRODUCTS.ai.name} →</button>
-                  <label className="pl-def"><input type="checkbox" checked={def === "ai"} onChange={() => toggleDef("ai")} /> Open this by default</label>
+              </section>
+            );
+          })()}
+          {products.ai && (() => {
+            const all = ai && ai.total && ai.ready === ai.total;
+            const tone = !ai || ai.off || ai.error ? "" : all ? "ok" : "warn";
+            return (
+              <section className="pl-card2 ai" aria-label={PRODUCTS.ai.name}>
+                <div className="pl-c-head"><span className="pl-logo">AI</span><div><h2>{PRODUCTS.ai.name}</h2><small>{PRODUCTS.ai.sub}</small></div></div>
+                <p>Run open models on your own GPUs, with a private router and guardrails, and evidence of what stayed on-prem.</p>
+                <div className="pl-status">{!ai ? <Sk /> : ai.off ? <span>Switched off · turn it on in Settings → Private AI</span> : <><i className={"pl-st " + tone} aria-hidden="true" /><span>
+                  {[ai.gpuClusters != null ? `${ai.gpuClusters} GPU cluster${ai.gpuClusters === 1 ? "" : "s"}` : null, ai.total ? `${ai.ready} of ${ai.total} models serving` : null, ai.onPrem != null ? `${ai.onPrem}% answered on-prem` : null].filter(Boolean).join(" · ")}
+                </span></>}</div>
+                <div className="pl-c-foot">
+                  <button className="pl-open" onClick={() => onOpen("ai")}>Open</button>
+                  <label className="pl-def"><input type="checkbox" checked={def === "ai"} onChange={() => toggleDef("ai")} /> Open by default</label>
                 </div>
-              </div>
-            </section>
-          )}
+              </section>
+            );
+          })()}
         </div>
 
         {products.ops && products.ai && (
