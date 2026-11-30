@@ -121,6 +121,16 @@ function allModels() {
   return out;
 }
 
+/**
+ * For the launcher: how many connected models answer, using the router's
+ * cached health checks (a few seconds old at most). No GPU or cluster reads.
+ */
+export async function modelHealthSummary() {
+  const list = allModels();
+  const checks = await Promise.all(list.map((m) => router.checkHealth(m).then((h) => !!h.ok).catch(() => false)));
+  return { total: list.length, ready: checks.filter(Boolean).length };
+}
+
 async function modelsNow(cluster = null) {
   const list = allModels().filter((m) => !cluster || !m.cluster || m.cluster === cluster);
   return Promise.all(list.map(async (m) => {

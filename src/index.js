@@ -2669,90 +2669,68 @@ async function startSSE() {
   const sessions = new Map();
 
   // ── Launcher summary (products) ──
-  const _summary = { at: 0, ops: null, ai: null, running: null };
+  // Deliberately cheap: cluster reachability from the heartbeats the hub
+  // already has, and model readiness from the router's cached health checks.
+  // It refreshes only while someone has the launcher open, never while the
+  // Private AI page is loading, and backs off from a model read that times
+  // out. LAUNCHER_SUMMARY=off keeps only the free cluster figures.
+  const _summary = { at: 0, ops: null, ai: null, running: null, viewedAt: 0, aiBackoffUntil: 0 };
+  let _ccBusyAt = 0;   // last time the Private AI page asked for its data
   const within = (p, ms, fallback = null) => Promise.race([p.catch(() => fallback), new Promise((r) => { const t = setTimeout(() => r(fallback), ms); if (t.unref) t.unref(); })]);
+  const summaryOff = () => String(process.env.LAUNCHER_SUMMARY || "").toLowerCase() === "off";
+  const opsFromHeartbeats = async () => {
+    const SP = await import("./services/spoke-proxy.js");
+    const spokes = SP.getAllSpokes();
+    const fresh = (a) => !!(a?.lastHeartbeat && Date.now() - Date.parse(a.lastHeartbeat) < 300_000);
+    const agents = [..._connectedAgents.values()].filter((a) => a.clusterName && a.clusterName !== "local" && a.clusterName !== HUB_AGENT_CLUSTER);
+    const names = [...new Set([...Object.keys(spokes), ...agents.map((a) => a.clusterName)])].filter((n) => n !== "local" && n !== HUB_AGENT_CLUSTER);
+    const rows = [{ cluster: "local", reachable: true }, ...names.map((n) => {
+      const a = agents.find((x) => x.clusterName === n || String(x.clusterName).toLowerCase() === String(n).toLowerCase());
+      return { cluster: n, reachable: fresh(a) || spokes[n]?.healthy === true };
+    })];
+    return { clusters: rows.length, healthy: rows.filter((r) => r.reachable).length, rows };
+  };
   const refreshSummary = () => {
     if (_summary.running) return _summary.running;
     _summary.running = (async () => {
-      // ── Agentic Operations: every cluster, not just the hub ──
-      const SP = await import("./services/spoke-proxy.js");
-      const spokes = SP.getAllSpokes();
-      const agentOf = (name) => [..._connectedAgents.values()].find((a) => a.clusterName === name || String(a.clusterName).toLowerCase() === String(name).toLowerCase());
-      const fresh = (a) => !!(a?.lastHeartbeat && Date.now() - Date.parse(a.lastHeartbeat) < 300_000);
-      const readSpoke = async (name, path) => {
-        const base = spokes[name]?.url || spokes[name]?.spokeUrl || spokes[name];
-        if (!base || typeof base !== "string") return null;
-        const headers = { Accept: "application/json" };
-        if (process.env.USER_ACCESS_SPOKE_TOKEN) headers.Authorization = `Bearer ${process.env.USER_ACCESS_SPOKE_TOKEN}`;
-        const r = await within(SP.fedFetch(new URL(path, base).toString(), { headers, signal: AbortSignal.timeout(8000) }), 9000, null);
-        return r && r.ok ? r.json().catch(() => null) : null;
-      };
-      const rows = [];
-      try {
-        const OR = await import("./services/incident-orchestrator.js");
-        const { detectIncidents } = await import("./services/incident-detector.js");
-        const [sess, det] = await Promise.all([within(OR.listSessions({}), 8000, []), featureFlags.incidentAutoDetect() ? within(detectIncidents(), 15000, null) : Promise.resolve(null)]);
-        const aw = (sess || []).filter((x) => x.state === "awaiting_approval");
-        rows.push({ cluster: "local", reachable: true, awaiting: aw.length, top: aw[0]?.title || null, incidents: det ? (det.incidents || []).length : null });
-      } catch { rows.push({ cluster: "local", reachable: true, awaiting: null, incidents: null }); }
-      const names = [...new Set([...Object.keys(spokes), ...[..._connectedAgents.values()].map((a) => a.clusterName)])].filter((n) => n && n !== "local" && n !== HUB_AGENT_CLUSTER);
-      await Promise.all(names.map(async (n) => {
-        const [se, de] = spokes[n] ? await Promise.all([readSpoke(n, "/api/intelligence/incident-sessions"), readSpoke(n, "/api/intelligence/detected-incidents")]) : [null, null];
-        const aw = (se?.sessions || []).filter((x) => x.state === "awaiting_approval");
-        rows.push({ cluster: n, reachable: !!(se || de) || fresh(agentOf(n)) || spokes[n]?.healthy === true, live: !!(se || de), awaiting: se ? aw.length : null, top: aw[0]?.title || null, incidents: de ? (de.incidents || []).length : null });
-      }));
-      const sum = (k) => rows.reduce((a, r) => a + (r[k] || 0), 0);
-      let mttrMin = null;
-      try { const st = await within(getLifecycleIncidentStats({ days: 30 }), 8000, null); mttrMin = st?.avgMTTR != null ? Math.round(st.avgMTTR) : null; } catch { /* optional */ }
-      const topRow = rows.find((r) => r.top);
-      const ops = { clusters: rows.length, healthy: rows.filter((r) => r.reachable).length, awaiting: sum("awaiting"), incidents: sum("incidents"),
-        top: topRow ? { title: topRow.top, cluster: topRow.cluster } : null, mttrMin,
-        rows: rows.sort((a, b) => (b.awaiting || 0) - (a.awaiting || 0) || (b.incidents || 0) - (a.incidents || 0)) };
-
-      // ── Private AI Factory: every GPU cluster ──
-      let ai = null;
-      try {
-        const CC = await import("./services/private-ai/command-center.js");
-        if (!CC.commandCenterEnabled()) ai = { off: true };
-        else {
-          const FY = await import("./services/private-ai/factory.js");
-          const FL = await import("./services/private-ai/fleet.js");
-          const cl = (await import("./services/private-ai/settings.js")).effectiveSettings().cluster;
-          const [fleet, d] = await Promise.all([within(FY.fleetWithHealth(FL), 20000, null), within(CC.commandCenterState({ cluster: cl }), 25000, null)]);
-          if (fleet || d) {
-            const t = d?.act1?.traffic || {};
-            const mods = d ? [...(d.act1?.models || []), ...(d.act1?.embed ? [d.act1.embed] : [])] : [];
-            ai = {
-              ready: fleet?.totals?.modelsReady ?? mods.filter((m) => m.health?.ok).length, total: fleet?.totals?.models ?? mods.length,
-              gpuClusters: fleet?.totals?.clusters ?? 1, cards: fleet?.totals?.cards ?? null, memUsedPct: fleet?.totals?.memUsedPct ?? null,
-              gpu: d?.scorecard?.gpuAvgUtil ?? null, onPrem: t.total ? Math.round(((t.onPrem ?? t.total) / t.total) * 100) : null,
-              tokens: d?.scorecard?.tokens ?? null, saved: d?.scorecard?.costAvoided ?? null,
-              rows: (fleet?.clusters || []).map((c) => ({ cluster: c.cluster, label: c.label, cards: c.cards, gpuModel: c.gpuModel, util: c.avgUtilPct ?? null, ready: (c.models || []).filter((m) => m.ready).length, total: (c.models || []).length, preferred: !!c.preferred })),
-            };
-          } else ai = _summary.ai;
-        }
-      } catch { ai = _summary.ai; }
+      const ops = await opsFromHeartbeats().catch(() => _summary.ops);
+      let ai = _summary.ai;
+      const pageBusy = Date.now() - _ccBusyAt < 15_000;
+      if (!summaryOff() && !pageBusy && Date.now() >= _summary.aiBackoffUntil) {
+        try {
+          const CC = await import("./services/private-ai/command-center.js");
+          if (!CC.commandCenterEnabled()) ai = { off: true };
+          else {
+            const FY = await import("./services/private-ai/factory.js");
+            const FL = await import("./services/private-ai/fleet.js");
+            const h = await within(FY.modelHealthSummary(), 6000, null);
+            if (h) ai = { ready: h.ready, total: h.total, gpuClusters: Math.max(1, FL.fleetClusters().length) };
+            else _summary.aiBackoffUntil = Date.now() + 5 * 60_000;   // slow: leave it alone for 5 minutes
+          }
+        } catch { /* keep the last figures */ }
+      }
       _summary.ops = ops; _summary.ai = ai; _summary.at = Date.now();
     })().finally(() => { _summary.running = null; });
     return _summary.running;
   };
   const launcherSummary = async ({ fresh = false } = {}) => {
-    if (fresh) await within(refreshSummary(), 15000, null);              // the Refresh button
-    else if (!_summary.at) await within(refreshSummary(), 6000, null);   // first ever read: wait a little
-    if (!fresh && _summary.at && Date.now() - _summary.at > 30_000) refreshSummary();   // stale: refresh behind the scenes
-    const agents = [..._connectedAgents.values()];
+    _summary.viewedAt = Date.now();
+    if (fresh) { _summary.aiBackoffUntil = 0; await within(refreshSummary(), 8000, null); }
+    else if (!_summary.at) await within(refreshSummary(), 4000, null);
+    else if (Date.now() - _summary.at > 60_000) refreshSummary();
     return {
       at: _summary.at ? new Date(_summary.at).toISOString() : null, ops: _summary.ops, ai: _summary.ai,
       platform: {
-        clusters: 1 + agents.filter((a) => a.clusterName !== HUB_AGENT_CLUSTER).length,
+        clusters: _summary.ops?.clusters ?? 1,
         servicenow: !!process.env.SERVICENOW_INSTANCE,
         products: ["PRODUCT_AGENTIC_OPS", "PRODUCT_PRIVATE_AI"].filter((k) => String(process.env[k] ?? "").toLowerCase() !== "false").length,
       },
     };
   };
   if (MCP_MODE !== "spoke") {
-    const ts0 = setTimeout(() => refreshSummary().catch(() => {}), 20_000); if (ts0.unref) ts0.unref();
-    const ts = setInterval(() => refreshSummary().catch(() => {}), 30_000); if (ts.unref) ts.unref();
+    // Only while someone has the launcher open (asked in the last 2 minutes).
+    const ts = setInterval(() => { if (Date.now() - _summary.viewedAt < 120_000) refreshSummary().catch(() => {}); }, 60_000);
+    if (ts.unref) ts.unref();
   }
 
   const httpServer = createServer(async (req, res) => withAgentContext(async () => {
@@ -9610,6 +9588,7 @@ spec:
       return sendJson(res, 200, { ops: !off(process.env.PRODUCT_AGENTIC_OPS), ai: !off(process.env.PRODUCT_PRIVATE_AI), aiOn, mcp: { sse: "/sse", message: "/message" } });
     }
     if (url.pathname === "/api/command-center" || url.pathname.startsWith("/api/command-center/") || url.pathname === "/api/private-ai/traffic") {
+      _ccBusyAt = Date.now();   // the Private AI page has priority over the launcher's read
       const CC = await import("./services/private-ai/command-center.js");
       // The GPU cluster chosen in Settings → Private AI, unless the request names one.
       const cluster = url.searchParams.get("cluster") || (await import("./services/private-ai/settings.js")).effectiveSettings().cluster;
