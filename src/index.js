@@ -104,6 +104,7 @@ import { getDeprecatedAPIConsumers } from "./tools/api-consumers.js";
 import { getGpuOverview, getGpuHistory, registerGpuTools } from "./tools/gpu-metrics.js";
 import { registerOpsTwinTools } from "./tools/ops-twin-tools.js";
 import { registerAccessTools } from "./tools/access-tools.js";
+import { registerGraphTools } from "./tools/graph-tools.js";
 import { remember as fleetRemember, recall as fleetRecall, memoryStats as fleetMemoryStats } from "./services/fleet-memory.js";
 import {
   listActions,
@@ -298,6 +299,7 @@ function createMcpServer() {
     ["registerGpuTools",            registerGpuTools],
     ["registerOpsTwinTools",        registerOpsTwinTools],
     ["registerAccessTools",         registerAccessTools],
+    ["registerGraphTools",          registerGraphTools],
     ["registerNetworkTools",        registerNetworkTools],
     ["registerGenericTools",        registerGenericTools],
     ["registerMustGatherTools",     registerMustGatherTools],
@@ -387,6 +389,55 @@ const MCP_MODE = (process.env.MCP_MODE || "hub").toLowerCase(); // hub | spoke |
 // "local-cluster" pattern). Requests with ?cluster=local are routed to it
 // through the same spoke pipeline as every other cluster when registered.
 const HUB_AGENT_CLUSTER = process.env.HUB_AGENT_CLUSTER || "hub-cluster";
+
+// ── Fleet knowledge graph helpers (hub) ──
+// The clusters whose graph the hub keeps: every registered agent, or this
+// process's own cluster when no agent is registered.
+function graphClusters() {
+  const names = Object.keys(getAllSpokes() || {});
+  return names.length ? names.map((name) => ({ name })) : [{ name: "local" }];
+}
+const _graphToken = () => process.env.HUB_API_TOKEN || process.env.MCP_API_TOKEN || "";
+/** GET a cluster's graph endpoint: from its agent, or in this process for "local". */
+async function graphAsk(cluster, pathAndQuery) {
+  if (hasSpoke(cluster)) {
+    const headers = { Accept: "application/json" };
+    if (_graphToken()) headers.Authorization = `Bearer ${_graphToken()}`;
+    const r = await fedFetch(new URL(pathAndQuery, getSpokeUrl(cluster)).toString(), { headers, signal: AbortSignal.timeout(60_000) })
+      .catch((e) => { throw Object.assign(new Error(`${cluster} did not answer (${e.message})`), { status: 502 }); });
+    if (r.status === 404) throw Object.assign(new Error(`The agent on ${cluster} is an older version: redeploy it for the knowledge graph`), { status: 502 });
+    if (!r.ok) throw Object.assign(new Error(`${cluster} answered ${r.status}`), { status: 502 });
+    return r.json();
+  }
+  if (cluster !== "local") throw Object.assign(new Error(`${cluster} has no agent`), { status: 502 });
+  const KG = await import("./services/knowledge-graph/index.js");
+  const u = new URL(pathAndQuery, "http://x");
+  if (u.pathname === "/api/graph/export") return (await KG.clusterGraph("local")).toJSON();
+  const p = Object.fromEntries(u.searchParams);
+  return KG.ask("local", u.pathname.replace("/api/graph/", ""), { ...p, verb: p.verb || "*", resource: p.resource || "*" });
+}
+const _graphSync = { running: null, at: null };
+function graphFleetSync() {
+  if (_graphSync.running) return _graphSync.running;
+  _graphSync.running = (async () => {
+    const KG = await import("./services/knowledge-graph/index.js");
+    try { return await KG.syncFleet(graphClusters(), (c) => graphAsk(c, "/api/graph/export")); }
+    finally { _graphSync.at = new Date().toISOString(); _graphSync.running = null; }
+  })();
+  return _graphSync.running;
+}
+/** Traffic CSV: source,destination,bytes (a header row is skipped; extra columns are ignored). */
+function parseFlowCsv(text = "") {
+  const rows = [];
+  for (const line of String(text).split(/\r?\n/).slice(0, 200_001)) {
+    const c = line.split(/[,;\t]/).map((x) => x.trim().replace(/^"|"$/g, ""));
+    if (c.length < 3) continue;
+    const bytes = Number(c[2]);
+    if (!Number.isFinite(bytes)) continue; // header or bad row
+    rows.push({ src: c[0], dst: c[1], bytes });
+  }
+  return rows;
+}
 
 // MCP server version — used for drift detection across clusters
 const _MCP_PKG_VERSION = (() => {
@@ -2244,6 +2295,27 @@ async function startSSE() {
         if (t2.unref) t2.unref();
       }
     } catch (e) { console.error("[user-access] not started:", e.message); }
+    // Fleet knowledge graph (services/knowledge-graph): each agent builds its own
+    // cluster's graph; the hub pulls them into memory, PostgreSQL history and
+    // (with NEO4J_URL) Neo4j. KNOWLEDGE_GRAPH=off turns it off.
+    try {
+      const KG = await import("./services/knowledge-graph/index.js");
+      KG.configureGraph({
+        ocp: { fetch: ocpFetch },
+        scans: async () => Object.values(getScanResults() || {}).flatMap((r) => r?.results || []),
+        kev: getKevSet,
+      });
+      if (KG.enabled() && MCP_MODE !== "spoke") {
+        KG.stores({ dbQuery: dbEnabled() ? dbQuery : null });
+        const neo = KG.storeOf("neo4j");
+        if (neo) neo.init().then(() => console.log("[knowledge-graph] Neo4j connected")).catch((e) => console.error("[knowledge-graph] Neo4j not reachable:", e.message));
+        const every = Math.max(60_000, Number(process.env.KNOWLEDGE_GRAPH_SYNC_MS) || 900_000);
+        const tick = () => graphFleetSync().catch((e) => console.error("[knowledge-graph] sync:", e.message));
+        const t1 = setTimeout(tick, 90_000); if (t1.unref) t1.unref();
+        const t2 = setInterval(tick, every); if (t2.unref) t2.unref();
+        console.log(`[knowledge-graph] fleet sync every ${Math.round(every / 60000)} min${neo ? " · Neo4j" : ""}${dbEnabled() ? " · PostgreSQL history" : ""}`);
+      }
+    } catch (e) { console.error("[knowledge-graph] not started:", e.message); }
     // Ops Twin: what-if simulations on a live copy of this cluster (read-only).
     // DCGM power and temperature per card are optional enrichment, bounded so a
     // slow Prometheus never holds up a simulation.
@@ -2855,6 +2927,8 @@ async function startSSE() {
         p === "/api/ops-twin/failover" ||
         // User & Access runs on the hub and reaches each cluster itself.
         p.startsWith("/api/user-access") ||
+        // The fleet knowledge graph is kept on the hub.
+        p.startsWith("/api/graph-fleet") ||
         // The product list is the hub's.
         p === "/api/products" || p === "/api/products/summary" ||
         p.startsWith("/api/auth");
@@ -10028,6 +10102,90 @@ spec:
         const AIp = await import("./services/access-insights.js");
         const allowSelf = getAuthMode() === "none" || (String(process.env.USER_ACCESS_ALLOW_SELF_APPROVE).toLowerCase() === "true" && !(await AIp.selfApprovalBlocked()));
         return sendJson(res, 200, await UA.approveRequest(m[1], actor, { allowSelf, ctx }));
+      } catch (e) {
+        return sendJson(res, e.status || 500, { error: e.message });
+      }
+    }
+
+    // Fleet knowledge graph: one cluster's graph, answered by that cluster's agent.
+    if (url.pathname === "/api/graph" || url.pathname.startsWith("/api/graph/")) {
+      const KG = await import("./services/knowledge-graph/index.js");
+      const kgCluster = MCP_MODE === "spoke" ? "local" : (url.searchParams.get("cluster") || "local");
+      const q = (k, max = 253) => (url.searchParams.get(k) || "").slice(0, max) || null;
+      const isAdmin = checkPermission(req, "manage") || req.user?.method === "token" || getAuthMode() === "none";
+      try {
+        if (req.method !== "GET") return sendJson(res, 405, { error: "Method not allowed" });
+        if (!KG.enabled()) return sendJson(res, 200, { enabled: false });
+        const fresh = url.searchParams.get("refresh") === "true";
+        if (url.pathname === "/api/graph") return sendJson(res, 200, { enabled: true, ...KG.summary(await KG.clusterGraph(kgCluster, { fresh })) });
+        if (url.pathname === "/api/graph/export") {
+          if (!isAdmin) return sendJson(res, 403, { error: "Admins only" });
+          return sendJson(res, 200, (await KG.clusterGraph(kgCluster, { fresh })).toJSON());
+        }
+        // Who holds what is an administrator's question.
+        if (["/api/graph/access", "/api/graph/who-can", "/api/graph/hidden-admins"].includes(url.pathname) && !isAdmin) return sendJson(res, 403, { error: "Access paths are shown to admins" });
+        if (url.pathname === "/api/graph/access") return sendJson(res, 200, await KG.ask(kgCluster, "access", { user: q("user"), verb: q("verb", 64) || "*", resource: q("resource", 64) || "*", namespace: q("namespace"), fresh }));
+        if (url.pathname === "/api/graph/who-can") return sendJson(res, 200, await KG.ask(kgCluster, "who-can", { verb: q("verb", 64) || "get", resource: q("resource", 64) || "secrets", namespace: q("namespace"), fresh }));
+        if (url.pathname === "/api/graph/hidden-admins") return sendJson(res, 200, await KG.ask(kgCluster, "hidden-admins", { fresh }));
+        if (url.pathname === "/api/graph/blast") return sendJson(res, 200, await KG.ask(kgCluster, "blast", { node: q("node"), includeSystem: url.searchParams.get("system") === "true", fresh }));
+        if (url.pathname === "/api/graph/attack-paths") return sendJson(res, 200, await KG.ask(kgCluster, "attack-paths", { includeSystem: url.searchParams.get("system") === "true", fresh }));
+        if (url.pathname === "/api/graph/ai-bom") return sendJson(res, 200, await KG.ask(kgCluster, "ai-bom", { model: q("model"), fresh }));
+        return sendJson(res, 404, { error: "Unknown graph question" });
+      } catch (e) {
+        return sendJson(res, e.status || 500, { error: e.message });
+      }
+    }
+
+    // Fleet knowledge graph on the hub: status, sync, access across clusters,
+    // VM move groups, history and (Neo4j) read-only queries.
+    if (url.pathname === "/api/graph-fleet" || url.pathname.startsWith("/api/graph-fleet/")) {
+      const KG = await import("./services/knowledge-graph/index.js");
+      const isAdmin = checkPermission(req, "manage") || getAuthMode() === "none";
+      try {
+        if (!KG.enabled()) return sendJson(res, 200, { enabled: false });
+        if (req.method === "GET" && url.pathname === "/api/graph-fleet") {
+          const st = await KG.fleetStatus();
+          if (!st.clusters.length && !_graphSync.running) graphFleetSync().catch(() => {});
+          return sendJson(res, 200, { ...st, syncing: !!_graphSync.running, lastSync: _graphSync.at, you: { isAdmin } });
+        }
+        if (req.method === "POST" && url.pathname === "/api/graph-fleet/sync") {
+          if (!isAdmin) return sendJson(res, 403, { error: "Admins only" });
+          if (enforceRateLimit(req, res, { burst: 2, refillPerSec: 0.02 })) return;
+          return sendJson(res, 200, await graphFleetSync());
+        }
+        if (req.method === "GET" && url.pathname === "/api/graph-fleet/access") {
+          if (!isAdmin) return sendJson(res, 403, { error: "Access paths are shown to admins" });
+          const user = (url.searchParams.get("user") || "").slice(0, 253);
+          if (!user) return sendJson(res, 400, { error: "Say whose access to explain" });
+          const qs = new URLSearchParams({ user, verb: url.searchParams.get("verb") || "*", resource: url.searchParams.get("resource") || "*" });
+          if (url.searchParams.get("namespace")) qs.set("namespace", url.searchParams.get("namespace"));
+          const clusters = graphClusters();
+          return sendJson(res, 200, await KG.fleetAccess(clusters, async (c) => graphAsk(c, `/api/graph/access?${qs}`)));
+        }
+        if (req.method === "GET" && url.pathname === "/api/graph-fleet/changes") {
+          const c = (url.searchParams.get("cluster") || "").slice(0, 128), since = url.searchParams.get("since");
+          if (!c || !since || Number.isNaN(Date.parse(since))) return sendJson(res, 400, { error: "Give a cluster and a time (since=ISO date)" });
+          return sendJson(res, 200, await KG.changesSince(c, new Date(since).toISOString()));
+        }
+        if (req.method === "POST" && url.pathname === "/api/graph-fleet/move-groups") {
+          if (enforceRateLimit(req, res, { burst: 5, refillPerSec: 0.2 })) return;
+          const b = await readJsonBody(req).catch(() => ({}));
+          let flows = Array.isArray(b.flows) ? b.flows : [];
+          if (!flows.length && typeof b.csv === "string") flows = parseFlowCsv(b.csv);
+          if (!flows.length) return sendJson(res, 400, { error: "Give traffic between VMs: CSV with source, destination and bytes per day (from NSX, Aria Operations for Networks or firewall logs)" });
+          if (flows.length > 200_000) return sendJson(res, 400, { error: "Too many rows (over 200,000)" });
+          const vms = Array.isArray(b.vms) ? b.vms.slice(0, 20_000).map((v) => ({ name: String(v.name || ""), diskGB: Number(v.diskGB) || 0, app: v.app ? String(v.app) : null })) : [];
+          return sendJson(res, 200, KG.A.moveGroups({ flows, vms, minBytes: Number(b.minBytes) >= 0 ? Number(b.minBytes) : 1_000_000 }));
+        }
+        if (req.method === "POST" && url.pathname === "/api/graph-fleet/query") {
+          if (!isAdmin) return sendJson(res, 403, { error: "Admins only" });
+          const neo = KG.storeOf("neo4j");
+          if (!neo) return sendJson(res, 501, { error: "Graph queries need Neo4j (set NEO4J_URL on the hub)" });
+          if (enforceRateLimit(req, res, { burst: 5, refillPerSec: 0.2 })) return;
+          const b = await readJsonBody(req).catch(() => ({}));
+          return sendJson(res, 200, { rows: await neo.query(String(b.cypher || "").slice(0, 4000), b.params && typeof b.params === "object" ? b.params : {}) });
+        }
+        return sendJson(res, 404, { error: "Unknown fleet graph action" });
       } catch (e) {
         return sendJson(res, e.status || 500, { error: e.message });
       }
