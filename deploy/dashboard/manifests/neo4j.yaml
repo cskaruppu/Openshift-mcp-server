@@ -1,9 +1,10 @@
-# Neo4j — optional store for the fleet knowledge graph (hub only).
+# Neo4j — store for the fleet knowledge graph (hub only).
 #
-# Not applied by default. deploy.sh applies it when DEPLOY_NEO4J=true and
-# creates Secret "mcp-neo4j-auth" (random password, never in this repository).
-# Without it the knowledge graph still works: the hub keeps the latest copy in
-# memory and a short history in PostgreSQL.
+# Applied by deploy.sh by default (DEPLOY_NEO4J=false to skip), which also
+# creates Secret "mcp-neo4j-auth" (random password, never in this repository)
+# and, with NEO4J_GDS=true (default), adds the Graph Data Science plugin.
+# Without Neo4j the knowledge graph still works from the hub's copies, except
+# "Ask the graph" and saved questions.
 #
 # Licence: this uses Neo4j Community Edition (GPLv3, single instance). Clustering,
 # online backup and fine-grained security need Neo4j Enterprise (commercial).
@@ -77,6 +78,8 @@ spec:
               value: "neo4j/$(NEO4J_PASSWORD)"
             - name: NEO4J_server_memory_heap_max__size
               value: "1G"
+            - name: NEO4J_server_directories_plugins
+              value: "/plugins"
             - name: NEO4J_server_memory_pagecache_size
               value: "512M"
             # Only Bolt inside the cluster; the browser UI is not exposed.
@@ -106,6 +109,9 @@ spec:
               mountPath: /data
             - name: logs
               mountPath: /logs
+            # Writable plugin folder (Graph Data Science is downloaded here).
+            - name: plugins
+              mountPath: /plugins
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:
@@ -115,6 +121,8 @@ spec:
           persistentVolumeClaim:
             claimName: mcp-neo4j-data
         - name: logs
+          emptyDir: {}
+        - name: plugins
           emptyDir: {}
 ---
 # Only the control plane may reach Neo4j.

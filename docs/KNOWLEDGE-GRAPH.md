@@ -20,7 +20,10 @@ that mount them.
 | Vulnerability Center → **Attack paths** | CVEs ranked by real exposure | which critical CVEs an attacker can reach from the internet, and which sensitive data they could get to |
 | Automation Hub → VM Migration Agent → analysis → **Move groups** | waves from real traffic | which VMs must move together; blockers; outside systems |
 | Private AI Factory → **AI-BOM** | AI bill of materials | each model's data, GPU nodes, serving, apps that call it; ISO/IEC 42001 and EU AI Act evidence; single points of failure |
-| Automation Hub → **Knowledge graph** | status | per-cluster freshness, stores, read-only Cypher (Neo4j) |
+| Automation Hub → **Knowledge graph** → Explore | the whole fleet as one interactive graph | search anything, click to expand, facts about the selected thing; saved questions |
+| Automation Hub → **Knowledge graph** → Ask the graph | plain English → read-only Cypher (Neo4j) | "Who has cluster-admin on any cluster?" — answer, graph, table and the query used |
+| Automation Hub → **Knowledge graph** → Insights | graph algorithms over the fleet | single points of failure (incl. key people), app communities, shortest attack paths |
+| Automation Hub → **Knowledge graph** → Status | freshness and stores | per cluster: synced, stale, error; Rebuild now |
 | AI Chat and MCP clients | tools | `graph_blast_radius`, `graph_access_paths`, `graph_attack_paths`, `graph_ai_bom` |
 
 ## Labels that add business meaning
@@ -61,16 +64,28 @@ Each sync replaces a cluster's part entirely, so a store never keeps a link
 the cluster no longer has. A cluster that cannot be reached keeps its last copy,
 marked stale.
 
-### Neo4j (optional)
+### Neo4j (on by default)
 
-```bash
-DEPLOY_NEO4J=true ./deploy/dashboard/deploy.sh
-```
-
-Creates Secret `mcp-neo4j-auth` (random password, URL) and
+`./deploy/dashboard/deploy.sh` deploys Neo4j on the hub unless `DEPLOY_NEO4J=false`.
+It creates Secret `mcp-neo4j-auth` (random password, URL) and
 `deploy/dashboard/manifests/neo4j.yaml` (Community Edition, 10 GiB volume, Bolt
-only, reachable only from the control plane). The control plane picks up
-`NEO4J_URL` / `NEO4J_PASSWORD` from the Secret on its next restart.
+only, reachable only from the control plane). With `NEO4J_GDS=true` (default)
+the container downloads the Graph Data Science plugin at start, used for
+PageRank in Insights; set `NEO4J_GDS=false` where the hub has no internet (the
+built-in ranking is used instead). The control plane picks up `NEO4J_URL` /
+`NEO4J_PASSWORD` from the Secret on its next restart.
+
+What needs Neo4j: **Ask the graph** and saved questions (Cypher), and GDS
+PageRank. Explore, Insights and every agent screen work without it.
+
+### Ask the graph and your AI model
+
+The question, the graph's schema and the result rows (at most 30, for the
+one-line answer) go to the AI model configured on the hub. To keep them on the
+on-prem models, set `KG_ASK_PROVIDER=private` on the hub. Every generated query
+is checked before it runs (no writes, no procedures, at most 200 rows,
+10 seconds), runs in a read-only Neo4j session, is shown on screen and is
+written to the audit trail.
 
 To use an existing Neo4j instead, set on the hub: `NEO4J_URL`
 (`bolt://` or `neo4j+s://`), `NEO4J_USER`, `NEO4J_PASSWORD` (from a Secret),
@@ -87,10 +102,15 @@ without Neo4j.
 |---|---|---|
 | `KNOWLEDGE_GRAPH` | `on` | `off` turns every part off (the screens say so) |
 | `KNOWLEDGE_GRAPH_SYNC_MS` | `900000` | how often the hub pulls each cluster's graph (minimum 60 s) |
+| `DEPLOY_NEO4J` (deploy.sh) | `true` | deploy Neo4j on the hub |
+| `NEO4J_GDS` (deploy.sh) | `true` | add the Graph Data Science plugin (needs internet at Neo4j start) |
+| `KG_ASK_PROVIDER` | (hub default) | `private` sends Ask the graph to the on-prem models only |
 
 ## Who sees what
 
-Access paths, who-can and the raw graph export are for admins. Blast radius,
+Access paths, who-can, the raw graph export and the Knowledge graph page
+(Explore, Ask, Insights) are for admins: they show who holds what on every
+cluster. Blast radius,
 attack paths and the AI-BOM follow the normal read permission. Cypher on the
 Knowledge graph page is read-only (writes and procedures are refused) and
 admin-only.

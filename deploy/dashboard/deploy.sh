@@ -359,9 +359,11 @@ if ! $CLI get secret mcp-redis-auth -n "$NS" &>/dev/null; then
   unset REDIS_PW
 fi
 $CLI apply -f "$K8S_DIR/redis.yaml" 2>&1 | grep -v "is invalid" || true
-# Optional: Neo4j for the fleet knowledge graph (DEPLOY_NEO4J=true). Without it
-# the graph is kept in memory and PostgreSQL.
-if [ "${DEPLOY_NEO4J:-false}" = "true" ]; then
+# Neo4j for the fleet knowledge graph: on by default (DEPLOY_NEO4J=false to skip).
+# Without it the graph is kept in memory and PostgreSQL, and "Ask the graph" is off.
+# NEO4J_GDS=true (default) adds the Graph Data Science plugin, downloaded by the
+# Neo4j container at start; set NEO4J_GDS=false where the hub has no internet.
+if [ "${DEPLOY_NEO4J:-true}" = "true" ]; then
   if ! $CLI get secret mcp-neo4j-auth -n "$NS" &>/dev/null; then
     NEO_PW=$(openssl rand -hex 24 2>/dev/null || head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')
     printf '%s' "$NEO_PW" | $CLI create secret generic mcp-neo4j-auth -n "$NS" --from-file=password=/dev/stdin \
@@ -370,6 +372,13 @@ if [ "${DEPLOY_NEO4J:-false}" = "true" ]; then
     unset NEO_PW
   fi
   $CLI apply -f "$K8S_DIR/neo4j.yaml" 2>&1 | grep -v "is invalid" || true
+  if [ "${NEO4J_GDS:-true}" = "true" ]; then
+    $CLI -n "$NS" set env deploy/agentic-ai-neo4j NEO4J_PLUGINS='["graph-data-science"]' \
+      NEO4J_dbms_security_procedures_unrestricted='gds.*' NEO4J_dbms_security_procedures_allowlist='gds.*' >/dev/null 2>&1 || true
+  else
+    $CLI -n "$NS" set env deploy/agentic-ai-neo4j NEO4J_PLUGINS- NEO4J_dbms_security_procedures_unrestricted- NEO4J_dbms_security_procedures_allowlist- >/dev/null 2>&1 || true
+  fi
+  echo "  ✓ Neo4j applied for the knowledge graph (Graph Data Science: ${NEO4J_GDS:-true})"
 fi
 
 # 7. Control Plane deployment (MCP_MODE=control — global routes, persistence,

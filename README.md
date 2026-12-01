@@ -242,8 +242,9 @@ One map of how everything is connected across the fleet (nodes, pods, services,
 people, roles, models, vulnerabilities), read by every agent: **Access paths**
 in User & Access, **Blast radius** to the business service in Ops Twin,
 **Attack paths** in the Vulnerability Center, **Move groups** in the VM
-Migration Agent, the **AI-BOM** in the Private AI Factory, and the
-`graph_*` MCP tools. Optional Neo4j store (`DEPLOY_NEO4J=true`);
+Migration Agent, the **AI-BOM** in the Private AI Factory, the
+`graph_*` MCP tools, and the Knowledge graph page (**Explore**, **Ask the
+graph** in plain English, **Insights**). Neo4j is deployed on the hub by default;
 `KNOWLEDGE_GRAPH=off` turns it off. See [docs/KNOWLEDGE-GRAPH.md](docs/KNOWLEDGE-GRAPH.md).
 
 ### 🔍 Cluster Insights & Information Gathering
