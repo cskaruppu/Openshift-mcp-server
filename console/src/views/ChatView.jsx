@@ -612,10 +612,15 @@ export function ChatView() {
           reaction,
           reason: reason || null,
           cluster,
+          // A 👎 becomes a question for the AI quality review (AI Intelligence → Quality).
+          ...(reaction === "like" ? {} : {
+            question: String(conv.messages[msgIdx - 1]?.text || conv.messages[msgIdx - 1]?.content || "").slice(0, 400),
+            answer: String(conv.messages[msgIdx]?.text || conv.messages[msgIdx]?.content || "").slice(0, 600),
+          }),
         }),
       });
     } catch { /* silent */ }
-  }, [cluster, conv.conversationId]);
+  }, [cluster, conv.conversationId, conv.messages]);
 
   async function sendText(text) { return send(text); }
 

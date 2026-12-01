@@ -18884,6 +18884,15 @@ export async function handleFeedbackAPI(req, res) {
       // DB optional — feedback still counted via metrics
     }
 
+    // A 👎 answer joins the AI quality review queue (AI Intelligence → Quality);
+    // once an admin says what a correct answer must contain, it is asked nightly.
+    if (rating === "negative" && body.question) {
+      try {
+        const Q = await import("./ai-quality.js");
+        await Q.addFeedback({ question: body.question, answer: body.answer, reason, comment, cluster: body.cluster || "local", user: req.user?.name || null });
+      } catch { /* review queue optional */ }
+    }
+
     // Track metrics
     incCounter("mcp_chat_feedback_total", { rating });
 

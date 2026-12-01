@@ -429,6 +429,92 @@ function graphFleetSync() {
   })();
   return _graphSync.running;
 }
+// ── AI answer accuracy (hub orchestration, agent runs) ──
+async function qualityCall(cluster, method, path, body) {
+  if (hasSpoke(cluster)) {
+    const headers = { Accept: "application/json", ...(body ? { "Content-Type": "application/json" } : {}) };
+    if (_graphToken()) headers.Authorization = `Bearer ${_graphToken()}`;
+    const r = await fedFetch(new URL(path, getSpokeUrl(cluster)).toString(), { method, headers, body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(60_000) });
+    if (r.status === 404) throw new Error(`The agent on ${cluster} is an older version: redeploy it for AI accuracy runs`);
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || `${cluster} answered ${r.status}`);
+    return j;
+  }
+  if (cluster !== "local") throw new Error(`${cluster} has no agent`);
+  const u = new URL(path, "http://x");
+  if (method === "POST") return { id: aiEvalStart(body || {}) };
+  return aiEvalStatus(u.pathname.split("/").pop());
+}
+const _aiEval = new Map(); // id → job (on the agent)
+/** Start a run on this cluster: generate questions from the live cluster, ask this agent's chat, score. */
+function aiEvalStart({ custom = [], max = Number(process.env.AI_QUALITY_MAX_QUESTIONS) || 150 } = {}) {
+  const running = [..._aiEval.values()].find((j) => j.status === "running");
+  if (running) return running.id;
+  const id = `ev-${Date.now().toString(36)}`;
+  const job = { id, status: "running", done: 0, total: 0, startedAt: new Date().toISOString() };
+  _aiEval.set(id, job);
+  for (const k of [..._aiEval.keys()].slice(0, -5)) _aiEval.delete(k);
+  (async () => {
+    const Q = await import("./services/ai-quality.js");
+    const list = async (path) => { try { return (await ocpFetch(path))?.items || []; } catch { return []; } };
+    const [nodes, pods, deployments, clusteroperators] = await Promise.all([list("/api/v1/nodes"), list("/api/v1/pods?limit=5000"), list("/apis/apps/v1/deployments"), list("/apis/config.openshift.io/v1/clusteroperators")]);
+    let clusterversion = null;
+    try { clusterversion = await ocpFetch("/apis/config.openshift.io/v1/clusterversions/version"); } catch { /* not OpenShift */ }
+    const qs = [...Q.generateQuestions({ nodes, pods, deployments, clusteroperators, clusterversion }, { max }), ...(Array.isArray(custom) ? custom.slice(0, 50) : [])];
+    job.total = qs.length;
+    const port = parseInt(process.env.MCP_SERVER_PORT, 10) || 3000;
+    const tok = process.env.MCP_API_TOKEN || process.env.HUB_API_TOKEN || "";
+    const ask = async (question) => {
+      const t0 = Date.now();
+      const r = await fetch(`http://127.0.0.1:${port}/api/chat`, { method: "POST", headers: { "Content-Type": "application/json", ...(tok ? { Authorization: `Bearer ${tok}` } : {}) }, body: JSON.stringify({ message: question, stream: false, source: "ai-quality" }), signal: AbortSignal.timeout(120_000) });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.error || `chat answered ${r.status}`);
+      return { reply: j.reply || "", provider: j.provider || null, usage: j.usage || null, ms: Date.now() - t0 };
+    };
+    const results = await Q.runQuestions(qs, ask, { concurrency: Number(process.env.AI_QUALITY_CONCURRENCY) || 2, onProgress: (d) => { job.done = d; } });
+    Object.assign(job, { status: "done", finishedAt: new Date().toISOString(), results, summary: Q.summarize(results) });
+  })().catch((e) => Object.assign(job, { status: "error", error: e.message }));
+  return id;
+}
+function aiEvalStatus(id) {
+  const j = _aiEval.get(id);
+  if (!j) throw Object.assign(new Error("No such run"), { status: 404 });
+  return j;
+}
+const _quality = { running: null, progress: {} };
+/** Run every cluster (hub). Results become one record per cluster in the history. */
+function qualityFleetRun({ by = "schedule" } = {}) {
+  if (_quality.running) return _quality.running;
+  _quality.running = (async () => {
+    const Q = await import("./services/ai-quality.js");
+    const out = [];
+    for (const c of graphClusters()) {
+      _quality.progress[c.name] = { status: "starting" };
+      try {
+        const custom = await Q.customQuestions(c.name);
+        const { id } = await qualityCall(c.name, "POST", "/api/ai-eval/run", { custom });
+        let job;
+        for (let i = 0; i < 360; i++) { // up to an hour per cluster
+          await new Promise((r) => setTimeout(r, 10_000));
+          job = await qualityCall(c.name, "GET", `/api/ai-eval/run/${id}`);
+          _quality.progress[c.name] = { status: job.status, done: job.done, total: job.total };
+          if (job.status !== "running") break;
+        }
+        if (job?.status !== "done") throw new Error(job?.error || "did not finish");
+        const rec = { id: `${c.name}-${job.id}`, cluster: c.name, at: job.finishedAt, by, summary: job.summary, results: job.results };
+        await Q.saveRun(rec);
+        out.push({ cluster: c.name, accuracy: job.summary.accuracy });
+        _quality.progress[c.name] = { status: "done", accuracy: job.summary.accuracy };
+      } catch (e) {
+        _quality.progress[c.name] = { status: "error", error: e.message };
+        out.push({ cluster: c.name, error: e.message });
+      }
+    }
+    return out;
+  })().finally(() => { _quality.lastAt = new Date().toISOString(); _quality.running = null; });
+  return _quality.running;
+}
+
 /** Traffic CSV: source,destination,bytes (a header row is skipped; extra columns are ignored). */
 function parseFlowCsv(text = "") {
   const rows = [];
@@ -2319,6 +2405,26 @@ async function startSSE() {
         console.log(`[knowledge-graph] fleet sync every ${Math.round(every / 60000)} min${neo ? " · Neo4j" : ""}${dbEnabled() ? " · PostgreSQL history" : ""}`);
       }
     } catch (e) { console.error("[knowledge-graph] not started:", e.message); }
+    // AI answer accuracy: history and review queue in the hub's store; nightly run.
+    if (MCP_MODE !== "spoke") {
+      try {
+        const Q = await import("./services/ai-quality.js");
+        const { kvStore } = await import("./utils/kv-store.js");
+        Q.configureQuality({ store: kvStore });
+        if (String(process.env.AI_QUALITY_NIGHTLY || "on").toLowerCase() !== "off") {
+          const hour = Number(process.env.AI_QUALITY_HOUR ?? 1);
+          const t = setInterval(async () => {
+            const now = new Date();
+            if (now.getHours() !== hour || _quality.running) return;
+            const last = (await Q.runs())[0]?.at;
+            if (last && new Date(last).toDateString() === now.toDateString()) return;
+            qualityFleetRun({ by: "nightly" }).catch((e) => console.error("[ai-quality] nightly:", e.message));
+          }, 15 * 60_000);
+          if (t.unref) t.unref();
+          console.log(`[ai-quality] nightly accuracy run at ${hour}:00 (server time)`);
+        }
+      } catch (e) { console.error("[ai-quality] not started:", e.message); }
+    }
     // Ops Twin: what-if simulations on a live copy of this cluster (read-only).
     // DCGM power and temperature per card are optional enrichment, bounded so a
     // slow Prometheus never holds up a simulation.
@@ -2932,6 +3038,8 @@ async function startSSE() {
         p.startsWith("/api/user-access") ||
         // The fleet knowledge graph is kept on the hub.
         p.startsWith("/api/graph-fleet") ||
+        // AI answer accuracy: history and the review queue live on the hub.
+        p.startsWith("/api/ai-quality") ||
         // The product list is the hub's.
         p === "/api/products" || p === "/api/products/summary" ||
         p.startsWith("/api/auth");
@@ -10110,6 +10218,56 @@ spec:
       } catch (e) {
         return sendJson(res, e.status || 500, { error: e.message });
       }
+    }
+
+    // AI answer accuracy on this cluster (agent): start a run, read its progress.
+    if (url.pathname === "/api/ai-eval/run" || url.pathname.startsWith("/api/ai-eval/run/")) {
+      const isAdmin = checkPermission(req, "manage") || req.user?.method === "token" || getAuthMode() === "none";
+      if (!isAdmin) return sendJson(res, 403, { error: "Admins only" });
+      try {
+        if (req.method === "POST" && url.pathname === "/api/ai-eval/run") {
+          const b = await readJsonBody(req).catch(() => ({}));
+          return sendJson(res, 200, { id: aiEvalStart({ custom: Array.isArray(b.custom) ? b.custom : [] }) });
+        }
+        if (req.method === "GET") return sendJson(res, 200, aiEvalStatus(url.pathname.split("/").pop()));
+        return sendJson(res, 405, { error: "Method not allowed" });
+      } catch (e) { return sendJson(res, e.status || 500, { error: e.message }); }
+    }
+
+    // AI answer accuracy (hub): history, run now, review 👎 answers.
+    if (url.pathname === "/api/ai-quality" || url.pathname.startsWith("/api/ai-quality/")) {
+      const Q = await import("./services/ai-quality.js");
+      const isAdmin = checkPermission(req, "manage") || getAuthMode() === "none";
+      try {
+        if (req.method === "GET" && url.pathname === "/api/ai-quality") {
+          const runs = await Q.runs();
+          const latest = {};
+          for (const r of runs) if (!latest[r.cluster]) latest[r.cluster] = r;
+          const fb = await Q.feedback();
+          const { deepTier } = await import("./services/llm.js");
+          const deep = deepTier();
+          return sendJson(res, 200, {
+            latest: Object.values(latest),
+            trend: runs.slice(0, 60).map((r) => ({ cluster: r.cluster, at: r.at, accuracy: r.summary?.accuracy, madeUp: r.summary?.madeUpReachingUsers })).reverse(),
+            feedback: { new: fb.filter((f) => f.status === "new").length, accepted: fb.filter((f) => f.status === "accepted").length, items: fb.filter((f) => f.status !== "dismissed").slice(0, 50) },
+            running: !!_quality.running, progress: _quality.progress, lastAt: _quality.lastAt || null,
+            settings: { nightly: String(process.env.AI_QUALITY_NIGHTLY || "on").toLowerCase() !== "off", hour: Number(process.env.AI_QUALITY_HOUR ?? 1), deepModel: deep ? (deep.azureDeployment || deep.model || deep.provider) : null, grounding: (await import("./services/answer-grounding.js")).groundingMode(), maxQuestions: Number(process.env.AI_QUALITY_MAX_QUESTIONS) || 150 },
+            you: { isAdmin },
+          });
+        }
+        if (!isAdmin) return sendJson(res, 403, { error: "Admins only" });
+        if (req.method === "POST" && url.pathname === "/api/ai-quality/run") {
+          if (enforceRateLimit(req, res, { burst: 2, refillPerSec: 0.01 })) return;
+          qualityFleetRun({ by: req.user?.name || "admin" }).catch(() => {});
+          return sendJson(res, 202, { started: true });
+        }
+        const fm = url.pathname.match(/^\/api\/ai-quality\/feedback\/([a-z0-9-]{3,40})$/);
+        if (req.method === "POST" && fm) {
+          const b = await readJsonBody(req).catch(() => ({}));
+          return sendJson(res, 200, await Q.reviewFeedback(fm[1], { action: b.action, expect: b.expect, by: req.user?.name || "admin" }));
+        }
+        return sendJson(res, 404, { error: "Unknown AI quality action" });
+      } catch (e) { return sendJson(res, e.status || 500, { error: e.message }); }
     }
 
     // Fleet knowledge graph: one cluster's graph, answered by that cluster's agent.
