@@ -113,6 +113,47 @@ export function neo4jStore({ url, user, password, database = undefined, driverFa
         return r.records.slice(0, limit).map((rec) => Object.fromEntries(rec.keys.map((k) => { const v = rec.get(k); return [k, v && v.properties ? v.properties : v]; })));
       } finally { await s.close(); }
     },
+    /**
+     * Read-only query returning a table and a graph: nodes and paths in the
+     * result become things and links (by uid); everything else becomes columns.
+     */
+    async queryGraph(cypher, params = {}, { timeoutMs = 10_000, limit = 200 } = {}) {
+      if (!isReadOnlyCypher(cypher)) throw Object.assign(new Error("Only read-only queries are allowed here"), { status: 400 });
+      const s = await session("READ");
+      let r;
+      try { r = await s.executeRead((tx) => tx.run(cypher, params), { timeout: timeoutMs }); }
+      catch (e) { throw Object.assign(new Error(`Neo4j: ${e.message}`), { status: 400, cypher }); }
+      finally { await s.close(); }
+      const nodes = new Map(), links = new Map(), byElem = new Map();
+      const isNode = (v) => v && v.labels && v.properties && v.elementId != null && v.start == null;
+      const isRel = (v) => v && v.type && v.properties && (v.startNodeElementId != null || v.start != null) && !v.labels;
+      const isPath = (v) => v && Array.isArray(v.segments);
+      const addNode = (n) => { const p = n.properties || {}; const uid = p.uid || `${p.cluster}|${p.id}`; byElem.set(n.elementId, uid); if (!nodes.has(uid)) nodes.set(uid, { id: uid, kind: p.kind, name: p.name, ns: p.ns || "", cluster: p.cluster, tier: p.tier ?? null, dataClass: p.dataClass || null }); return uid; };
+      const addRel = (rel, a, b) => { const k = `${a}>${rel.properties?.rel}>${b}`; if (a && b && !links.has(k)) links.set(k, { from: a, to: b, rel: rel.properties?.rel || rel.type }); };
+      const cell = (v) => {
+        if (isPath(v)) { for (const sg of v.segments) addRel(sg.relationship, addNode(sg.start), addNode(sg.end)); if (!v.segments.length && v.start) addNode(v.start); return `${v.segments.length} hop path`; }
+        if (isNode(v)) { addNode(v); return v.properties.name; }
+        if (isRel(v)) { addRel(v, byElem.get(v.startNodeElementId), byElem.get(v.endNodeElementId)); return v.properties?.rel || v.type; }
+        if (Array.isArray(v)) return v.map(cell);
+        if (v && typeof v === "object") return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, cell(x)]));
+        return v;
+      };
+      const records = r.records.slice(0, limit);
+      const rows = records.map((rec) => Object.fromEntries(rec.keys.map((k) => [k, cell(rec.get(k))])));
+      return { columns: records[0]?.keys || [], rows, nodes: [...nodes.values()], links: [...links.values()], truncated: r.records.length > limit };
+    },
+    /** PageRank from Graph Data Science, or null when the plugin is not installed. */
+    async gdsPageRank() {
+      const s = await session("WRITE");
+      try {
+        try { await s.run("RETURN gds.version() AS v"); } catch { return null; }
+        await s.run("CALL gds.graph.drop('kg_fleet', false) YIELD graphName RETURN graphName").catch(() => {});
+        await s.run("CALL gds.graph.project('kg_fleet', 'Thing', {LINK: {orientation: 'UNDIRECTED'}})");
+        const r = await s.run("CALL gds.pageRank.stream('kg_fleet', {maxIterations: 20}) YIELD nodeId, score RETURN gds.util.asNode(nodeId).uid AS uid, score");
+        await s.run("CALL gds.graph.drop('kg_fleet', false) YIELD graphName RETURN graphName").catch(() => {});
+        return new Map(r.records.map((x) => [x.get("uid"), x.get("score")]));
+      } finally { await s.close(); }
+    },
     async status() {
       try { const s = await session("READ"); try { await s.run("RETURN 1"); } finally { await s.close(); } return { ok: true }; }
       catch (e) { return { ok: false, error: e.message }; }

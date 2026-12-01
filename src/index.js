@@ -10181,6 +10181,41 @@ spec:
           const vms = Array.isArray(b.vms) ? b.vms.slice(0, 20_000).map((v) => ({ name: String(v.name || ""), diskGB: Number(v.diskGB) || 0, app: v.app ? String(v.app) : null })) : [];
           return sendJson(res, 200, KG.A.moveGroups({ flows, vms, minBytes: Number(b.minBytes) >= 0 ? Number(b.minBytes) : 1_000_000 }));
         }
+        // Explore, Insights, saved questions and Ask: the whole fleet, admins only
+        // (it shows who holds what everywhere).
+        if (["/api/graph-fleet/search", "/api/graph-fleet/neighbours", "/api/graph-fleet/insights", "/api/graph-fleet/saved", "/api/graph-fleet/ask"].some((x) => url.pathname === x || url.pathname.startsWith(x + "/")) && !isAdmin) {
+          return sendJson(res, 403, { error: "The fleet graph is shown to admins" });
+        }
+        if (req.method === "GET" && url.pathname === "/api/graph-fleet/search") {
+          const fv = await KG.fleetView();
+          const kinds = url.searchParams.get("kinds") ? url.searchParams.get("kinds").split(",").slice(0, 20) : null;
+          return sendJson(res, 200, { results: KG.F.search(fv.g, (url.searchParams.get("q") || "").slice(0, 120), { kinds }) });
+        }
+        if (req.method === "GET" && url.pathname === "/api/graph-fleet/neighbours") {
+          const fv = await KG.fleetView();
+          const depth = Math.min(3, Math.max(1, Number(url.searchParams.get("depth")) || 1));
+          const kinds = url.searchParams.get("kinds") ? url.searchParams.get("kinds").split(",").slice(0, 20) : null;
+          return sendJson(res, 200, KG.F.neighbours(fv.g, (url.searchParams.get("id") || "").slice(0, 600), { depth, kinds }));
+        }
+        if (req.method === "GET" && url.pathname === "/api/graph-fleet/insights") {
+          return sendJson(res, 200, await KG.fleetInsights({ fresh: url.searchParams.get("refresh") === "true" }));
+        }
+        if (req.method === "GET" && url.pathname === "/api/graph-fleet/saved") {
+          return sendJson(res, 200, { neo4j: !!KG.storeOf("neo4j"), questions: KG.F.SAVED.map(({ id, label }) => ({ id, label })) });
+        }
+        const _sv = url.pathname.match(/^\/api\/graph-fleet\/saved\/([a-z0-9-]{1,40})$/);
+        if (req.method === "POST" && _sv) {
+          if (enforceRateLimit(req, res, { burst: 10, refillPerSec: 0.5 })) return;
+          return sendJson(res, 200, await KG.runSaved(_sv[1]));
+        }
+        if (req.method === "POST" && url.pathname === "/api/graph-fleet/ask") {
+          if (enforceRateLimit(req, res, { burst: 5, refillPerSec: 0.1 })) return;
+          const b = await readJsonBody(req).catch(() => ({}));
+          const provider = process.env.KG_ASK_PROVIDER || null; // "private" keeps questions on the on-prem models
+          const out = await KG.F.ask(String(b.question || "").slice(0, 500), { llm: (o) => callLLM(o), neo: KG.storeOf("neo4j"), provider });
+          logAuditTrailEvent({ type: "action_taken", severity: "info", title: `Knowledge graph question: ${out.question.slice(0, 120)}`, details: { cypher: out.cypher, rows: out.rows.length }, username: req.user?.name || "admin", source: "knowledge-graph" }).catch(() => {});
+          return sendJson(res, 200, out);
+        }
         if (req.method === "POST" && url.pathname === "/api/graph-fleet/query") {
           if (!isAdmin) return sendJson(res, 403, { error: "Admins only" });
           const neo = KG.storeOf("neo4j");
@@ -10191,7 +10226,8 @@ spec:
         }
         return sendJson(res, 404, { error: "Unknown fleet graph action" });
       } catch (e) {
-        return sendJson(res, e.status || 500, { error: e.message });
+        if (!e.status) console.error("[knowledge-graph] fleet", url.pathname, e.stack || e.message);
+        return sendJson(res, e.status || 500, { error: e.message, ...(e.cypher ? { cypher: e.cypher } : {}) });
       }
     }
 

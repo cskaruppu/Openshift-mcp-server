@@ -31,7 +31,7 @@ export function configureGraph(deps) { _deps = { ..._deps, ...deps }; }
 
 const CACHE_MS = 60_000;
 const _cache = new Map(); // cluster → { atMs, graph, sources }
-export function _resetGraph() { _cache.clear(); _fleet.clear(); _stores = null; }
+export function _resetGraph() { _cache.clear(); _fleet.clear(); _stores = null; _fv = { key: null, g: null, copies: null }; _ins = { key: null, value: null }; }
 
 async function list(path) {
   try { return (await _deps.ocp.fetch(path))?.items || []; } catch { return null; }
@@ -164,4 +164,52 @@ export async function fleetAccess(clusters, askCluster) {
     catch (e) { return { cluster: c.name, label: c.label || c.name, error: e.message, paths: [] }; }
   }));
   return { clusters: out, paths: out.flatMap((c) => (c.paths || []).map((p) => ({ ...p, cluster: c.cluster, label: c.label }))), hidden: out.reduce((s, c) => s + (c.hidden || 0), 0), direct: out.reduce((s, c) => s + (c.direct || 0), 0) };
+}
+
+/* ─────────────────────────── hub: explore, insights, ask ─────────────────────────── */
+
+import * as F from "./fleet.js";
+export { F };
+
+let _fv = { key: null, g: null, copies: null };
+/** The whole fleet as one graph, from the hub's latest copies (rebuilt after each sync). */
+export async function fleetView() {
+  const mem = storeOf("memory") || (_stores || stores())[0];
+  const names = await mem.clusters();
+  const key = names.map((n) => `${n}@${_fleet.get(n)?.at || ""}`).join(",");
+  if (_fv.key === key && _fv.g) return _fv;
+  const copies = {};
+  for (const n of names) copies[n] = await mem.get(n);
+  _fv = { key, g: F.fleetGraph(copies), copies };
+  _ins = { key: null, value: null };
+  return _fv;
+}
+
+let _ins = { key: null, value: null };
+export async function fleetInsights({ fresh = false } = {}) {
+  const fv = await fleetView();
+  if (!fresh && _ins.key === fv.key && _ins.value) return _ins.value;
+  let rank = null, engine = "built-in";
+  const neo = storeOf("neo4j");
+  if (neo) { try { rank = await neo.gdsPageRank(); if (rank) engine = "Neo4j Graph Data Science"; } catch { rank = null; } }
+  let kev = null;
+  try { kev = await _deps.kev(); } catch { kev = null; }
+  const spof = F.singlePointsOfFailure(fv.g, { rank });
+  const comm = F.appCommunities(fv.g);
+  const attacks = F.shortestAttackPaths(fv.copies, { kev });
+  const value = {
+    at: new Date().toISOString(), engine,
+    spof, communities: comm.communities, cross: comm.cross, communityBasis: comm.basis, attacks: attacks.slice(0, 10),
+    kpis: { spof: spof.length, attacks: attacks.length, communities: comm.communities.length, unlabelled: comm.communities.filter((c) => !c.labelled).reduce((s, c) => s + c.members.length, 0) },
+  };
+  _ins = { key: fv.key, value };
+  return value;
+}
+
+export async function runSaved(id) {
+  const neo = storeOf("neo4j");
+  const q = F.SAVED.find((x) => x.id === id);
+  if (!q) throw Object.assign(new Error("Unknown saved question"), { status: 404 });
+  if (!neo) throw Object.assign(new Error("Saved questions run on Neo4j (set NEO4J_URL on the hub)"), { status: 501 });
+  return { question: q.label, cypher: q.cypher, answer: null, ...(await neo.queryGraph(q.cypher, {}, { timeoutMs: 10_000 })) };
 }
