@@ -23,7 +23,50 @@ const CAN = /\bcan\s+([a-z0-9][a-z0-9._@-]*)\s+(get|list|watch|create|update|pat
 const ATTACK = /\b(attack\s+paths?|exploitable|reachable\s+from\s+(the\s+)?internet|which\s+cves?\b[\s\S]*\b(reach|expos|exploit|urgent|first)|what\s+can\s+an?\s+attacker)\b/i;
 const BOM = /\b(ai[- ]?bom|bill\s+of\s+materials|which\s+apps?\s+(use|call|depend)|who\s+(uses|calls)\s+(the\s+)?model|model\s+lineage)\b/i;
 
-function linkLine(where) { return `\n\n_From the fleet knowledge graph. Full view: ${where}._`; }
+function linkLine(where) { return `\n\nFrom the fleet knowledge graph. Full view: ${where}.`; }
+/** Summary first, then the graph, then the details. */
+const withGraph = (lines, head, token) => [...lines.slice(0, head)].join("\n") + (token || "") + "\n" + lines.slice(head).join("\n");
+
+/** A graph card for the chat (@@KG_GRAPH|json@@), drawn by the console. */
+export function graphToken(card) {
+  return `\n\n@@KG_GRAPH|${JSON.stringify(card).replace(/@@/g, "@ @")}@@\n`;
+}
+const LV = { down: "r", brief: "r", degraded: "a", ok: "n" };
+
+function blastCard(r, node) {
+  const c = r.columns;
+  const columns = [
+    { title: "Node", items: [{ id: c.node.id, name: node, sub: "what-if: down", level: "r" }] },
+    { title: "Workloads", items: c.pods.slice(0, 10).map((p) => ({ id: p.id, name: p.name, sub: p.sub, level: LV[p.state] })) },
+    { title: "Services", items: c.services.slice(0, 10).map((x) => ({ id: x.id, name: x.name, sub: "Service", level: LV[x.state] })) },
+    { title: "Applications", items: c.apps.slice(0, 10).map((a) => ({ id: a.id, name: a.name, sub: r.stateText[a.state], level: LV[a.state] })) },
+    ...(c.business.length ? [{ title: "Business service", items: c.business.map((b) => ({ id: b.id, name: b.name, sub: `${b.tier ? `Tier ${b.tier} · ` : ""}${r.stateText[b.state]}`, level: LV[b.state] })) }] : []),
+  ].filter((x) => x.items.length);
+  return { view: "columns", title: `Blast radius · ${node}`, columns, links: r.links, legend: [["r", "Goes down"], ["a", "Degraded"]] };
+}
+function accessCard(r, title) {
+  return { view: "paths", title, sharedEnd: true, paths: r.paths.slice(0, 6).map((p, i) => ({ kind: p.kind, steps: p.steps, label: `Path ${i + 1} · ${p.kind}` })), legend: [["r", "Admin-level grant"], ["a", "Indirect step"]] };
+}
+function attackCard(r) {
+  const tier = { "fix-now": ["Fix now", "r"], "this-week": ["This week", "a"], planned: ["Planned", "n"] };
+  const f = r.findings.slice(0, 5);
+  return { view: "paths", title: "How an attacker would get in", sharedEnd: false, paths: f.map((x) => ({ kind: x.tier === "fix-now" ? "direct" : "hidden", level: tier[x.tier][1], steps: x.steps, label: `${tier[x.tier][0]} · ${x.cves[0]?.id || ""} · CVSS ${x.cves[0]?.cvss ?? "?"}` })), legend: [["r", "Exploitable path"], ["a", "Vulnerable, contained"]] };
+}
+function bomCard(r) {
+  const sel = r.models.find((m) => m.isvc === r.selected) || r.models[0];
+  const lv = (m) => (m.isvc === sel.isvc ? "v" : "n");
+  const uniq = (items) => { const m = new Map(); for (const x of items) { const cur = m.get(x.id); if (!cur || (x.level !== "n" && cur.level === "n")) m.set(x.id, x); } return [...m.values()]; };
+  const spof = new Set(r.spof.filter((s) => s.models.includes(sel.isvc)).map((s) => s.node));
+  const columns = [
+    { title: "Data", items: uniq(r.models.flatMap((m) => m.data.map((d) => ({ id: `d:${d.name}`, name: d.name, sub: d.owner ? `owner ${d.owner}` : "owner missing", level: m.isvc === sel.isvc ? (d.owner ? "v" : "a") : "n" })))) },
+    { title: "Model", items: r.models.map((m) => ({ id: `m:${m.isvc}`, name: m.model || m.isvc, sub: m.version ? `version ${m.version}` : "", level: lv(m) })) },
+    { title: "GPU node", items: r.gpuNodes.map((n) => ({ id: `g:${n.name}`, name: n.name, sub: `${n.gpus || "?"} × ${n.product || "GPU"}`, level: spof.has(n.name) ? "a" : n.models.includes(sel.isvc) ? "v" : "n" })) },
+    { title: "Serving", items: r.models.map((m) => ({ id: `s:${m.isvc}`, name: m.isvc, sub: `${m.replicas} replica${m.replicas === 1 ? "" : "s"}`, level: lv(m) })) },
+    { title: "Apps", items: uniq(r.models.flatMap((m) => m.apps.map((a) => ({ id: `a:${a.name}`, name: a.name, sub: a.owner || a.ns || "", level: lv(m) })))) },
+  ].filter((x) => x.items.length);
+  const links = r.models.flatMap((m) => [...m.data.map((d) => ({ from: `d:${d.name}`, to: `m:${m.isvc}` })), ...m.nodes.map((n) => ({ from: `m:${m.isvc}`, to: `g:${n}` })), ...m.nodes.map((n) => ({ from: `g:${n}`, to: `s:${m.isvc}` })), ...m.apps.map((a) => ({ from: `s:${m.isvc}`, to: `a:${a.name}` }))].map((l) => ({ ...l, level: m.isvc === sel.isvc ? "v" : "n" })));
+  return { view: "columns", title: `AI bill of materials · ${sel.model || sel.isvc}`, columns, links, legend: [["v", "Selected model"], ["a", "Single point of failure"]] };
+}
 
 function blastReply(r, node) {
   const c = r.columns;
@@ -41,8 +84,8 @@ function blastReply(r, node) {
     lines.push("", "**Fix before maintenance**");
     for (const s of [...r.suggestions].sort((a, b) => (a.level === "crit" ? 0 : 1) - (b.level === "crit" ? 0 : 1)).slice(0, 5)) lines.push(`- ${s.title}: ${s.text}`);
   }
-  if (r.note) lines.push("", `_${r.note}_`);
-  return lines.join("\n") + linkLine("Automation Hub → Ops Twin → A node fails, or Knowledge graph → Explore");
+  if (r.note) lines.push("", r.note);
+  return withGraph(lines, 3, c.pods.length ? graphToken(blastCard(r, node)) : "") + linkLine("Automation Hub → Ops Twin → A node fails, or Knowledge graph → Explore");
 }
 
 function accessReply(r, q) {
@@ -50,18 +93,18 @@ function accessReply(r, q) {
   const title = full ? `Why ${r.user} has full control` : `Can ${r.user} ${q.verb} ${q.resource}${q.namespace ? ` in ${q.namespace}` : ""}?`;
   const lines = [`**${title}** — ${r.paths.length} path${r.paths.length === 1 ? "" : "s"} (${r.direct} direct, ${r.hidden} hidden)`, ""];
   if (!r.paths.length) lines.push(full ? `${r.user} has no route to full control on this cluster.` : `No: ${r.user} cannot ${q.verb} ${q.resource}${q.namespace ? ` in ${q.namespace}` : ""} on this cluster.`);
-  r.paths.slice(0, 8).forEach((p, i) => lines.push(`${i + 1}. ${p.kind === "hidden" ? "**Hidden** · " : ""}${p.steps.map((s) => `${s.name}${s.sub ? ` _(${s.sub})_` : ""}`).join(" → ")}`));
+  r.paths.slice(0, 8).forEach((p, i) => lines.push(`${i + 1}. ${p.kind === "hidden" ? "**Hidden** · " : ""}${p.steps.map((s) => `${s.name}${s.sub ? ` (${s.sub})` : ""}`).join(" → ")}`));
   const sa = r.paths.flatMap((p) => p.steps).find((s) => s.kind === "ServiceAccount");
   const grp = r.paths.flatMap((p) => p.steps).find((s) => s.kind === "Group");
   if (grp || sa) lines.push("", "**Suggestions**");
   if (grp) lines.push(`- Held through the group **${grp.name}** all the time: give it on request for a few hours instead.`);
   if (sa) lines.push(`- **${sa.name}** is too powerful: anyone who can create pods in **${sa.ns}** can act as it. Narrow its role.`);
-  return lines.join("\n") + linkLine("Automation Hub → User & Access → Access paths (every cluster)");
+  return withGraph(lines, 1, r.paths.length ? graphToken(accessCard(r, title)) : "") + linkLine("Automation Hub → User & Access → Access paths (every cluster)");
 }
 
 function attackReply(r) {
   const lines = [`**Attack paths** — ${r.kpis.exploitable} exploitable now, ${r.kpis.thisWeek} reachable without sensitive data, ${r.kpis.vulnerableWorkloads} vulnerable workloads in all`, ""];
-  if (!r.scans) lines.push("_No image scan results on this cluster yet: run an image scan first._");
+  if (!r.scans) lines.push("No image scan results on this cluster yet: run an image scan first.");
   const order = { "fix-now": "Fix now", "this-week": "This week", planned: "Planned" };
   if (r.findings.length) {
     lines.push("| Priority | Workload | Top CVE | From outside | Reaches |", "|---|---|---|---|---|");
@@ -69,8 +112,8 @@ function attackReply(r) {
     const top = r.findings.find((f) => f.tier === "fix-now");
     if (top) lines.push("", `**Path:** ${top.steps.map((s) => s.name).join(" → ")}`, "", top.fix);
   } else if (r.scans) lines.push("No critical or high CVE in running workloads.");
-  if (r.note) lines.push("", `_${r.note}_`);
-  return lines.join("\n") + linkLine("Vulnerability Center → Attack paths");
+  if (r.note) lines.push("", r.note);
+  return withGraph(lines, 1, r.findings.length ? graphToken(attackCard(r)) : "") + linkLine("Vulnerability Center → Attack paths");
 }
 
 function bomReply(r) {
@@ -85,7 +128,7 @@ function bomReply(r) {
   if (spof) lines.push(`- **Single point of failure:** ${spof.node} (${spof.models.join(" + ")} stop together)`);
   lines.push("", "| Evidence (ISO 42001 · EU AI Act) | Status |", "|---|---|");
   for (const c of r.checklist) lines.push(`| ${esc(c.label)} — ${esc(c.detail)} | ${c.ok === "ok" ? "✓" : c.ok === "gap" ? "gap" : "missing"} |`);
-  return lines.join("\n") + linkLine("Private AI Factory → AI-BOM");
+  return withGraph(lines, 1, graphToken(bomCard(r))) + linkLine("Private AI Factory → AI-BOM");
 }
 
 /**

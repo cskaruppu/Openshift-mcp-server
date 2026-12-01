@@ -11049,3 +11049,6 @@ body:not(.light-theme) .pl-cat.ai { color: #a98bf2; }
 .kgx-code { margin: 0; font-family: "SF Mono", "Fira Code", monospace; font-size: 0.72rem; line-height: 1.55; white-space: pre-wrap; word-break: break-word; background: var(--vc-surface-2); border: 1px solid var(--vc-line); border-radius: 10px; padding: 10px 12px; color: var(--vc-ink); }
 .kgx-bar { width: 100px; height: 7px; border-radius: 5px; background: var(--vc-line); overflow: hidden; display: inline-block; }
 .kgx-bar i { display: block; height: 100%; border-radius: 5px; }
+/* AI Chat: knowledge graph card (@@KG_GRAPH@@) */
+.kg-chatcard { margin: 8px 0; max-width: 100%; }
+.kg-chatcard .vc-card { padding: 12px 14px; }

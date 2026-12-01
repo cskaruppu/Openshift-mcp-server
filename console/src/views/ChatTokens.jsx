@@ -2,17 +2,19 @@ import React, { useState, useRef, useEffect } from "react";
 import { clusterUrl } from "../api/client";
 import { renderMarkdown } from "../utils/markdown";
 import { showToast } from "../store/toastStore";
+import ChatGraphCard from "../components/graph/ChatGraphCard";
 
 /* ------------------------------------------------------------------ */
 /*  Token parsing                                                       */
 /* ------------------------------------------------------------------ */
 
 const TOKEN_RE =
-  /@@(PREFLIGHT_REPORT|ITSM_FORM|ITSM_SUBMITTED|UPGRADE_EXECUTE|UPGRADE_PROGRESS|FIX_PROPOSAL|CLARIFY|POD_ISSUE|APPLY_BTN|SUMMARY|SCORE|GRADE|SEC_FIX_CMD|RIGHTSIZE|TRIAGE|VM_REQUEST|VIEW_MORE|VIEW_MORE_REC|PLAN|REASONING|KPI)\|([\s\S]*?)@@/;
+  /@@(PREFLIGHT_REPORT|ITSM_FORM|ITSM_SUBMITTED|UPGRADE_EXECUTE|UPGRADE_PROGRESS|FIX_PROPOSAL|CLARIFY|POD_ISSUE|APPLY_BTN|SUMMARY|SCORE|GRADE|SEC_FIX_CMD|RIGHTSIZE|TRIAGE|VM_REQUEST|VIEW_MORE|VIEW_MORE_REC|PLAN|REASONING|KPI|KG_GRAPH)\|([\s\S]*?)@@/;
 
 const JSON_TOKENS = new Set([
   "PREFLIGHT_REPORT", "ITSM_FORM", "ITSM_SUBMITTED", "UPGRADE_EXECUTE", "UPGRADE_PROGRESS",
   "FIX_PROPOSAL", "CLARIFY", "PLAN", "REASONING", "RIGHTSIZE", "TRIAGE", "VM_REQUEST",
+  "KG_GRAPH",
 ]);
 
 function safeJson(raw) {
@@ -52,7 +54,7 @@ export function parseSegments(text) {
  *   - "narrow": plain prose — best reading line-length (~80 chars)
  * Priority: wide > medium > narrow.
  */
-const WIDE_TOKENS = new Set(["PREFLIGHT_REPORT", "UPGRADE_EXECUTE", "UPGRADE_PROGRESS", "VM_REQUEST"]);
+const WIDE_TOKENS = new Set(["PREFLIGHT_REPORT", "UPGRADE_EXECUTE", "UPGRADE_PROGRESS", "VM_REQUEST", "KG_GRAPH"]);
 const CARD_TOKENS = new Set(["ITSM_FORM", "ITSM_SUBMITTED", "RIGHTSIZE", "TRIAGE", "FIX_PROPOSAL", "CLARIFY", "POD_ISSUE"]);
 
 export function computeResponseWidth(text) {
@@ -137,6 +139,7 @@ function TokenCard({ type, data, cluster, onQuery, onItsmSubmitted }) {
     case "RIGHTSIZE":        return data ? <RightSizeCard rec={data} cluster={cluster} /> : null;
     case "TRIAGE":           return data ? <TriageCard t={data} cluster={cluster} onQuery={onQuery} /> : null;
     case "VM_REQUEST":       return data ? <VMRequestCard data={data} cluster={cluster} /> : null;
+    case "KG_GRAPH":         return data ? <ChatGraphCard data={data} /> : null;
     case "POD_ISSUE":        return <PodIssue raw={data} />;
     case "APPLY_BTN":        return <ApplyBtn raw={data} cluster={cluster} />;
     case "SUMMARY":          return <SummaryBar raw={data} />;
