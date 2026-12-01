@@ -269,6 +269,7 @@ async function callViaRelay(messages, opts) {
   if (opts.conversationId) payload.conversationId = opts.conversationId;
   if (opts.metadata) payload.metadata = opts.metadata;
   if (opts.userId) payload.userId = opts.userId;
+  if (opts.tier) payload.tier = opts.tier;
   const hubToken = process.env.HUB_API_TOKEN || process.env.MCP_API_TOKEN || "";
   const headers = { "Content-Type": "application/json" };
   if (hubToken) headers["Authorization"] = `Bearer ${hubToken}`;
@@ -481,7 +482,32 @@ function completePrivate(decision, info) {
 
 // Non-streaming call — returns { text, toolCalls }
 // ---------------------------------------------------------------------------
+/**
+ * The "deep" model for hard questions (root cause, upgrades, capacity), set on
+ * the hub: CHAT_DEEP_PROVIDER, CHAT_DEEP_MODEL or CHAT_DEEP_AZURE_DEPLOYMENT,
+ * CHAT_DEEP_API_URL, CHAT_DEEP_API_KEY (from a Secret). Null when not set, and
+ * then deep questions use the normal model.
+ */
+export function deepTier(env = process.env) {
+  if (!env.CHAT_DEEP_PROVIDER && !env.CHAT_DEEP_MODEL && !env.CHAT_DEEP_AZURE_DEPLOYMENT) return null;
+  const o = {};
+  if (env.CHAT_DEEP_PROVIDER) o.provider = env.CHAT_DEEP_PROVIDER;
+  if (env.CHAT_DEEP_MODEL) o.model = env.CHAT_DEEP_MODEL;
+  if (env.CHAT_DEEP_AZURE_DEPLOYMENT) o.azureDeployment = env.CHAT_DEEP_AZURE_DEPLOYMENT;
+  if (env.CHAT_DEEP_API_URL) o.apiUrl = env.CHAT_DEEP_API_URL;
+  if (env.CHAT_DEEP_API_KEY) o.apiKey = env.CHAT_DEEP_API_KEY;
+  if (env.CHAT_DEEP_AZURE_API_VERSION) o.azureApiVersion = env.CHAT_DEEP_AZURE_API_VERSION;
+  return o;
+}
+/** Behind a relay the hub picks the deep model; here it is applied in-process. */
+function applyTier(opts) {
+  if (opts.tier !== "deep" || _relayUrl) return opts;
+  const d = deepTier();
+  return d ? { ...opts, ...d } : opts;
+}
+
 export async function callLLM({ messages, ...opts }) {
+  opts = applyTier(opts);
   const original = messages;
   messages = messages.map(m => ({ ...m, content: typeof m.content === "string" ? redactIfEnabled(m.content) : m.content }));
   let o = resolveOpts(opts);
@@ -507,6 +533,7 @@ export async function callLLM({ messages, ...opts }) {
     // Usage lives inside the provider's raw body, not beside it.
     _recordTelemetry({ provider, model, durationMs: Date.now() - t0, success: true, usage: normaliseUsage(result?.raw), stop: normaliseStopReason(result?.raw), conversationId: opts.conversationId, agentId: opts.agentId, agentVersion: opts.agentVersion });
     if (routed) completePrivate(routed, { ms: Date.now() - t0, ok: true, usage: normaliseUsage(result?.raw), toolCalls: result?.toolCalls, text: result?.text });
+    if (result && typeof result === "object" && !result.servedModel) { result.servedModel = model; result.tier = opts.tier || "default"; }
     return result;
   } catch (err) {
     _recordTelemetry({ provider, model, durationMs: Date.now() - t0, success: false, errorClass: _classifyErr(err), conversationId: opts.conversationId, agentId: opts.agentId, agentVersion: opts.agentVersion, errMsg: err?.message });
@@ -521,6 +548,7 @@ export async function callLLM({ messages, ...opts }) {
 // When relay is active, streaming falls back to non-streaming via relay.
 // ---------------------------------------------------------------------------
 export async function callLLMStream({ messages, onDelta, onToolCall, ...opts }) {
+  opts = applyTier(opts);
   const original = messages;
   messages = messages.map(m => ({ ...m, content: typeof m.content === "string" ? redactIfEnabled(m.content) : m.content }));
   let o = resolveOpts(opts);
@@ -548,6 +576,7 @@ export async function callLLMStream({ messages, onDelta, onToolCall, ...opts }) 
     else result = { text: "", toolCalls: [] };
     _recordTelemetry({ provider, model, durationMs: Date.now() - t0, success: true, usage: normaliseUsage(result?.raw), stop: normaliseStopReason(result?.raw), conversationId: opts.conversationId, agentId: opts.agentId, agentVersion: opts.agentVersion, streaming: true });
     if (routed) completePrivate(routed, { ms: Date.now() - t0, ok: true, usage: normaliseUsage(result?.raw), firstTokenMs, toolCalls: result?.toolCalls, text: result?.text });
+    if (result && typeof result === "object" && !result.servedModel) { result.servedModel = model; result.tier = opts.tier || "default"; }
     return result;
   } catch (err) {
     _recordTelemetry({ provider, model, durationMs: Date.now() - t0, success: false, errorClass: _classifyErr(err), conversationId: opts.conversationId, agentId: opts.agentId, agentVersion: opts.agentVersion, errMsg: err?.message, streaming: true });

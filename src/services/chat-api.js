@@ -75,6 +75,7 @@ import { callLLM, callLLMStream, classifyJSON, llmEnabled, normaliseUsage, norma
 import { resolveLLMOpts } from "./dashboard-api.js";
 import { diagnosePod } from "./pod-doctor.js";
 import { runAgent } from "./agent-loop.js";
+import * as AG from "./answer-grounding.js";
 import { runOrchestrator } from "./mcp-orchestrator.js";
 import { getConnectionCount } from "./mcp-hub.js";
 import { getAgentsByTool, getAgents } from "../agents/registry.js";
@@ -10980,6 +10981,7 @@ async function callLLMWithContext(userMessage, clusterContext, opts = {}) {
       azureDeployment: opts.azureDeployment,
       azureApiVersion: opts.azureApiVersion,
       tools: INVESTIGATION_TOOLS,
+      ...(opts.tier ? { tier: opts.tier } : {}),
       // Without this every chat call is recorded against conversation_id null,
       // so the audit trail can total the tokens but never say which question
       // spent them.
@@ -16247,7 +16249,17 @@ export async function handleChatAPI(req, res) {
       "incident_response",
     ]);
     const isHealthScope = parsed.scope === "health" || /\bhealth\b|\bstatus\b|\bdiagnos|\btroubleshoot/.test(userMessage.toLowerCase());
-    const isMutating = CACHE_BYPASS_INTENTS.has(parsed.intent) || isHealthScope;
+    // Live questions (anything about the cluster's current state) are answered
+    // fresh; only general explanations are served from the cache. CHAT_CACHE_LIVE=on
+    // restores the old behaviour.
+    const _knowledgeOnly = /\b(explain|what\s+is|what\s+are|how\s+does|how\s+do|how\s+to|define|difference\s+between|best\s+practice|when\s+to\s+use|why\s+use|tutorial|example)\b/i.test(userMessage)
+      && !/\b(show|list|get|describe|check|status|health|my\s+cluster|this\s+cluster|our\s+cluster|pods?\s+in|namespace)\b/i.test(userMessage);
+    const _liveSkipsCache = !_knowledgeOnly && String(process.env.CHAT_CACHE_LIVE || "off").toLowerCase() !== "on";
+    const isMutating = CACHE_BYPASS_INTENTS.has(parsed.intent) || isHealthScope || _liveSkipsCache;
+    // Hard questions (root cause, upgrades, capacity) go to the deep model when one
+    // is configured on the hub (CHAT_DEEP_*); CHAT_MODEL_ROUTING=off disables it.
+    const _deepTier = String(process.env.CHAT_MODEL_ROUTING || "on").toLowerCase() !== "off" && AG.DEEP_RE.test(userMessage) ? "deep" : undefined;
+    if (_deepTier) llmOpts.tier = _deepTier;
     const activeClusterForCache = _remoteClusterContext?.clusterName || _chatCluster;
     // The scope (role + namespaces) keeps a restricted user from being served
     // a reply cached for someone with wider access.
@@ -17694,6 +17706,7 @@ export async function handleChatAPI(req, res) {
           let totalUsage = null;
           let truncated = false;
           const evidence = [];
+          let servedModel = null;
           const readAt = context?.gatheredAt || Date.now();
 
           for (let iteration = 0; iteration < MAX_TOOL_ITERATIONS; iteration++) {
@@ -17715,6 +17728,7 @@ export async function handleChatAPI(req, res) {
             // problem and would be a misleading thing to report as a short
             // answer.
             truncated = !!stopOf(iterResult)?.truncated;
+            if (iterResult?.servedModel) servedModel = iterResult.servedModel;
             if (iterResult?.usage) {
               const u2 = normaliseUsage(iterResult.raw);
               if (!totalUsage) totalUsage = { ...u2 };
@@ -17748,7 +17762,7 @@ export async function handleChatAPI(req, res) {
             sseSend(res, { stage: "generating", toolProgress: `Analyzed ${toolsUsed.length} data sources — generating response...` });
           }
 
-          return { context, fullText, usage: totalUsage, toolsUsed, truncated, readAt, evidence };
+          return { context, fullText, usage: totalUsage, toolsUsed, truncated, readAt, evidence, servedModel };
         });
         const { context, fullText, usage: _streamUsage, toolsUsed: _toolsUsed,
           truncated: _streamTruncated, readAt: _streamReadAt, evidence: _streamEvidence } = sseTraced;
@@ -17788,6 +17802,20 @@ export async function handleChatAPI(req, res) {
         if (_streamTruncated) sseSend(res, { delta: TRUNCATED_NOTE });
         const evLine = evidenceLine(_toolsUsed, _streamReadAt);
         if (evLine) sseSend(res, { delta: evLine });
+        // Answer check: names and numbers against everything read. The text is
+        // already on screen, so unsupported sentences are struck through by the card.
+        let _groundTok = "";
+        if (AG.groundingMode() !== "off" && !context?._skippedClusterContext) {
+          try {
+            const g = AG.checkAnswer(fullText, AG.corpusOf({ context, evidence: _streamEvidence || [], extra: (sseTrace || []).map((t) => ({ label: "api", text: JSON.stringify(t) })) }));
+            _groundTok = AG.groundingToken(g, {
+              steps: (_streamEvidence || []).map((e) => ({ tool: e.tool, args: e.args, ms: e.durationMs, bytes: e.bytes })),
+              model: sseTraced.servedModel || null, tier: llmOpts.tier || "default", readAt: _streamReadAt, mode: "flag",
+              sources: [...Object.keys(context || {}), ...(_streamEvidence || []).map((e) => e.tool)],
+            });
+            if (_groundTok) sseSend(res, { delta: _groundTok });
+          } catch (e) { console.warn("[chat-api] grounding check skipped:", e.message); }
+        }
         // A separate event, not a delta: this is data to inspect, not prose to
         // read, and folding it into the answer would make the answer unreadable.
         if (_streamEvidence?.length) {
@@ -17796,7 +17824,7 @@ export async function handleChatAPI(req, res) {
         sseSend(res, { done: true, provider: activeProvider, conversationId, usage: _streamUsage || null, toolsUsed: _toolsUsed || [] });
         sseEnd(res);
         if (conversationId) {
-          const savedText = sseTraced.fullText + (fixBlock || "");
+          const savedText = sseTraced.fullText + (fixBlock || "") + (_groundTok || "");
           histAddMessage(conversationId, { role: "assistant", content: savedText, provider: activeProvider }).catch(() => {});
         }
         updateMemory(conversationId, memoryPatchFromParse(parsed)).catch(() => {});
@@ -17847,7 +17875,7 @@ export async function handleChatAPI(req, res) {
       const hubActive = getConnectionCount() > 0;
       const wantsDiagnose =
         llmEnabled(llmOpts) &&
-        /\b(diagnose|root\s*cause|why\b|what'?s\s+wrong|troubleshoot)\b/i.test(userMessage);
+        (/\b(diagnose|root\s*cause|why\b|what'?s\s+wrong|troubleshoot)\b/i.test(userMessage) || AG.DEEP_RE.test(userMessage));
       let replyText;
       let _lastUsage = null;
       let toolsUsed = [];
@@ -17925,6 +17953,19 @@ export async function handleChatAPI(req, res) {
     let { context, replyText: reply, toolsUsed = [], _lastUsage: nonStreamUsage } = traced;
     // Post-response grounding validation for non-streaming path
     reply = validateResponse(reply, context);
+    // Check every name and number in the answer against the data read; this
+    // answer has not been shown yet, so unsupported sentences are removed.
+    if (AG.groundingMode() !== "off" && !context?._skippedClusterContext) {
+      try {
+        const g = AG.checkAnswer(reply, AG.corpusOf({ context, extra: trace.map((t) => ({ label: "api", text: JSON.stringify(t) })) }));
+        if (!g.skipped) {
+          if (AG.groundingMode() === "on" && g.unverified.length) {
+            reply = AG.removeUnverified(reply, g.unverified) + `\n\n> ${g.unverified.length === 1 ? "One statement was" : `${g.unverified.length} statements were`} removed because no data read for this answer supports ${g.unverified.length === 1 ? "it" : "them"}.`;
+          }
+          reply += AG.groundingToken(g, { steps: (toolsUsed || []).map((t) => ({ tool: t })), tier: llmOpts.tier || "default", readAt: context?.gatheredAt || Date.now(), mode: AG.groundingMode() === "on" ? "removed" : "flag", sources: Object.keys(context || {}) });
+        }
+      } catch (e) { console.warn("[chat-api] grounding check skipped:", e.message); }
+    }
     intentsForLog = Array.isArray(context?.intents) ? context.intents : Object.keys(context || {});
 
     // Only append correlations/playbooks when relevant to the question asked.
@@ -17970,7 +18011,7 @@ export async function handleChatAPI(req, res) {
       agentTrace,
       usage: nonStreamUsage || null,
     };
-    cacheSet(cacheKey, payload, CHAT_CACHE_TTL).catch(() => {});
+    if (!isMutating) cacheSet(cacheKey, payload, CHAT_CACHE_TTL).catch(() => {});
     if (conversationId) {
       histAddMessage(conversationId, {
         role: "assistant",

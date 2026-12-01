@@ -5596,6 +5596,8 @@ async function startSSE() {
           ...(body.conversationId ? { conversationId: body.conversationId } : {}),
           ...(body.metadata && typeof body.metadata === "object" ? { metadata: body.metadata } : {}),
           ...(typeof body.userId === "string" ? { userId: body.userId.slice(0, 120) } : {}),
+          // Hard questions from an agent: the hub applies its deep model (CHAT_DEEP_*).
+          ...(body.tier === "deep" ? { tier: "deep" } : {}),
         });
         return sendJson(res, 200, result);
       } catch (err) {
