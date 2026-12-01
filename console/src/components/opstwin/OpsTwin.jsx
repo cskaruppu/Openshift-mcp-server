@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback, useMemo } from "react";
 import { clusterUrl } from "../../api/client";
 import { showToast } from "../../store/toastStore";
+import BusinessImpact from "./BusinessImpact";
 
 // Automation Hub → Ops Twin: what-if simulations on a live copy of a cluster
 // (services/ops-twin.js). Pick a scenario, see what moves where, what cannot,
@@ -383,6 +384,7 @@ export default function OpsTwin({ clusters = [], activeCluster }) {
                 <p className="ot-assume">{result.assumptions}</p>
               </div>
             )}
+            {result && (["drain", "node-fail"].includes(result.scenario.kind) || (result.scenario.kind === "blast" && p.blastBy === "node")) && <BusinessImpact cluster={cluster} node={p.node} />}
           </div>
 
           {/* ── right: verdict ── */}

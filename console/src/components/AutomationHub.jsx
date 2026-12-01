@@ -3,12 +3,14 @@ import { DockChip } from "./MinimizedDock";
 import { useActiveCluster } from "../store/clusterStore";
 import { showToast } from "../store/toastStore";
 import FleetAnalysis from "./FleetAnalysis";
+import MoveGroups from "./MoveGroups";
 import MigrationSelect from "./MigrationSelect";
 import TestMigration from "./TestMigration";
 import VCenterConnect from "./VCenterConnect";
 import MigrationRecord from "./MigrationRecord";
 import ContainerizationAgent from "./ContainerizationAgent";
-import { IconDeploy, IconTicket, IconMigrate, IconContainer, IconShield, IconTwin, IconUsers } from "./icons";
+import { IconDeploy, IconTicket, IconMigrate, IconContainer, IconShield, IconTwin, IconUsers, IconGraph } from "./icons";
+import KnowledgeGraph from "./graph/KnowledgeGraph";
 import VmFleetAgent from "./vmguard/VmFleetAgent";
 import OpsTwin from "./opstwin/OpsTwin";
 import UserAccess from "./useraccess/UserAccess";
@@ -289,7 +291,7 @@ export function AutomationHub({ open, onClose }) {
         {/* Segmented agent switcher */}
         <div style={{ padding: "16px 22px 0" }}>
           <div style={{ display: "inline-flex", flexWrap: "wrap", gap: 4, padding: 4, borderRadius: 11, background: "var(--card-bg,#f0f2f8)", border: "1px solid var(--border,#e4e8f1)" }}>
-            {[["sop", "App Deployment Agent", IconDeploy], ["snow", "ServiceNow Agent", IconTicket], ["mig", "VM Migration Agent", IconMigrate], ["v2c", "Workload Modernization Agent", IconContainer], ["vmg", "VM Security Agent", IconShield], ["twin", "Ops Twin", IconTwin], ["ua", "User & Access", IconUsers]].map(([k, label, Icon]) => (
+            {[["sop", "App Deployment Agent", IconDeploy], ["snow", "ServiceNow Agent", IconTicket], ["mig", "VM Migration Agent", IconMigrate], ["v2c", "Workload Modernization Agent", IconContainer], ["vmg", "VM Security Agent", IconShield], ["twin", "Ops Twin", IconTwin], ["ua", "User & Access", IconUsers], ["kg", "Knowledge graph", IconGraph]].map(([k, label, Icon]) => (
               <button key={k} onClick={() => setAgent(k)} style={{ display: "inline-flex", alignItems: "center", gap: 8,
                 padding: "8px 16px", borderRadius: 8, border: "none",
                 /* the darker brand step, not --tcs-blue: white 13.8px bold
@@ -312,6 +314,7 @@ export function AutomationHub({ open, onClose }) {
             : agent === "vmg" ? <VmFleetAgent clusters={clusters} />
             : agent === "twin" ? <OpsTwin clusters={clusters} activeCluster={activeCluster} />
             : agent === "ua" ? <UserAccess clusters={clusters} />
+            : agent === "kg" ? <KnowledgeGraph />
             : <MigrationAgent clusters={clusters} activeCluster={activeCluster} />}
         </div>
       </div>
@@ -2997,6 +3000,7 @@ function MigrationAgent({ clusters, activeCluster }) {
           onRecheck={runAnalysis}
         />
       )}
+      {ready?.ok && step === 2 && analysis && <MoveGroups vms={vms || []} />}
 
       {/* ── Step 3 · Choose the wave ──────────────────────────────────────── */}
       {ready?.ok && step === 3 && (

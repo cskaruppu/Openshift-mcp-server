@@ -77,6 +77,7 @@ export function accessPaths(g, { user, verb = "*", resource = "*", namespace = n
       // 1. direct
       if (inScope(gr.scope, namespace) && allows(rules, verb, resource)) {
         push("direct", [...pre, step(gr.binding, bindingSub(gr.binding), "r"), step(gr.role, roleSub(gr.role, allows(rules, "*", "*")), "r")]);
+        continue; // this grant already answers it: indirect routes through it add nothing
       }
       // 2. impersonation: acting as anyone
       if (allows(rules, "impersonate", "users") || allows(rules, "impersonate", "serviceaccounts") || allows(rules, "impersonate", "groups")) {

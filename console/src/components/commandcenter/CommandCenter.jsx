@@ -7,6 +7,7 @@ import FactoryFloor from "./FactoryFloor";
 import FleetView from "./FleetView";
 import UsageView, { RequestsLog } from "./UsageView";
 import CatalogueView from "./CatalogueView";
+import AiBom from "./AiBom";
 
 // Private AI Factory — the stage and booth view.
 //
@@ -21,13 +22,14 @@ import CatalogueView from "./CatalogueView";
 // Platform views first, in the order operations consoles use (overview → what runs →
 // where it runs → what it costs); the stage demo is a separate group after them.
 // Each fact has one home: Overview summarises and links to the tab that owns the detail.
-const PLATFORM_TABS = [["floor", "Overview"], ["catalogue", "Models"], ["fleet", "Infrastructure"], ["usage", "Usage & cost"], ["governance", "Governance"]];
+const PLATFORM_TABS = [["floor", "Overview"], ["catalogue", "Models"], ["fleet", "Infrastructure"], ["usage", "Usage & cost"], ["governance", "Governance"], ["bom", "AI-BOM"]];
 const TAB_SUB = {
   floor: "Is everything OK? The numbers that matter, what needs attention, and the latest requests.",
   catalogue: "Every model: how the running ones perform, test, stop or start them, and deploy approved ones.",
   fleet: "The GPUs: which model uses which card, headroom, the last 24 hours, and every GPU cluster in the fleet.",
   usage: "Who used Private AI, how many tokens each model processed, and what it would have cost in the cloud.",
   governance: "Proof for security and audit: data kept on-prem, risky requests stopped, and every AI request.",
+  bom: "AI bill of materials: each model's data, GPU nodes, serving and the apps that call it, with ISO 42001 / EU AI Act evidence.",
 };
 const DEMO_KEYS = ["act1", "act2", "act3", "act4", "score"];
 // The stage demo (Settings → Private AI → Demo tabs): "event" = the presenter's
@@ -285,6 +287,7 @@ export function CommandCenter({ open, onClose, embedded = false }) {
               <FactoryFloor key={`g-${view || "default"}`} view="governance" onTab={setAct} busy={busy} act$={act$} hardware={d.hardware} cluster={view} />
               <RequestsLog />
             </>}
+            {d?.enabled && act === "bom" && <AiBom cluster={view || fleet?.preferred || null} />}
             {d?.enabled && !demoHidden && act === "act1" && <Act1 d={d} busy={busy} act$={act$} />}
             {d?.enabled && !demoHidden && act === "act2" && <Act2 d={d} busy={busy} act$={act$} />}
             {d?.enabled && !demoHidden && act === "act3" && <Act3 d={d} />}

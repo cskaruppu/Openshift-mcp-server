@@ -131,3 +131,16 @@ export function IconUsers({ size = 17 }) {
     </svg>
   );
 }
+
+/** Fleet knowledge graph: linked things. */
+export function IconGraph({ size = 17 }) {
+  return (
+    <svg {...base(size)}>
+      <circle cx="5.5" cy="6" r="2.3" />
+      <circle cx="18.5" cy="6" r="2.3" />
+      <circle cx="12" cy="18" r="2.3" />
+      <circle cx="12" cy="10.5" r="1.6" />
+      <path d="M7.6 7.1 10.6 9.6M16.4 7.1 13.4 9.6M12 12.1v3.6M7.8 6h8.4" />
+    </svg>
+  );
+}

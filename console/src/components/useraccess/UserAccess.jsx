@@ -3,6 +3,7 @@ import { showToast } from "../../store/toastStore";
 import UserDetail from "./UserDetail";
 import { Governance, Reviews } from "./Governance";
 import { InsightsTab, GuardrailsTab } from "./Insights";
+import AccessPaths from "./AccessPaths";
 
 // Automation Hub → User & Access (services/user-access.js): who can log in to
 // which cluster and with what rights, across every cluster; changes go in as
@@ -159,7 +160,7 @@ export default function UserAccess({ clusters = [] }) {
       </div>
 
       <div className="ua-tabs" role="tablist">
-        {[["people", "People and requests"], ["gov", `Governance${(k.unofficial || 0) + (k.sod || 0) + (k.leavers || 0) ? ` (${(k.unofficial || 0) + (k.sod || 0) + (k.leavers || 0)})` : ""}`], ["reviews", `Access reviews${(data.reviews || []).filter((r) => r.status === "open").length ? ` (${(data.reviews || []).filter((r) => r.status === "open").length} open)` : ""}`], ["insights", `Access insights${ins ? ` (${ins.kpis.suggestions + ins.kpis.alerts})` : ""}`], ["guard", "Guardrails"]].map(([v, l]) => (
+        {[["people", "People and requests"], ["gov", `Governance${(k.unofficial || 0) + (k.sod || 0) + (k.leavers || 0) ? ` (${(k.unofficial || 0) + (k.sod || 0) + (k.leavers || 0)})` : ""}`], ["reviews", `Access reviews${(data.reviews || []).filter((r) => r.status === "open").length ? ` (${(data.reviews || []).filter((r) => r.status === "open").length} open)` : ""}`], ["insights", `Access insights${ins ? ` (${ins.kpis.suggestions + ins.kpis.alerts})` : ""}`], ["paths", "Access paths"], ["guard", "Guardrails"]].map(([v, l]) => (
           <button key={v} role="tab" aria-selected={tab === v} className={tab === v ? "on" : ""} onClick={() => setTab(v)}>{l}</button>
         ))}
       </div>
@@ -167,6 +168,7 @@ export default function UserAccess({ clusters = [] }) {
         onAccept={async (keys) => { try { await call("/api/user-access/baseline", { method: "POST", body: { keys } }); showToast(`${keys.length} accepted as approved`, "ok"); load(); } catch (e) { showToast(e.message, "err"); } }} />}
       {tab === "reviews" && <Reviews data={data} label={label} canApprove={!!data.you?.canApprove} clustersParam={all.join(",")} onChanged={load} toast={showToast} hints={ins?.reviewHints} />}
       {tab === "insights" && <InsightsTab ins={ins} label={label} canApprove={!!data.you?.canApprove} busy={busy} clustersParam={all.join(",")} onRaise={raise} onDismiss={dismissS} onAlert={alertAct} onOpenPerson={(n) => setSel(n)} onRefresh={loadIns} />}
+      {tab === "paths" && <AccessPaths label={label} clusters={all} people={(data.people || []).map((x) => x.name)} onOpenPerson={(n) => setSel(n)} />}
       {tab === "guard" && <GuardrailsTab ins={ins} canApprove={!!data.you?.canApprove} busy={busy} onToggle={togglePolicy} />}
 
       {tab === "people" && <div className="ua-grid">

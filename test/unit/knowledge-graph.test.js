@@ -86,7 +86,7 @@ describe("knowledge graph: access paths", () => {
   it("finds the direct path through a group and the hidden path through a pod", () => {
     const r = A.accessPaths(g, { user: "bob" });
     assert.equal(r.direct, 1);
-    assert.ok(r.hidden >= 1);
+    assert.equal(r.hidden, 1, "a grant that already gives full control is not also counted as an indirect route");
     const hidden = r.paths.find((p) => p.kind === "hidden");
     assert.ok(hidden.steps.some((s) => s.name === "ci-deployer"));
     assert.ok(r.paths[0].steps.some((s) => s.name === "ops-oncall"));
