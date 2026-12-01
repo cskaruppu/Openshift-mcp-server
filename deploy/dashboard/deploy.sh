@@ -154,6 +154,15 @@ if [ "$ACTION" = "status" ]; then
     oc get routes -n "$NS" 2>/dev/null || echo "  No routes found"
   fi
   echo ""
+  echo "--- Knowledge graph (Neo4j) ---"
+  if $CLI get deploy agentic-ai-neo4j -n "$NS" &>/dev/null; then
+    echo "  Neo4j:      $($CLI get deploy agentic-ai-neo4j -n "$NS" -o jsonpath='{.status.readyReplicas}/{.spec.replicas}' 2>/dev/null) ready"
+    echo "  GDS plugin: $($CLI get deploy agentic-ai-neo4j -n "$NS" -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="NEO4J_PLUGINS")].value}' 2>/dev/null || true)"
+    echo "  Control plane NEO4J_URL: $($CLI -n "$NS" set env deploy/agentic-ai-control-plane --list 2>/dev/null | grep -q '^NEO4J_URL\|NEO4J_URL from' && echo set || echo 'not set — restart the control plane')"
+  else
+    echo "  Not deployed (run deploy.sh without DEPLOY_NEO4J=false)"
+  fi
+  echo ""
   URL=$(hub_url)
   if [ -n "$URL" ]; then
     echo "--- Health Check ---"
@@ -355,7 +364,7 @@ $CLI apply -f "$K8S_DIR/postgres.yaml" 2>&1 | grep -v "is invalid" || true
 if ! $CLI get secret mcp-redis-auth -n "$NS" &>/dev/null; then
   REDIS_PW=$(openssl rand -hex 24 2>/dev/null || head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')
   printf '%s' "$REDIS_PW" | $CLI create secret generic mcp-redis-auth -n "$NS" --from-file=password=/dev/stdin >/dev/null \
-    && echo "  ✓ Redis password created (Secret mcp-redis-auth)"
+    && echo "  ✓ Redis password created (Secret mcp-redis-auth)" && REDIS_NEW=true
   unset REDIS_PW
 fi
 $CLI apply -f "$K8S_DIR/redis.yaml" 2>&1 | grep -v "is invalid" || true
@@ -368,7 +377,7 @@ if [ "${DEPLOY_NEO4J:-true}" = "true" ]; then
     NEO_PW=$(openssl rand -hex 24 2>/dev/null || head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')
     printf '%s' "$NEO_PW" | $CLI create secret generic mcp-neo4j-auth -n "$NS" --from-file=password=/dev/stdin \
       --from-literal=url="bolt://mcp-neo4j.$NS.svc.cluster.local:7687" >/dev/null \
-      && echo "  ✓ Neo4j password created (Secret mcp-neo4j-auth)"
+      && echo "  ✓ Neo4j password created (Secret mcp-neo4j-auth)" && NEO4J_NEW=true
     unset NEO_PW
   fi
   $CLI apply -f "$K8S_DIR/neo4j.yaml" 2>&1 | grep -v "is invalid" || true
@@ -387,6 +396,12 @@ fi
 next "Deploying Control Plane (MCP_MODE=control)..."
 $CLI apply -f "$K8S_DIR/deployment.yaml"
 $CLI apply -f "$K8S_DIR/service.yaml"
+# The control plane reads NEO4J_URL / REDIS_PASSWORD from Secrets only at start:
+# restart it when one of those Secrets was just created.
+if [ "${NEO4J_NEW:-false}" = "true" ] || [ "${REDIS_NEW:-false}" = "true" ]; then
+  $CLI -n "$NS" rollout restart deployment/agentic-ai-control-plane >/dev/null 2>&1 \
+    && echo "  ✓ Control plane restarted to pick up the new Neo4j / Redis settings"
+fi
 $CLI set image deployment/agentic-ai-control-plane agentic-ai-control-plane="$MCP_IMAGE" -n "$NS" 2>/dev/null || true
 # Host aliases: lab names the hub's DNS does not know, pinned in the control
 # plane's /etc/hosts. Each entry is "hostname=ip", or "hostname@dns-ip" to look
