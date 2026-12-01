@@ -16098,6 +16098,28 @@ export async function handleChatAPI(req, res) {
       return json(res, 200, { reply: vmReply, provider, contextKeys: ["viewMore"], cached: false, conversationId });
     }
 
+    // ---- Knowledge graph questions: answered from this cluster's graph ----
+    // "what breaks if worker-2 goes down?", "why does bob have cluster-admin?",
+    // "which CVEs are exploitable?", "AI-BOM for llama-31-8b". Names must exist
+    // in the graph, so other questions carry on as before.
+    try {
+      const { graphChatReply } = await import("./knowledge-graph/chat.js");
+      const kg = await graphChatReply(userMessage, { isAdmin: checkPermission(req, "manage") });
+      if (kg?.reply) {
+        const provider = "built-in";
+        if (conversationId) histAddMessage(conversationId, { role: "assistant", content: kg.reply, provider }).catch(() => {});
+        if (body.stream === true || (req.headers.accept || "").includes("text/event-stream")) {
+          sseStart(res);
+          sseSend(res, { stage: "querying" });
+          sseSend(res, { delta: kg.reply });
+          sseSend(res, { done: true, provider, conversationId, contextKeys: ["knowledge-graph", kg.kind] });
+          sseEnd(res);
+          return;
+        }
+        return json(res, 200, { reply: kg.reply, provider, contextKeys: ["knowledge-graph", kg.kind], cached: false, conversationId });
+      }
+    } catch (e) { console.warn("[chat-api] knowledge graph answer skipped:", e.message); }
+
     // ---- View-more pagination for /recommendations tables ----
     const viewMoreRecMatch = userMessage.match(/^__viewmore_rec__\s+(\S+)\s+(\d+)\s+(\d+)$/);
     if (viewMoreRecMatch) {
