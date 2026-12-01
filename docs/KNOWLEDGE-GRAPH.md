@@ -66,14 +66,23 @@ marked stale.
 
 ### Neo4j (on by default)
 
-`./deploy/dashboard/deploy.sh` deploys Neo4j on the hub unless `DEPLOY_NEO4J=false`.
-It creates Secret `mcp-neo4j-auth` (random password, URL) and
-`deploy/dashboard/manifests/neo4j.yaml` (Community Edition, 10 GiB volume, Bolt
-only, reachable only from the control plane). With `NEO4J_GDS=true` (default)
-the container downloads the Graph Data Science plugin at start, used for
-PageRank in Insights; set `NEO4J_GDS=false` where the hub has no internet (the
-built-in ranking is used instead). The control plane picks up `NEO4J_URL` /
-`NEO4J_PASSWORD` from the Secret on its next restart.
+`./deploy/dashboard/deploy.sh` builds the Neo4j image, pushes it to your
+registry and deploys it on the hub, unless `DEPLOY_NEO4J=false`.
+
+- Image: `deploy/neo4j/Containerfile`: the official Neo4j Community 5.26 image
+  with the Graph Data Science plugin baked in (no internet needed in the
+  cluster) and folders writable under OpenShift's random user id. Pushed as
+  `NEO4J_IMAGE` (default `quay.io/karuppucs/mcp-neo4j:5.26`), like the other
+  images. `NEO4J_GDS=false` builds it without the plugin;
+  `NEO4J_GDS_VERSION` picks the plugin version (default 2.13.4, for Neo4j 5.26).
+  If the plugin cannot be added the image is still built and Insights uses
+  the built-in ranking.
+- Cluster: Secret `mcp-neo4j-auth` (random password, URL) and
+  `deploy/dashboard/manifests/neo4j.yaml` (10 GiB volume, Bolt only, reachable
+  only from the control plane). The control plane is restarted when the Secret
+  is new, to pick up `NEO4J_URL` / `NEO4J_PASSWORD`.
+- Make the `mcp-neo4j` repository readable by the cluster the same way as the
+  other images (public, or the same pull secret).
 
 What needs Neo4j: **Ask the graph** and saved questions (Cypher), and GDS
 PageRank. Explore, Insights and every agent screen work without it.

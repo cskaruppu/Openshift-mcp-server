@@ -1,0 +1,36 @@
+# Neo4j for the TCS Agentic AI fleet knowledge graph, built like the other
+# images and pushed to your registry (deploy/dashboard/deploy.sh does both).
+#
+#  - Base: the official Neo4j Community image (GPLv3; check the licence model
+#    before shipping to customers).
+#  - Graph Data Science plugin baked in, so the pod needs no internet: taken
+#    from the image's own products/ folder when present, otherwise downloaded
+#    here at build time. If neither works the image is still built, without
+#    GDS; the product then uses its built-in ranking.
+#  - Runs under OpenShift's random user id: the folders Neo4j writes to belong
+#    to group 0 and are group-writable.
+ARG NEO4J_BASE=docker.io/library/neo4j:5.26-community
+FROM ${NEO4J_BASE}
+
+ARG GDS=true
+ARG GDS_VERSION=2.13.4
+ARG GDS_URL=https://github.com/neo4j/graph-data-science/releases/download/${GDS_VERSION}/neo4j-graph-data-science-${GDS_VERSION}.jar
+
+USER root
+RUN set -e; \
+    if [ "$GDS" = "true" ]; then \
+      jar=$(ls /var/lib/neo4j/products/neo4j-graph-data-science-*.jar 2>/dev/null | head -1 || true); \
+      if [ -n "$jar" ]; then cp "$jar" /var/lib/neo4j/plugins/ && echo "GDS from products: $jar"; \
+      elif (command -v curl >/dev/null && curl -fsSL -o /var/lib/neo4j/plugins/gds.jar "$GDS_URL") || \
+           (command -v wget >/dev/null && wget -q -O /var/lib/neo4j/plugins/gds.jar "$GDS_URL"); then echo "GDS $GDS_VERSION downloaded"; \
+      else rm -f /var/lib/neo4j/plugins/gds.jar; echo "WARNING: Graph Data Science not added (set GDS_VERSION / GDS_URL); built-in ranking will be used"; fi; \
+    fi; \
+    mkdir -p /data /logs /var/lib/neo4j/import /var/lib/neo4j/run; \
+    chgrp -R 0 /data /logs /var/lib/neo4j /var/lib/neo4j/conf /var/lib/neo4j/plugins 2>/dev/null || true; \
+    chmod -R g=u /data /logs /var/lib/neo4j 2>/dev/null || true
+
+# Allow GDS procedures (ignored when the plugin is not present).
+ENV NEO4J_dbms_security_procedures_unrestricted=gds.* \
+    NEO4J_dbms_security_procedures_allowlist=gds.*
+
+USER 7474

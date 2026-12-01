@@ -2,7 +2,7 @@
 #
 # Applied by deploy.sh by default (DEPLOY_NEO4J=false to skip), which also
 # creates Secret "mcp-neo4j-auth" (random password, never in this repository)
-# and, with NEO4J_GDS=true (default), adds the Graph Data Science plugin.
+# The image is built from deploy/neo4j/Containerfile (Graph Data Science inside).
 # Without Neo4j the knowledge graph still works from the hub's copies, except
 # "Ask the graph" and saved questions.
 #
@@ -63,7 +63,9 @@ spec:
           type: RuntimeDefault
       containers:
         - name: neo4j
-          image: docker.io/library/neo4j:5.26-community
+          # Built from deploy/neo4j/Containerfile and pushed by deploy.sh
+          # (NEO4J_IMAGE); deploy.sh sets the image it built.
+          image: quay.io/karuppucs/mcp-neo4j:5.26
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 7687
@@ -78,8 +80,6 @@ spec:
               value: "neo4j/$(NEO4J_PASSWORD)"
             - name: NEO4J_server_memory_heap_max__size
               value: "1G"
-            - name: NEO4J_server_directories_plugins
-              value: "/plugins"
             - name: NEO4J_server_memory_pagecache_size
               value: "512M"
             # Only Bolt inside the cluster; the browser UI is not exposed.
@@ -109,9 +109,6 @@ spec:
               mountPath: /data
             - name: logs
               mountPath: /logs
-            # Writable plugin folder (Graph Data Science is downloaded here).
-            - name: plugins
-              mountPath: /plugins
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:
@@ -121,8 +118,6 @@ spec:
           persistentVolumeClaim:
             claimName: mcp-neo4j-data
         - name: logs
-          emptyDir: {}
-        - name: plugins
           emptyDir: {}
 ---
 # Only the control plane may reach Neo4j.

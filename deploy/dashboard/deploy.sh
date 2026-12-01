@@ -36,6 +36,10 @@
 # Environment variables (optional):
 #   MCP_IMAGE       - Override MCP server image
 #   DASHBOARD_IMAGE - Override dashboard image
+#   NEO4J_IMAGE     - Override the Neo4j image (default quay.io/karuppucs/mcp-neo4j:5.26)
+#   DEPLOY_NEO4J    - false to skip Neo4j (default true)
+#   NEO4J_GDS       - false to build Neo4j without Graph Data Science (default true)
+#   NEO4J_GDS_VERSION - Graph Data Science version for Neo4j 5.26 (default 2.13.4)
 #   AUTH_MODE       - token | password | none (default: token)
 #   LLM_PROVIDER    - azure | openai | anthropic | ollama | none
 #   HOST_ALIASES    - lab names to pin in the control plane's /etc/hosts:
@@ -52,6 +56,9 @@ set -euo pipefail
 NS="${NAMESPACE:-openshift-mcp}"
 MCP_IMAGE="${MCP_IMAGE:-quay.io/karuppucs/openshift-mcp-server:latest}"
 DASHBOARD_IMAGE="${DASHBOARD_IMAGE:-quay.io/karuppucs/mcp-dashboard:latest}"
+# Neo4j for the knowledge graph, built from deploy/neo4j/Containerfile (official
+# Neo4j Community + Graph Data Science baked in, OpenShift-ready).
+NEO4J_IMAGE="${NEO4J_IMAGE:-quay.io/karuppucs/mcp-neo4j:5.26}"
 BUILD=true
 GIT_PULL=true
 ACTION="deploy"
@@ -211,6 +218,7 @@ echo "============================================"
 echo " Namespace       : $NS"
 echo " MCP Server Image: $MCP_IMAGE"
 echo " Dashboard Image : $DASHBOARD_IMAGE"
+echo " Neo4j Image     : $([ "${DEPLOY_NEO4J:-true}" = "true" ] && echo "$NEO4J_IMAGE" || echo "(skipped)")"
 echo " Build           : $BUILD"
 echo " CLI             : $CLI"
 echo " Runtime         : ${RUNTIME:-'(none — build disabled)'}"
@@ -263,9 +271,18 @@ if $BUILD; then
   echo "  [b] Building Dashboard image..."
   $RUNTIME build --no-cache -t "$DASHBOARD_IMAGE" -f console/Dockerfile console/
 
+  if [ "${DEPLOY_NEO4J:-true}" = "true" ]; then
+    echo "  [c] Building Neo4j image (Graph Data Science: ${NEO4J_GDS:-true})..."
+    $RUNTIME build --build-arg GDS="${NEO4J_GDS:-true}" --build-arg GDS_VERSION="${NEO4J_GDS_VERSION:-2.13.4}" \
+      -t "$NEO4J_IMAGE" -f deploy/neo4j/Containerfile deploy/neo4j/ || echo "  ⚠  Neo4j image build failed; the knowledge graph still works without Neo4j"
+  fi
+
   echo "  Pushing images..."
   push_with_retry "$MCP_IMAGE"
   push_with_retry "$DASHBOARD_IMAGE"
+  if [ "${DEPLOY_NEO4J:-true}" = "true" ] && $RUNTIME image inspect "$NEO4J_IMAGE" >/dev/null 2>&1; then
+    push_with_retry "$NEO4J_IMAGE"
+  fi
 else
   echo "  Skipped (--no-build)"
 fi
@@ -370,8 +387,8 @@ fi
 $CLI apply -f "$K8S_DIR/redis.yaml" 2>&1 | grep -v "is invalid" || true
 # Neo4j for the fleet knowledge graph: on by default (DEPLOY_NEO4J=false to skip).
 # Without it the graph is kept in memory and PostgreSQL, and "Ask the graph" is off.
-# NEO4J_GDS=true (default) adds the Graph Data Science plugin, downloaded by the
-# Neo4j container at start; set NEO4J_GDS=false where the hub has no internet.
+# The image (NEO4J_IMAGE) is built from deploy/neo4j/Containerfile with Graph Data
+# Science inside, so the pod needs no internet; NEO4J_GDS=false builds it without.
 if [ "${DEPLOY_NEO4J:-true}" = "true" ]; then
   if ! $CLI get secret mcp-neo4j-auth -n "$NS" &>/dev/null; then
     NEO_PW=$(openssl rand -hex 24 2>/dev/null || head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')
@@ -381,13 +398,10 @@ if [ "${DEPLOY_NEO4J:-true}" = "true" ]; then
     unset NEO_PW
   fi
   $CLI apply -f "$K8S_DIR/neo4j.yaml" 2>&1 | grep -v "is invalid" || true
-  if [ "${NEO4J_GDS:-true}" = "true" ]; then
-    $CLI -n "$NS" set env deploy/agentic-ai-neo4j NEO4J_PLUGINS='["graph-data-science"]' \
-      NEO4J_dbms_security_procedures_unrestricted='gds.*' NEO4J_dbms_security_procedures_allowlist='gds.*' >/dev/null 2>&1 || true
-  else
-    $CLI -n "$NS" set env deploy/agentic-ai-neo4j NEO4J_PLUGINS- NEO4J_dbms_security_procedures_unrestricted- NEO4J_dbms_security_procedures_allowlist- >/dev/null 2>&1 || true
-  fi
-  echo "  ✓ Neo4j applied for the knowledge graph (Graph Data Science: ${NEO4J_GDS:-true})"
+  $CLI -n "$NS" set image deployment/agentic-ai-neo4j neo4j="$NEO4J_IMAGE" >/dev/null 2>&1 || true
+  # The plugin is baked into the image; no download when the pod starts.
+  $CLI -n "$NS" set env deploy/agentic-ai-neo4j NEO4J_PLUGINS- NEO4J_server_directories_plugins- >/dev/null 2>&1 || true
+  echo "  ✓ Neo4j applied for the knowledge graph: $NEO4J_IMAGE"
 fi
 
 # 7. Control Plane deployment (MCP_MODE=control — global routes, persistence,
