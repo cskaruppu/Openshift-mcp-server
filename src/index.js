@@ -406,7 +406,10 @@ async function graphAsk(cluster, pathAndQuery) {
     const r = await fedFetch(new URL(pathAndQuery, getSpokeUrl(cluster)).toString(), { headers, signal: AbortSignal.timeout(60_000) })
       .catch((e) => { throw Object.assign(new Error(`${cluster} did not answer (${e.message})`), { status: 502 }); });
     if (r.status === 404) throw Object.assign(new Error(`The agent on ${cluster} is an older version: redeploy it for the knowledge graph`), { status: 502 });
-    if (!r.ok) throw Object.assign(new Error(`${cluster} answered ${r.status}`), { status: 502 });
+    if (!r.ok) {
+      const why = await r.json().then((j) => j?.error).catch(() => null);
+      throw Object.assign(new Error(`${cluster} answered ${r.status}${why ? `: ${String(why).slice(0, 300)}` : ""}`), { status: 502 });
+    }
     return r.json();
   }
   if (cluster !== "local") throw Object.assign(new Error(`${cluster} has no agent`), { status: 502 });
@@ -10132,6 +10135,7 @@ spec:
         if (url.pathname === "/api/graph/ai-bom") return sendJson(res, 200, await KG.ask(kgCluster, "ai-bom", { model: q("model"), fresh }));
         return sendJson(res, 404, { error: "Unknown graph question" });
       } catch (e) {
+        if (!e.status) console.error("[knowledge-graph]", url.pathname, e.stack || e.message);
         return sendJson(res, e.status || 500, { error: e.message });
       }
     }
