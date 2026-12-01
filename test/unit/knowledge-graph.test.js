@@ -81,6 +81,21 @@ describe("knowledge graph: build", () => {
   });
 });
 
+describe("knowledge graph: real API quirks", () => {
+  it("builds when aggregated ClusterRoles have rules: null and lists hold nulls", () => {
+    const s = sample();
+    s.clusterroles.push({ metadata: { name: "admin" }, aggregationRule: { clusterRoleSelectors: [] }, rules: null });
+    s.clusterrolebindings.push({ metadata: { name: "empty" }, roleRef: { kind: "ClusterRole", name: "admin" }, subjects: null });
+    s.groups.push({ metadata: { name: "nobody" }, users: null });
+    s.scans.push({ image: "x", vulnerabilities: null });
+    s.networkpolicies = null;
+    s.pods.push(null);
+    const g = buildGraph(s, { cluster: "c1" });
+    assert.deepEqual(g.get("Role:admin").props.rules, []);
+    assert.equal(A.accessPaths(g, { user: "bob" }).direct, 1);
+  });
+});
+
 describe("knowledge graph: access paths", () => {
   const g = buildGraph(sample(), { cluster: "c1" });
   it("finds the direct path through a group and the hidden path through a pod", () => {

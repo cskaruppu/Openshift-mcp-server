@@ -60,7 +60,7 @@ const tierOf = (v) => { const n = parseInt(String(v || "").replace(/\D/g, ""), 1
  */
 export function buildGraph(raw = {}, { cluster = "local", at = new Date().toISOString() } = {}) {
   const g = new Graph({ cluster, at });
-  const L = (k) => raw[k] || [];
+  const L = (k) => (Array.isArray(raw[k]) ? raw[k] : []).filter((x) => x && typeof x === "object");
 
   const nsLabels = new Map(L("namespaces").map((n) => [meta(n).name, labelsOf(n)]));
   const internet = g.add("Internet", "internet", { label: "Internet" });
@@ -222,7 +222,8 @@ export function buildGraph(raw = {}, { cluster = "local", at = new Date().toISOS
   }
 
   // RBAC: subject → binding → role. Rules are kept on the role.
-  const compactRules = (rules = []) => rules.map((r) => ({ v: r.verbs || [], r: r.resources || [], g: r.apiGroups || [""], n: r.resourceNames || [] }));
+  // Aggregated ClusterRoles (admin, edit, view…) can come back with "rules": null.
+  const compactRules = (rules) => (Array.isArray(rules) ? rules : []).filter(Boolean).map((r) => ({ v: r.verbs || [], r: r.resources || [], g: r.apiGroups || [""], n: r.resourceNames || [] }));
   for (const cr of L("clusterroles")) g.add("Role", meta(cr).name, { cluster: true, rules: compactRules(cr.rules) });
   for (const r of L("roles")) g.add("Role", meta(r).name, { ns: meta(r).namespace, cluster: false, rules: compactRules(r.rules) });
   const subjectKey = (s, bindingNs) => {
@@ -276,7 +277,7 @@ export function buildGraph(raw = {}, { cluster = "local", at = new Date().toISOS
   for (const n of g.ofKind("Image")) { const r = n.props.repo; if (!imageByRepo.has(r)) imageByRepo.set(r, []); imageByRepo.get(r).push(n.id); }
   for (const res of L("scans")) {
     const targets = g.get(id("Image", normImage(res.image))) ? [id("Image", normImage(res.image))] : (imageByRepo.get(imageRepo(res.image)) || []);
-    for (const v of res.vulnerabilities || []) {
+    for (const v of Array.isArray(res.vulnerabilities) ? res.vulnerabilities : []) {
       if (!v?.id) continue;
       const sev = String(v.severity || "").toLowerCase();
       if (!["critical", "high"].includes(sev)) continue;
