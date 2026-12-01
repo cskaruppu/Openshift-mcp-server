@@ -8,6 +8,7 @@ import { clusterUrl } from "../api/client";
 import { formatTimestamp } from "../utils/format";
 import { SopRunner } from "../components/SopRunner";
 import { OpsHeader, OpsSide, OPS_SUBS, RegisterCleanup } from "../components/intel/AIOps";
+import AiQuality from "../components/intel/AiQuality";
 
 const SEV = { critical: "#ef4444", warning: "#f59e0b", info: "#3b82f6" };
 // How long a closed incident keeps its card — and therefore its CLI transcript
@@ -2176,6 +2177,8 @@ export function IntelligenceView() {
       )}
 
       {/* ═══ 7. TEAM PLAYBOOK ═══ */}
+      {activeTab === "quality" && <AiQuality />}
+
       {activeTab === "playbook" && (
         <div className="intel-section">
           <div className="intel-section-head">

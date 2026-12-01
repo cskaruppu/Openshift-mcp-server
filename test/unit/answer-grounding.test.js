@@ -27,6 +27,11 @@ describe("answer grounding", () => {
     const r = G.checkAnswer(answer, corpus);
     assert.equal(r.unverified.length, 0);
   });
+  it("checks names in any case but not ordinary hyphenated words", () => {
+    const r = G.checkAnswer("The change CHG-77120-b was a Pre-check on worker-2.", corpus);
+    assert.ok(r.facts.some((f) => f.fact === "CHG-77120-b" && !f.ok));
+    assert.ok(!r.facts.some((f) => /pre-check/i.test(f.fact)));
+  });
   it("catches a made-up count", () => {
     const r = G.checkAnswer("There are 7 pods crashing in shop.", corpus);
     assert.equal(r.unverified.length, 1);

@@ -43,7 +43,7 @@ export function sentences(text) {
   return out;
 }
 
-const NAME_RE = /`([^`\s]{3,120})`|\b([a-z0-9](?:[a-z0-9.]*-[a-z0-9.-]*[a-z0-9]|[a-z]*\d[a-z0-9.-]*[a-z0-9]))\b/g;
+const NAME_RE = /`([^`\s]{3,120})`|\b([a-z0-9](?:[a-z0-9.]*-[a-z0-9.-]*[a-z0-9]|[a-z]*\d[a-z0-9.-]*[a-z0-9]))\b/gi;
 const NUM_RE = /\b(\d{1,6}(?:\.\d+)?)\s*(%|percent|pods?|restarts?|replicas?|nodes?|containers?|cores?|GiB|MiB|Gi|Mi|GB|MB|vCPUs?|CPUs?|times)\b|\bv?(\d+\.\d+\.\d+)\b/gi;
 
 /** The specific facts in one sentence: names and counted numbers. */
@@ -56,6 +56,7 @@ export function claimsOf(sentence) {
     const raw = (m[1] || m[2] || "").replace(/[.,:;)]+$/, "");
     const v = raw.toLowerCase();
     if (v.length < 4 || STOP.has(v) || /^\d+(\.\d+)*$/.test(v) || /^v?\d+\.\d+/.test(v)) continue;
+    if (!m[1] && /^[A-Z][a-z]+(-[A-Za-z]+)+$/.test(raw)) continue; // ordinary words: "Pre-check", "Read-only"
     if (m[1] && /\s|^-|^\/|=/.test(raw)) continue; // a command or flag in backticks
     if (m[1] && !/[-\d._/]/.test(raw)) continue;     // a plain word in backticks
     names.add(raw);

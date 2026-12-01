@@ -11067,3 +11067,12 @@ body:not(.light-theme) .pl-cat.ai { color: #a98bf2; }
 .gr-ok { color: #22a05a; font-weight: 800; }
 .gr-ms { margin-left: auto; font-size: 0.72rem; color: var(--vc-ink-3); }
 .md-content del { color: #c88a1e; text-decoration-color: #dea02e; }
+/* AI Intelligence → AI accuracy */
+.aq { display: flex; flex-direction: column; gap: 12px; }
+.aq-head { display: flex; justify-content: space-between; align-items: flex-end; gap: 12px; flex-wrap: wrap; }
+.aq-title { font: 800 1.15rem var(--tcs-font); color: var(--vc-ink); }
+.aq-kpis { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+.aq-grid { display: grid; grid-template-columns: minmax(0, 1fr) 460px; gap: 12px; align-items: start; }
+@media (max-width: 1200px) { .aq-grid, .aq-kpis { grid-template-columns: 1fr; } }
+.aq-got { color: var(--vc-ink-2); font-size: 0.76rem; max-width: 380px; }
+.aq-in { width: 100%; font: 500 0.8rem var(--tcs-font); padding: 6px 9px; border-radius: 8px; border: 1px solid var(--vc-line); background: var(--vc-surface); color: var(--vc-ink); }
