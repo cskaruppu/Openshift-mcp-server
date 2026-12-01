@@ -67,6 +67,20 @@ spec:
                   name: mcp-redis-auth
                   key: password
                   optional: true
+            # Fleet knowledge graph in Neo4j: only when neo4j.yaml is deployed
+            # (DEPLOY_NEO4J=true creates this Secret).
+            - name: NEO4J_URL
+              valueFrom:
+                secretKeyRef:
+                  name: mcp-neo4j-auth
+                  key: url
+                  optional: true
+            - name: NEO4J_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: mcp-neo4j-auth
+                  key: password
+                  optional: true
             - name: PGUSER
               valueFrom:
                 secretKeyRef:

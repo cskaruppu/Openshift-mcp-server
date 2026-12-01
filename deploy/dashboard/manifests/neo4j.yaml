@@ -1,0 +1,141 @@
+# Neo4j — optional store for the fleet knowledge graph (hub only).
+#
+# Not applied by default. deploy.sh applies it when DEPLOY_NEO4J=true and
+# creates Secret "mcp-neo4j-auth" (random password, never in this repository).
+# Without it the knowledge graph still works: the hub keeps the latest copy in
+# memory and a short history in PostgreSQL.
+#
+# Licence: this uses Neo4j Community Edition (GPLv3, single instance). Clustering,
+# online backup and fine-grained security need Neo4j Enterprise (commercial).
+# Check the licence model with your legal team before offering it to customers.
+#
+# Holds a COPY of what the clusters say; it is rebuilt from them every sync.
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mcp-neo4j
+  namespace: openshift-mcp
+  labels:
+    app.kubernetes.io/name: mcp-neo4j
+spec:
+  selector:
+    app.kubernetes.io/name: mcp-neo4j
+  ports:
+    - name: bolt
+      port: 7687
+      targetPort: 7687
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: mcp-neo4j-data
+  namespace: openshift-mcp
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 10Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: agentic-ai-neo4j
+  namespace: openshift-mcp
+  labels:
+    app.kubernetes.io/name: mcp-neo4j
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: mcp-neo4j
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: mcp-neo4j
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: neo4j
+          image: docker.io/library/neo4j:5.26-community
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 7687
+              name: bolt
+          env:
+            - name: NEO4J_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: mcp-neo4j-auth
+                  key: password
+            - name: NEO4J_AUTH
+              value: "neo4j/$(NEO4J_PASSWORD)"
+            - name: NEO4J_server_memory_heap_max__size
+              value: "1G"
+            - name: NEO4J_server_memory_pagecache_size
+              value: "512M"
+            # Only Bolt inside the cluster; the browser UI is not exposed.
+            - name: NEO4J_server_http_enabled
+              value: "false"
+          resources:
+            requests:
+              cpu: 100m
+              memory: 1Gi
+            limits:
+              cpu: "1"
+              memory: 2Gi
+          readinessProbe:
+            tcpSocket:
+              port: 7687
+            initialDelaySeconds: 20
+            periodSeconds: 10
+            timeoutSeconds: 3
+          livenessProbe:
+            tcpSocket:
+              port: 7687
+            initialDelaySeconds: 60
+            periodSeconds: 30
+            timeoutSeconds: 3
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: logs
+              mountPath: /logs
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: mcp-neo4j-data
+        - name: logs
+          emptyDir: {}
+---
+# Only the control plane may reach Neo4j.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mcp-neo4j-clients
+  namespace: openshift-mcp
+  labels:
+    app.kubernetes.io/part-of: mcp-ai-assistant
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: mcp-neo4j
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              mcp-redis-client: "true"
+      ports:
+        - protocol: TCP
+          port: 7687

@@ -359,6 +359,18 @@ if ! $CLI get secret mcp-redis-auth -n "$NS" &>/dev/null; then
   unset REDIS_PW
 fi
 $CLI apply -f "$K8S_DIR/redis.yaml" 2>&1 | grep -v "is invalid" || true
+# Optional: Neo4j for the fleet knowledge graph (DEPLOY_NEO4J=true). Without it
+# the graph is kept in memory and PostgreSQL.
+if [ "${DEPLOY_NEO4J:-false}" = "true" ]; then
+  if ! $CLI get secret mcp-neo4j-auth -n "$NS" &>/dev/null; then
+    NEO_PW=$(openssl rand -hex 24 2>/dev/null || head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')
+    printf '%s' "$NEO_PW" | $CLI create secret generic mcp-neo4j-auth -n "$NS" --from-file=password=/dev/stdin \
+      --from-literal=url="bolt://mcp-neo4j.$NS.svc.cluster.local:7687" >/dev/null \
+      && echo "  ✓ Neo4j password created (Secret mcp-neo4j-auth)"
+    unset NEO_PW
+  fi
+  $CLI apply -f "$K8S_DIR/neo4j.yaml" 2>&1 | grep -v "is invalid" || true
+fi
 
 # 7. Control Plane deployment (MCP_MODE=control — global routes, persistence,
 #    federation routing only; data-plane queries are delegated to the MCP
