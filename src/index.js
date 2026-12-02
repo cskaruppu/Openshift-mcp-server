@@ -4244,6 +4244,15 @@ async function startSSE() {
         return sendJson(res, 404, { error: "Unknown action" });
       } catch (e) { return sendJson(res, e.status || 500, { error: e.message }); }
     }
+    // Memory sizing data check: the same Prometheus queries an OOM fix uses, for one workload.
+    if (url.pathname === "/api/intelligence/sizing-check" && req.method === "GET") {
+      try {
+        const { sizingCheck } = await import("./services/incident-orchestrator.js");
+        const q = (k) => url.searchParams.get(k) || "";
+        if (!q("namespace") || !q("workload")) return sendJson(res, 400, { error: "namespace and workload are required" });
+        return sendJson(res, 200, await sizingCheck({ cluster: requestedCluster(url), namespace: q("namespace"), workload: q("workload"), container: q("container") || null }));
+      } catch (e) { return sendJson(res, e.status || 500, { error: e.message }); }
+    }
     // ── Root cause engine (per cluster): Auto / Azure OpenAI / Private AI Factory ──
     if (url.pathname === "/api/intelligence/rca-engine" || url.pathname === "/api/intelligence/rca-engine/test") {
       const RCAE = await import("./services/rca-engine.js");

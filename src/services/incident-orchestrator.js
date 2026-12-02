@@ -2558,3 +2558,36 @@ JSON: {"limitMi": <number>, "reasoning": "..."}`,
   } catch { /* the calculated value stands */ }
   return rec;
 }
+
+
+/**
+ * Check the memory-sizing data path for one container, exactly as an OOM fix
+ * would read it (same queries, same cluster context): what was measured, and
+ * which part failed if anything did.
+ */
+export async function sizingCheck({ cluster = "local", namespace, workload, container }) {
+  return _clusterRunner(cluster, async () => {
+    const out = { cluster, namespace, workload, container, prometheus: null, measured: null, bounds: null, recommendation: null };
+    try {
+      const PR = await import("./prometheus.js");
+      const t0 = Date.now();
+      const up = await withSoftTimeout(PR.promQuery("count(up)"), 10_000, null);
+      out.prometheus = { reachable: !!up, ms: Date.now() - t0, targetsUp: Number(up?.[0]?.value?.[1]) || null };
+    } catch (e) { out.prometheus = { reachable: false, error: e.message }; }
+    let c = container, limitMi = null, requestMi = null;
+    try {
+      const wl = await findWorkload(namespace, workload);
+      const cs = wl?.obj?.spec?.template?.spec?.containers || [];
+      const x = (c && cs.find((y) => y.name === c)) || cs[0];
+      if (x) { c = x.name; limitMi = parseMemToMi(x.resources?.limits?.memory); requestMi = parseMemToMi(x.resources?.requests?.memory); }
+      out.container = c;
+      out.current = { limit: x?.resources?.limits?.memory || null, request: x?.resources?.requests?.memory || null, found: !!wl };
+    } catch (e) { out.current = { found: false, error: e.message }; }
+    const f = await sizingFacts({ ns: namespace, wname: workload, container: c, limitMi: limitMi || 256, requestMi });
+    out.measured = f.usage ? { peakMi: Math.round(f.usage.peakMi), p95Mi: f.usage.p95Mi != null ? Math.round(f.usage.p95Mi) : null, samples: f.usage.samples, growthMiPerH: f.growthMiPerH != null ? Math.round(f.growthMiPerH * 10) / 10 : null }
+      : { error: out.prometheus?.reachable ? `Prometheus answered but has no container_memory_working_set_bytes for ${namespace}/${workload}-* container "${c}"` : "Prometheus not reachable from here" };
+    out.bounds = { maxNodeMi: f.maxNodeMi, limitRangeMaxMi: f.limitRangeMaxMi, quotaLeftMi: f.quotaLeftMi };
+    if (limitMi) { const MS = await import("./memory-sizing.js"); const r = MS.recommend(f); out.recommendation = { ifOomKilledNow: `${r.limitMi}Mi`, request: r.requestMi ? `${r.requestMi}Mi` : null, basis: r.basis, confidence: r.confidence }; }
+    return out;
+  });
+}
