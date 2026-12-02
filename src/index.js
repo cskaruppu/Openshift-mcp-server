@@ -504,6 +504,159 @@ async function weekStats(cluster) {
   const mt = list.filter((x) => x.resolvedAt).map((x) => (Date.parse(x.resolvedAt) - Date.parse(x.detectedAt)) / 60000).sort((a, b) => a - b);
   return { incidents: list.length, autoFixed: list.filter((x) => x.autoApproved && x.verification?.ok).length, cleared: list.filter((x) => x.selfHealed).length, mttrMin: mt.length ? Math.round(mt[Math.floor(mt.length / 2)]) : null };
 }
+/* ── Autonomy helpers ── */
+const inCluster = (c, fn) => withClusterContext(new URL(`http://hub/?cluster=${encodeURIComponent(c || "local")}`), fn);
+
+/** Try the proposed fix on the Ops Twin copy of the incident's cluster. */
+async function simulateIncidentFix(s) {
+  const OT = await import("./services/ops-twin.js");
+  const FS = await import("./services/fix-simulation.js");
+  const ORCH = await import("./services/incident-orchestrator.js");
+  const AR = await import("./services/auto-remediation.js");
+  const key = clusterKeyOf(s.cluster);
+  const twin = await inCluster(s.cluster, () => OT.snapshot(key, { fresh: true }));
+  if (!twin) throw Object.assign(new Error("The cluster is not reachable for a simulation"), { status: 502 });
+  const all = await ORCH.allSessionsOf(s.cluster);
+  const verifiedSimilar = all.filter((x) => x.id !== s.id && x.remediation?.action && x.remediation.action === s.remediation?.action && x.verification?.ok).length;
+  const pol = await AR.getPolicy(s.cluster).catch(() => null);
+  const out = FS.simulateFix(twin, s, { verifiedSimilar, tier: s.rca?.impactFacts?.tier || null, prod: new RegExp(process.env.OPS_TWIN_PROD_PATTERN || "prod", "i").test(String(s.cluster)), freeze: !!(pol && AR.inFreeze(pol.windows?.freezes || [])) });
+  await ORCH.saveInsights(s.id, { simulation: out });
+  ORCH.logAgent(s, "TCS Agentic AI", "Ops Twin", `simulate: ${s.remediation?.command || "fix"}`, `${out.verdict} · risk ${out.risk?.score ?? "—"}`);
+  return out;
+}
+
+/** Service levels for a cluster: saved definitions (or suggested ones), measured. */
+async function sloStatus(cluster) {
+  const SLO = await import("./services/slo.js");
+  const ORCH = await import("./services/incident-orchestrator.js");
+  const { kvStore } = await import("./utils/kv-store.js");
+  const saved = ((await kvStore.get("slo_defs").catch(() => null)) || {})[clusterKeyOf(cluster)];
+  const sessions = await ORCH.allSessionsOf(cluster);
+  const defs = saved?.length ? saved : SLO.suggestDefinitions(sessions);
+  const now = Date.now();
+  const out = [];
+  for (const d of defs) {
+    let measured = null;
+    if (d.query) {
+      try {
+        const PR = await import("./services/prometheus.js");
+        const v = async (q) => Number((await inCluster(cluster, () => PR.promQuery(q)))?.[0]?.value?.[1]);
+        const b30 = await v(`avg_over_time((${d.query})[30d:1h])`), b1 = await v(`avg_over_time((${d.query})[1h:5m])`);
+        if (Number.isFinite(b30)) measured = { badFraction30d: b30, badFraction1h: Number.isFinite(b1) ? b1 : 0, source: "prometheus" };
+      } catch { /* fall back to incidents */ }
+    }
+    if (!measured) {
+      const m30 = SLO.badMinutes(sessions, d.namespace, now - 30 * 86400000, now), m1 = SLO.badMinutes(sessions, d.namespace, now - 3600000, now);
+      measured = { badFraction30d: m30 / (30 * 24 * 60), badFraction1h: m1 / 60, source: "incidents" };
+    }
+    out.push(SLO.evaluate(d, measured));
+  }
+  const rank = { crit: 0, warn: 1, ok: 2 };
+  return { cluster, saved: !!saved?.length, services: out.sort((a, b) => rank[a.status] - rank[b.status] || b.burn - a.burn), fastBurn: SLO.FAST_BURN, slowBurn: SLO.SLOW_BURN };
+}
+
+/** Every few minutes: a service burning its budget fast makes its open incident SEV-1 (war room opens). */
+async function sloAutomation() {
+  const ORCH = await import("./services/incident-orchestrator.js");
+  const clusters = ["local", ...Object.keys(getAllSpokes() || {}).filter((c) => !sameCluster(c, "local"))];
+  for (const c of clusters) {
+    try {
+      const st = await sloStatus(c);
+      for (const svc of st.services.filter((x) => x.status === "crit")) {
+        const live = (await ORCH.listSessions({ cluster: c })).filter((x) => x.namespace === svc.namespace && !["closed", "resolved"].includes(x.state) && x.severity !== "SEV-1");
+        for (const x of live) {
+          await ORCH.saveInsights(x.id, { severity: "SEV-1", sloEscalated: { at: new Date().toISOString(), burn: svc.burn, service: svc.service } });
+          await ORCH.warRoomPost(x, `Error budget for ${svc.service} is burning ${svc.burn}× (${svc.budgetLeftPct}% left): escalated to SEV-1 and changes to ${svc.namespace} are held.`, { kind: "slo" });
+          await ORCH.saveInsights(x.id, {});
+        }
+      }
+    } catch (e) { console.error(`[slo] ${c}: ${e.message}`); }
+  }
+}
+
+/** Learned fixes in Shadow: note each new incident of the same problem. */
+async function learningObserve(cluster) {
+  const LL = await import("./services/learning-loop.js");
+  const INS = await import("./services/incident-insights.js");
+  const ORCH = await import("./services/incident-orchestrator.js");
+  const ck = clusterKeyOf(cluster);
+  const items = (await LL.list(ck)).filter((i) => i.status !== "retired");
+  if (!items.length) return;
+  for (const x of await ORCH.allSessionsOf(cluster)) {
+    const pk = INS.problemOf(x.signature);
+    if (pk && items.some((i) => i.problemKey === pk && Date.parse(x.detectedAt) > Date.parse(i.at))) await LL.observe(x, pk, ck);
+  }
+}
+
+/** Change risk: assess a rollout, record decisions, and the deploy gate. */
+async function assessChange(cluster, { namespace, workload, image }, by) {
+  const CR = await import("./services/change-risk.js");
+  const ORCH = await import("./services/incident-orchestrator.js");
+  if (!namespace || !workload) throw Object.assign(new Error("namespace and workload are required"), { status: 400 });
+  const live = await inCluster(cluster, async () => {
+    const d = await ocpGet(`/apis/apps/v1/namespaces/${encodeURIComponent(namespace)}/deployments/${encodeURIComponent(workload)}`).catch(() => null);
+    const pdbs = await ocpGet(`/apis/policy/v1/namespaces/${encodeURIComponent(namespace)}/poddisruptionbudgets`).catch(() => ({ items: [] }));
+    const ns = await ocpGet(`/api/v1/namespaces/${encodeURIComponent(namespace)}`).catch(() => null);
+    return { d, pdbs: pdbs?.items || [], nsLabels: ns?.metadata?.labels || {} };
+  }) || {};
+  const c0 = live.d?.spec?.template?.spec?.containers?.[0] || {};
+  const labels = live.d?.spec?.template?.metadata?.labels || {};
+  const pdb = (live.pdbs || []).some((b) => Object.entries(b.spec?.selector?.matchLabels || {}).every(([k, v]) => labels[k] === v));
+  let rollouts = [];
+  try {
+    const { getTimeline } = await import("./services/change-timeline.js");
+    const tl = await getTimeline({ namespace, fromDate: new Date(Date.now() - 90 * 86400000).toISOString(), limit: 500 });
+    rollouts = (tl?.events || []).filter((e) => JSON.stringify(e).includes(workload) && /rollout|deploy|image|revision|scale/i.test(`${e.type || ""} ${e.title || e.summary || ""}`)).map((e) => ({ at: e.timestamp || e.at || e.created_at }));
+  } catch { /* history optional */ }
+  const sessions = await ORCH.allSessionsOf(cluster);
+  const open = sessions.find((x) => x.namespace === namespace && x.target === workload && !["closed", "resolved"].includes(x.state));
+  const slo = await sloStatus(cluster).catch(() => null);
+  const burn = slo?.services?.find((x) => x.namespace === namespace)?.burn || 0;
+  const change = { namespace, workload, fromImage: c0.image || null, toImage: image || c0.image || null, at: new Date().toISOString() };
+  const facts = { replicas: live.d?.spec?.replicas ?? null, memoryLimit: c0.resources?.limits?.memory || null, readinessProbe: live.d ? !!c0.readinessProbe : null, pdb, tier: Number(live.nsLabels?.["tcs.com/tier"]) || null, openIncident: open ? (open.incidentNumber || open.id) : null, sloBurn: burn,
+    history: CR.changeHistory(sessions, rollouts, { workload, namespace }) };
+  const sc = CR.scoreChange(change, facts);
+  const rec = { id: `CR${Date.now().toString(36)}`, by, ...change, facts: { ...facts, history: undefined }, history: facts.history, found: !!live.d, ...sc, humanDecision: null };
+  const { kvStore } = await import("./utils/kv-store.js");
+  const all = (await kvStore.get("change_risk").catch(() => null)) || {};
+  const k = clusterKeyOf(cluster);
+  all[k] = [rec, ...(all[k] || [])].slice(0, 50);
+  await kvStore.set("change_risk", all);
+  return rec;
+}
+async function changeRiskRoute(req, res, url, cluster, who) {
+  const { kvStore } = await import("./utils/kv-store.js");
+  const k = clusterKeyOf(cluster);
+  const all = (await kvStore.get("change_risk").catch(() => null)) || {};
+  const list = all[k] || [];
+  if (req.method === "GET" && url.pathname === "/api/intelligence/change-risk") {
+    const CR = await import("./services/change-risk.js");
+    return sendJson(res, 200, { assessments: list, holdAt: CR.HOLD_AT() });
+  }
+  if (url.pathname === "/api/intelligence/change-risk/gate") {
+    // Deploy gate (pipeline / Argo CD PreSync): 200 allow, 409 hold. A person's decision in the last 24 h wins.
+    const q = (n) => url.searchParams.get(n) || "";
+    const prior = list.find((x) => x.namespace === q("namespace") && x.workload === q("workload") && (!q("image") || x.toImage === q("image")) && x.humanDecision && Date.now() - Date.parse(x.humanDecision.at) < 86400000);
+    if (prior) return sendJson(res, prior.humanDecision.decision === "block" ? 409 : 200, { allow: prior.humanDecision.decision !== "block", decision: prior.humanDecision.decision, by: prior.humanDecision.by, score: prior.score, id: prior.id });
+    const rec = await assessChange(cluster, { namespace: q("namespace"), workload: q("workload"), image: q("image") || null }, "gate");
+    return sendJson(res, rec.decision === "hold" ? 409 : 200, { allow: rec.decision !== "hold", score: rec.score, level: rec.level, reasons: rec.reasons.map((r) => r.text), recommendation: rec.recommendation, id: rec.id, review: `${process.env.CONSOLE_URL || ""}/#intelligence` });
+  }
+  if (!checkPermission(req, "write")) return sendJson(res, 403, { error: "Operators only" });
+  const b = await readJsonBody(req).catch(() => ({}));
+  if (req.method === "POST" && url.pathname === "/api/intelligence/change-risk") return sendJson(res, 200, await assessChange(cluster, b, who));
+  const dm = url.pathname.match(/^\/api\/intelligence\/change-risk\/(CR[a-z0-9]+)\/decide$/);
+  if (req.method === "POST" && dm) {
+    const rec = list.find((x) => x.id === dm[1]);
+    if (!rec) return sendJson(res, 404, { error: "Assessment not found" });
+    if (!["canary", "approve", "block"].includes(b.decision)) return sendJson(res, 400, { error: "decision must be canary, approve or block" });
+    rec.humanDecision = { decision: b.decision, by: who, at: new Date().toISOString() };
+    await kvStore.set("change_risk", all);
+    logAuditTrailEvent({ type: "action_taken", severity: "info", title: `Change risk ${rec.score}: ${b.decision} ${rec.namespace}/${rec.workload} → ${rec.toImage}`, details: { id: rec.id }, username: who, source: "ai-operations" }).catch(() => {});
+    return sendJson(res, 200, rec);
+  }
+  return sendJson(res, 404, { error: "Unknown change-risk action" });
+}
+
 /** Hourly: Problem records after N occurrences; Monday morning: the weekly report to Teams / Slack / webhook. */
 async function problemsAndReports() {
   const INS = await import("./services/incident-insights.js");
@@ -2564,6 +2717,10 @@ async function startSSE() {
         } catch (e) { console.error("[incident-expiry]", e.message); }
       };
       if (MCP_MODE !== "spoke") { const tp = setInterval(() => problemsAndReports().catch((e) => console.error("[problems]", e.message)), 60 * 60_000); if (tp.unref) tp.unref(); }
+      if (MCP_MODE !== "spoke") {
+        const ts = setInterval(() => sloAutomation().catch((e) => console.error("[slo]", e.message)), 5 * 60_000); if (ts.unref) ts.unref();
+        const tl = setInterval(async () => { for (const c of ["local", ...Object.keys(getAllSpokes() || {})]) await learningObserve(c).catch(() => {}); }, 30 * 60_000); if (tl.unref) tl.unref();
+      }
       if (String(process.env.INCIDENT_EXPIRY || "on").toLowerCase() !== "off") {
         const t = setInterval(tick, 30 * 60_000); if (t.unref) t.unref();
         setTimeout(tick, 5 * 60_000).unref?.();
@@ -3978,7 +4135,8 @@ async function startSSE() {
           const probs = (await kvStore.get("problem_records").catch(() => null)) || {};
           const pkey = `${String(s.cluster || "local").toLowerCase()}|${INS.problemOf(s.signature)}`;
           return sendJson(res, 200, {
-            id: s.id, title: s.title, cluster: s.cluster, severity: s.severity,
+            id: s.id, title: s.title, cluster: s.cluster, severity: s.severity, state: s.state,
+            warroom: s.warroom || [], warroomSummary: s.warroomSummary || null, statusUpdate: s.statusUpdate || null,
             timeline: INS.timeline(s), recurrence: rec, prediction: INS.predict(s, rec),
             narrative: ai, depends: deps, problem: probs[pkey] || null,
             rca: { before: true, after: !!(s.verification || s.resolvedAt) },
@@ -4012,6 +4170,78 @@ async function startSSE() {
           return sendJson(res, 405, { error: "Method not allowed" });
         } catch (e) { return sendJson(res, e.status || 500, { error: e.message }); }
       }
+    }
+    // ── Autonomy: fix simulation · change risk · service levels · war room · learning loop · agents ──
+    if (/^\/api\/intelligence\/(incident-sessions\/[\w-]+\/(simulate|warroom|status-update)|change-risk|slo|learning|agents)(\/|$)/.test(url.pathname)) {
+      const ORCH = await import("./services/incident-orchestrator.js");
+      const rc = requestedCluster(url);
+      const who = req.user?.name || (getAuthMode() === "none" ? "admin" : "anonymous");
+      const { kvStore } = await import("./utils/kv-store.js");
+      try {
+        const sm = url.pathname.match(/^\/api\/intelligence\/incident-sessions\/([\w-]+)\/(simulate|warroom|status-update)$/);
+        if (sm) {
+          const s = await ORCH.getIncidentSession(sm[1]);
+          if (!s) return sendJson(res, 404, { error: "Incident not found" });
+          if (sm[2] === "simulate") {
+            if (req.method === "GET") return sendJson(res, 200, s.simulation || null);
+            return sendJson(res, 200, await simulateIncidentFix(s, url));
+          }
+          if (req.method !== "POST") return sendJson(res, 405, { error: "Method not allowed" });
+          if (!checkPermission(req, "write")) return sendJson(res, 403, { error: "Operators only" });
+          const b = await readJsonBody(req).catch(() => ({}));
+          if (sm[2] === "warroom") return sendJson(res, 200, { warroom: await ORCH.warRoomSay(s.id, { who, text: String(b.text || "").slice(0, 800) }) });
+          if (b.action === "draft") {
+            const r = await engineJSON(s.cluster, { system: "You write short, calm customer status updates for an IT service. No internal names, hosts, commands or blame. Output JSON only.",
+              prompt: `Incident: ${s.title}. Impact: ${s.rca?.impact || s.signal}. State: ${s.state}${s.resolvedAt ? ` (resolved ${s.resolvedAt})` : ""}. Started: ${s.detectedAt}.\nWrite a 1-2 sentence status update for customers (what was affected, current status, no technical detail). JSON: {"text": "..."}` });
+            if (!r?.text) return sendJson(res, 503, { error: "No AI model answered" });
+            return sendJson(res, 200, await ORCH.setStatusUpdate(s.id, { text: r.text, draftedAt: new Date().toISOString(), engine: r.engine, publishedBy: null }));
+          }
+          if (b.action === "publish") return sendJson(res, 200, await ORCH.setStatusUpdate(s.id, { text: String(b.text || s.statusUpdate?.text || "").slice(0, 600), publishedBy: who, publishedAt: new Date().toISOString() }));
+          return sendJson(res, 400, { error: "action must be draft or publish" });
+        }
+        if (url.pathname.startsWith("/api/intelligence/change-risk")) return await changeRiskRoute(req, res, url, rc, who);
+        if (url.pathname === "/api/intelligence/slo") {
+          if (req.method === "GET") return sendJson(res, 200, await sloStatus(rc));
+          if (req.method !== "PUT") return sendJson(res, 405, { error: "Method not allowed" });
+          if (!checkPermission(req, "manage")) return sendJson(res, 403, { error: "Admins only" });
+          const SLO = await import("./services/slo.js");
+          const defs = SLO.validate((await readJsonBody(req).catch(() => ({}))).services);
+          const all = (await kvStore.get("slo_defs").catch(() => null)) || {};
+          all[clusterKeyOf(rc)] = defs; await kvStore.set("slo_defs", all);
+          return sendJson(res, 200, await sloStatus(rc));
+        }
+        if (url.pathname.startsWith("/api/intelligence/learning")) {
+          const LL = await import("./services/learning-loop.js");
+          if (req.method === "GET") {
+            await learningObserve(rc).catch(() => {});
+            const sessions = await ORCH.allSessionsOf(rc);
+            return sendJson(res, 200, { items: await LL.list(clusterKeyOf(rc)), trend: LL.autonomyTrend(sessions), promoteAfter: LL.PROMOTE_AFTER() });
+          }
+          if (!checkPermission(req, "write")) return sendJson(res, 403, { error: "Operators only" });
+          const b = await readJsonBody(req).catch(() => ({}));
+          if (url.pathname === "/api/intelligence/learning/adopt") {
+            const s = await ORCH.getIncidentSession(b.sessionId);
+            const pf = s?.insightsAI?.permanentFix;
+            if (!s || !pf) return sendJson(res, 400, { error: "Open Insights first: there is no permanent fix to adopt yet" });
+            const INS = await import("./services/incident-insights.js");
+            const item = await LL.adopt({ cluster: clusterKeyOf(s.cluster), problemKey: INS.problemOf(s.signature), title: pf.title, detail: pf.detail, gitChange: pf.gitChange, from: s.incidentNumber || s.id, by: who });
+            // The fix also becomes knowledge the root cause engine can use (learned on this cluster).
+            try { const { recordResolution } = await import("./services/knowledge-base.js"); await recordResolution({ type: s.rule || "incident", resourcePattern: s.target || "*", namespacePattern: s.namespace || "*", symptoms: s.signal || s.title, rootCause: s.rca?.rootCause || "", resolution: `${pf.title}: ${pf.detail}`, commands: pf.gitChange || "", tags: ["learned", "permanent-fix"], cluster: s.cluster }); } catch { /* KB optional */ }
+            return sendJson(res, 200, item);
+          }
+          const lm = url.pathname.match(/^\/api\/intelligence\/learning\/(L[a-z0-9]+)$/);
+          if (lm) { if (!checkPermission(req, "manage")) return sendJson(res, 403, { error: "Admins only" }); return sendJson(res, 200, await LL.decide(lm[1], { approve: !!b.approve, by: who })); }
+          return sendJson(res, 404, { error: "Unknown learning action" });
+        }
+        if (url.pathname === "/api/intelligence/agents") {
+          const AN = await import("./services/agent-network.js");
+          let gitConfigured = false; try { gitConfigured = (await import("./services/remediation/git-providers.js")).gitStatus().some((g) => g.configured); } catch { /* none */ }
+          let channels = []; try { channels = (await import("./services/notifications.js")).getChannels() || []; } catch { /* none */ }
+          const sessions = (await ORCH.allSessionsOf(rc)).filter((x) => (x.agentLog || []).length).sort((a, b) => Date.parse(b.updatedAt || 0) - Date.parse(a.updatedAt || 0)).slice(0, 20);
+          return sendJson(res, 200, { agents: AN.agents(process.env, { gitConfigured, channels }), conversations: sessions.map((x) => ({ id: x.id, title: x.title, incidentNumber: x.incidentNumber, severity: x.severity, state: x.state, log: x.agentLog })) });
+        }
+        return sendJson(res, 404, { error: "Unknown action" });
+      } catch (e) { return sendJson(res, e.status || 500, { error: e.message }); }
     }
     // ── Root cause engine (per cluster): Auto / Azure OpenAI / Private AI Factory ──
     if (url.pathname === "/api/intelligence/rca-engine" || url.pathname === "/api/intelligence/rca-engine/test") {

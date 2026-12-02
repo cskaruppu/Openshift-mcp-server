@@ -29,11 +29,17 @@ export const OPS_SUBS = {
     { key: "autofixed", label: "Auto-fixed", tab: "autofixed" },
     { key: "recurring", label: "Recurring problems", tab: "recurring" },
   ],
-  prevent: [{ key: "predictions", label: "Predictions", tab: "predictions" }],
+  prevent: [
+    { key: "predictions", label: "Predictions", tab: "predictions" },
+    { key: "changerisk", label: "Change risk", tab: "changerisk" },
+    { key: "slo", label: "Service levels", tab: "slo" },
+  ],
   automation: [
     { key: "policy", label: "Policy & thresholds", tab: "autodetect", sub: "policy" },
     { key: "autorem", label: "Auto-remediation", tab: "autoremediation" },
     { key: "rcaengine", label: "Root cause engine", tab: "rcaengine" },
+    { key: "learning", label: "Learning loop", tab: "learning" },
+    { key: "agents", label: "Agent network", tab: "agents" },
     { key: "rules", label: "Automation rules", tab: "rules" },
     { key: "playbook", label: "Playbooks", tab: "playbook" },
     { key: "kb", label: "Knowledge base", tab: "kb" },

@@ -14,6 +14,7 @@ import { FreshStartDialog, FreshBanner, ArchiveList } from "../components/intel/
 import { mergeProblems } from "../utils/alertDedupe";
 import NeedsYou, { RcaEngineSettings, problemOf as needsProblemOf } from "../components/intel/NeedsYou";
 import IncidentInsights, { RcaButtons, RecurringProblems } from "../components/intel/Insights";
+import { ChangeRisk, ServiceLevels, LearningLoop, AgentNetwork } from "../components/intel/Autonomy";
 
 const SEV = { critical: "#ef4444", warning: "#f59e0b", info: "#3b82f6" };
 // How long a closed incident keeps its card — and therefore its CLI transcript
@@ -2209,6 +2210,10 @@ export function IntelligenceView() {
       {activeTab === "autoremediation" && <AutoRemediation cluster={cluster} />}
       {activeTab === "rcaengine" && <RcaEngineSettings cluster={cluster} />}
       {activeTab === "recurring" && <RecurringProblems cluster={cluster} onOpen={setInsightsId} />}
+      {activeTab === "changerisk" && <ChangeRisk cluster={cluster} />}
+      {activeTab === "slo" && <ServiceLevels cluster={cluster} />}
+      {activeTab === "learning" && <LearningLoop cluster={cluster} />}
+      {activeTab === "agents" && <AgentNetwork cluster={cluster} />}
       {insightsId && <IncidentInsights id={insightsId} cluster={cluster} onClose={() => setInsightsId(null)} />}
       {activeTab === "autofixed" && <AutoFixed sessions={sessions} cluster={cluster} canWrite />}
 

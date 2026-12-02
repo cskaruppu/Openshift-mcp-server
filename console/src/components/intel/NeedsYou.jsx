@@ -3,6 +3,7 @@ import { clusterUrl } from "../../api/client";
 import { showToast } from "../../store/toastStore";
 import { RcaEvidence } from "./AutoRemediation";
 import { RcaButtons } from "./Insights";
+import { SafeToApply } from "./Autonomy";
 
 // AI Intelligence → Needs you: only problems happening right now on this
 // cluster, each with what's happening, the root cause (and which model found
@@ -28,12 +29,13 @@ const ENGINE_SHORT = { private: "Private AI Factory", azure: "Azure OpenAI" };
 const cleanTitle = (t = "") => String(t).replace(/\s*\(\+\d+ related signals?\)\s*$/, "");
 
 /** Pure: which sessions to show, and the counts for the summary line. */
-export function selectNeeds(sessions = [], detected = [], now = Date.now()) {
+export function selectNeeds(sessions = [], detected = [], now = Date.now(), burnByNs = {}) {
   const live = new Set();
   for (const d of detected) { live.add(d.signature); const p = problemOf(d.signature); if (p) live.add(p); }
   const isLive = (s) => live.has(s.signature) || live.has(problemOf(s.signature));
   const waiting = sessions.filter((s) => s.state === "awaiting_approval" || s.state === "escalated");
-  const shown = waiting.filter(isLive).sort((a, b) => (a.severity || "SEV-9").localeCompare(b.severity || "SEV-9") || Date.parse(a.detectedAt || 0) - Date.parse(b.detectedAt || 0));
+  // Ordered by customer impact: error-budget burn first, then severity, then age.
+  const shown = waiting.filter(isLive).sort((a, b) => (burnByNs[b.namespace] || 0) - (burnByNs[a.namespace] || 0) || (a.severity || "SEV-9").localeCompare(b.severity || "SEV-9") || Date.parse(a.detectedAt || 0) - Date.parse(b.detectedAt || 0));
   const day = now - 86400000;
   return {
     shown,
@@ -117,6 +119,7 @@ function Card({ s, cluster, busy, onAct, onInsights }) {
           </> : <p className="ny-big">No safe automatic fix. {s.escalationReason || "A person needs to look at this."}</p>}
         </section>
       </div>
+      <SafeToApply s={s} cluster={cluster} />
       <footer className="ny-f">
         {gate && rem.command && <button className="vc-btn primary sm" disabled={busy[`${p}/approve`]} onClick={() => onAct(`${p}/approve`, { actor: "operator" }, "Applying the fix — verification and ticket closure follow automatically")}>{busy[`${p}/approve`] ? "…" : "Approve fix"}</button>}
         {gate && rem.command && !s.dryRunOk && <button className="vc-btn sm" disabled={busy[`${p}/dry-run`]} onClick={() => onAct(`${p}/dry-run`, {}, "Dry run complete")}>Dry run</button>}
@@ -136,10 +139,12 @@ function Card({ s, cluster, busy, onAct, onInsights }) {
 
 export default function NeedsYou({ sessions, detected, detectAt, cluster, busy, onAct, onAllIncidents, onEngine, recurring = [], onOpenRecurring, onInsights }) {
   const [eng, setEng] = useState(null);
+  const [burn, setBurn] = useState({});
+  useEffect(() => { call(clusterUrl("/api/intelligence/slo", cluster)).then((j) => setBurn(Object.fromEntries((j.services || []).map((x) => [x.namespace, x.burn])))).catch(() => {}); }, [cluster]);
   const [, tick] = useState(0);
   useEffect(() => { call(clusterUrl("/api/intelligence/rca-engine", cluster)).then(setEng).catch(() => setEng(null)); }, [cluster]);
   useEffect(() => { const t = setInterval(() => tick((x) => x + 1), 15_000); return () => clearInterval(t); }, []);
-  const n = useMemo(() => selectNeeds(sessions, detected), [sessions, detected]);
+  const n = useMemo(() => selectNeeds(sessions, detected, Date.now(), burn), [sessions, detected, burn]);
   const ago = detectAt ? Math.max(0, Math.round((Date.now() - detectAt) / 1000)) : null;
   const st = eng?.settings, av = eng?.availability;
   const engineLine = !st ? null : st.engine === "auto"

@@ -205,6 +205,7 @@ async function transition(session, newState, patch = {}) {
   const from = session.state;
   Object.assign(session, patch, { state: newState, updatedAt: nowIso() });
   session.history.push({ at: nowIso(), from, to: newState });
+  try { onStep(session, from, newState); } catch { /* war room / agent log are best-effort */ }
   await persist(session);
   try {
     // audit-log requires {type, title} with type from its allow-list.
@@ -1201,6 +1202,12 @@ export async function promoteDetection(detection, { cluster = "local", actor = "
   try {
     // 1. Triage — generate the RCA.
     const rca = await buildRCA({ ...detection, cluster, severity: session.severity });
+    // Ask the APM (Dynatrace / Datadog, when configured) what users feel.
+    try {
+      const AN = await import("./agent-network.js");
+      const imp = await withSoftTimeout(AN.apmImpact({ target: session.target, namespace: session.namespace }), 9_000, null);
+      if (imp) { rca.userImpact = imp; logAgent(session, "TCS Agentic AI", imp.source === "dynatrace" ? "Dynatrace" : "Datadog", `user impact of ${session.namespace}/${session.target}?`, imp.text); }
+    } catch { /* APM optional */ }
     await transition(session, S.TRIAGED, { rca });
 
     // 2. Raise the ServiceNow incident with proper ITIL classification.
@@ -1315,6 +1322,7 @@ const consoleLink = (session) => `${(process.env.PUBLIC_BASE_URL || process.env.
 async function notifyTeams(session, kind, extra = "") {
   try {
     const { notify } = await import("./notifications.js");
+    logAgent(session, "TCS Agentic AI", "Teams / Slack", kind === "held" ? "needs approval (Approve / Reject buttons)" : kind === "fixed" ? "fixed automatically (Undo button)" : "automatic fix rolled back");
     const titles = {
       fixed: `Fixed automatically: ${session.title}`,
       rolledback: `Automatic fix rolled back: ${session.title}`,
@@ -1535,6 +1543,7 @@ async function runRemediationChain(session) {
       const GO = await import("./gitops-followup.js");
       const git = await import("./remediation/git-providers.js");
       session.gitops = await withSoftTimeout(GO.followUp(session, { get: ocpGet, git }), 60_000, null);
+      if (session.gitops?.pr) logAgent(session, "TCS Agentic AI", "Git / Argo CD", `pull request #${session.gitops.pr.number} so Argo CD keeps the fix (${session.gitops.app})`, session.gitops.pr.url);
       if (session.gitops) {
         await persist(session);
         await noteOnTicket(session, session.gitops.pr ? `Git follow-up opened so Argo CD keeps this fix: ${session.gitops.pr.url}` : `Argo CD manages this workload (${session.gitops.app}): ${session.gitops.suggested} ${session.gitops.error ? `(${session.gitops.error})` : ""}`);
@@ -2390,4 +2399,69 @@ export function beforeFixView(s) {
   const { applyOutput, verification, afterSnapshot, stability, gitops, resolvedAt, closedAt, ticketClosed, rcaAttachments, terminal, ...rest } = s;
   return { ...rest, _stage: "before", state: s.approvedAt ? "awaiting_approval" : s.state,
     history: (s.history || []).filter((h) => Date.parse(h.at) <= cut) };
+}
+
+
+/* ───────────── war room (SEV-1) and the agent conversation ───────────── */
+
+const WARROOM_SEVS = () => String(process.env.WARROOM_SEVERITIES || "SEV-1").split(",").map((x) => x.trim().toUpperCase());
+const inWarRoom = (s) => WARROOM_SEVS().includes(String(s.severity || "").toUpperCase());
+const hhmm = (d = new Date()) => d.toISOString().slice(11, 16);
+
+/** Add a line to the incident's agent conversation (shown on Agent network). */
+export function logAgent(session, from, to, text, result = null) {
+  session.agentLog = [...(session.agentLog || []), { at: nowIso(), from, to, text: String(text).slice(0, 300), result: result ? String(result).slice(0, 300) : null }].slice(-60);
+}
+
+/** Post to the incident's war room (kept on the incident; also sent to the notification channels). */
+export async function warRoomPost(session, text, { who = "AI", kind = "update" } = {}) {
+  session.warroom = [...(session.warroom || []), { at: nowIso(), who, text: String(text).slice(0, 800), kind }].slice(-100);
+  try {
+    const { notify } = await import("./notifications.js");
+    await notify({ type: "warroom", severity: session.severity === "SEV-1" ? "critical" : "warning", title: `War room · ${session.incidentNumber || session.id} · ${session.title}`, message: `${who === "AI" ? "" : `${who}: `}${text}\nOpen: ${consoleLink(session)}`, link: consoleLink(session) });
+    logAgent(session, "TCS Agentic AI", "Teams / Slack", `war room: ${String(text).slice(0, 80)}`);
+  } catch { /* channels optional */ }
+}
+
+/** What each step means for the war room and the agent conversation. */
+function onStep(s, from, to) {
+  if (to === S.INC_RAISED && s.incidentNumber) logAgent(s, "TCS Agentic AI", "ServiceNow", `${s.reusedExistingTicket ? "attach to existing" : "raise"} ${s.severity} ${s.incidentNumber}${s.itilPriority ? ` (${s.itilPriority})` : ""}`, s.incidentNumber);
+  if (to === S.APPROVED) logAgent(s, s.autoApproved ? "Auto-remediation policy" : (s.approvedBy || "operator"), "TCS Agentic AI", `approved the fix: ${s.remediation?.command || ""}`);
+  if (to === S.CLOSED && s.closedExternally) logAgent(s, "ServiceNow", "TCS Agentic AI", `${s.incidentNumber} was closed in ServiceNow`);
+  if (to === S.CLOSED && s.ticketClosed && !s.closedExternally) logAgent(s, "TCS Agentic AI", "ServiceNow", `resolve ${s.incidentNumber} with the final RCA attached`);
+  if (!inWarRoom(s)) return;
+  const r = s.rca || {};
+  const post = (t, kind) => { warRoomPost(s, t, { kind }).catch(() => {}); };
+  if (to === S.TRIAGED && !(s.warroom || []).length) {
+    s.warroomSummary = { impact: r.impact || s.signal || "", owner: null, status: "investigating", next: "root cause and fix", openedAt: nowIso() };
+    post(`Incident opened ${hhmm()} — ${s.title}. ${r.impact ? `Impact: ${r.impact} ` : ""}Root cause${r.confidenceScore != null ? ` (${r.confidenceScore})` : ""}: ${r.rootCause || "being worked out"}.`, "opened");
+  }
+  if (to === S.AWAITING_APPROVAL) { s.warroomSummary = { ...(s.warroomSummary || {}), status: "fix ready", next: `approve: ${s.remediation?.command || "fix"}` }; post(`Fix ready (dry run passed): ${s.remediation?.command || ""}. Waiting for approval.`, "fix"); }
+  if (to === S.APPROVED) { s.warroomSummary = { ...(s.warroomSummary || {}), owner: s.approvedBy || s.warroomSummary?.owner, status: "fixing" }; post(`${s.autoApproved ? "Auto-remediation policy" : s.approvedBy || "Operator"} approved the fix — applying.`, "approved"); }
+  if (to === S.RESOLVED) { s.warroomSummary = { ...(s.warroomSummary || {}), status: `mitigated ${hhmm()}`, next: s.recurrenceWhy ? `permanent fix: ${s.recurrenceWhy}` : "post-incident review" }; post(`${hhmm()} resolved. ${s.verification?.summary || ""} Timeline and RCA updated.${s.remediation?.reversible ? " Undo available." : ""}`, "resolved"); }
+  if (to === S.ROLLED_BACK) { s.warroomSummary = { ...(s.warroomSummary || {}), status: "fix rolled back", next: "a person to decide" }; post(`The fix did not hold and was rolled back. ${s.verification?.summary || ""}`, "rolledback"); }
+  if (to === S.ESCALATED) { s.warroomSummary = { ...(s.warroomSummary || {}), status: "escalated", next: "a person to investigate" }; post(`Escalated: ${s.escalationReason || "no safe automatic fix"}.`, "escalated"); }
+}
+
+/** A person's message in the war room. */
+export async function warRoomSay(sessionId, { who, text }) {
+  await hydrate();
+  const s = _sessions.get(sessionId) || _archived.get(sessionId);
+  if (!s) throw Object.assign(new Error("Incident not found"), { status: 404 });
+  await warRoomPost(s, text, { who, kind: "person" });
+  await persist(s);
+  return s.warroom;
+}
+/** Save / publish the customer status update draft. */
+export async function setStatusUpdate(sessionId, patch) {
+  await hydrate();
+  const s = _sessions.get(sessionId) || _archived.get(sessionId);
+  if (!s) throw Object.assign(new Error("Incident not found"), { status: 404 });
+  s.statusUpdate = { ...(s.statusUpdate || {}), ...patch };
+  if (patch.publishedBy) {
+    try { const { notify } = await import("./notifications.js"); await notify({ type: "status_update", severity: "info", title: `Status update · ${s.title}`, message: s.statusUpdate.text }); } catch { /* optional */ }
+    await warRoomPost(s, `Customer status update published by ${patch.publishedBy}: “${s.statusUpdate.text}”`, { kind: "status" });
+  }
+  await persist(s);
+  return s.statusUpdate;
 }

@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { clusterUrl } from "../../api/client";
 import { showToast } from "../../store/toastStore";
+import { WarRoom } from "./Autonomy";
 
 // Incident insights (opened from a Needs you card or a recurring problem):
 // what happened when · has it happened before · permanent fix · what depends
@@ -78,6 +79,8 @@ export default function IncidentInsights({ id, cluster, onClose }) {
     catch (e) { setAi({ error: e.message }); }
     setAiBusy(false);
   };
+  const reload = () => call(clusterUrl(`${base}/insights`, cluster)).then(setD).catch(() => {});
+  const adopt = async () => { try { await call(clusterUrl("/api/intelligence/learning/adopt", cluster), { method: "POST", body: { sessionId: id } }); showToast("Adopted — it now watches this problem in Shadow (Automation → Learning loop)", "ok"); } catch (e) { showToast(e.message, "err"); } };
   useEffect(() => {
     call(clusterUrl(`${base}/insights`, cluster)).then((j) => { setD(j); setAi(j.narrative); if (!j.narrative) refreshAI(); }).catch((e) => setErr(e.message));
     const k = (e) => e.key === "Escape" && onClose();
@@ -117,6 +120,7 @@ export default function IncidentInsights({ id, cluster, onClose }) {
             <RcaButtons s={{ id, verification: d.rca?.after, resolvedAt: null }} cluster={cluster} />
             <button className="vc-btn ghost sm" onClick={onClose} aria-label="Close">✕</button>
           </header>
+          {(d.warroom?.length > 0 || d.severity === "SEV-1") && <WarRoom d={d} cluster={cluster} onChange={reload} />}
           <div className="ins-grid two">
             <section className="vc-card"><div className="ny-k">What happened when <span>one time axis</span></div><Timeline tl={d.timeline} narrative={ai} /></section>
             <section className="vc-card"><div className="ny-k">Has this happened before? <span>90 days · this cluster</span></div>
@@ -137,7 +141,7 @@ export default function IncidentInsights({ id, cluster, onClose }) {
                 {pf.gitChange && <code className="ny-cmd">{pf.gitChange}</code>}
                 <div className="gr-muted">{ENGINE[ai.engine] || "AI"} · from the trend, the history and the evidence</div>
               </> : <p className="gr-muted">{ai?.error ? `AI did not answer: ${ai.error}` : "No permanent fix suggested."}</p>}
-              <div className="kg-form" style={{ marginTop: 8 }}><button className="vc-btn ghost sm" disabled={aiBusy} onClick={refreshAI}>{aiBusy ? "Analysing…" : "Ask AI again"}</button></div>
+              <div className="kg-form" style={{ marginTop: 8 }}>{pf && <button className="vc-btn primary sm" onClick={adopt} title="Learn this fix: it watches the problem in Shadow, then a person can make it active">Adopt as automation</button>}<button className="vc-btn ghost sm" disabled={aiBusy} onClick={refreshAI}>{aiBusy ? "Analysing…" : "Ask AI again"}</button></div>
             </section>
             <section className="vc-card"><div className="ny-k">What depends on it <span>knowledge graph</span></div>
               {dep && !dep.error ? <>
