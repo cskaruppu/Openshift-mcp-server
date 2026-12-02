@@ -45,6 +45,7 @@ import { query, isEnabled as dbEnabled } from "../utils/db.js";
 import { flags } from "./feature-flags.js";
 import { AUTO_REMEDIABLE_RULES } from "./incident-detector.js";
 import * as RE from "./rca-evidence.js";
+import * as AR from "./auto-remediation.js";
 
 export const INCIDENT_STATES = {
   DETECTED: "detected",
@@ -1049,7 +1050,7 @@ async function captureSpecBefore(session) {
     for (const c of obj?.spec?.template?.spec?.containers || []) {
       containers[c.name] = { limits: c.resources?.limits || {}, requests: c.resources?.requests || {} };
     }
-    return { containers, revision: obj?.metadata?.annotations?.["deployment.kubernetes.io/revision"] || null };
+    return { containers, revision: obj?.metadata?.annotations?.["deployment.kubernetes.io/revision"] || null, image: (obj?.spec?.template?.spec?.containers || [])[0]?.image || null };
   } catch {
     return null;
   }
@@ -1237,12 +1238,171 @@ export async function promoteDetection(detection, { cluster = "local", actor = "
     }
     await transition(session, S.DRY_RUN_PASSED, { dryRunOutput: dry.stdout || "dry-run OK", dryRunAt: nowIso() });
 
-    // 6. Park at the single human gate.
-    return await transition(session, S.AWAITING_APPROVAL);
+    // 6. Park at the single human gate — unless the auto-remediation policy
+    //    lets this fix run on its own (all gates pass, fix type trusted "auto").
+    await transition(session, S.AWAITING_APPROVAL);
+    await applyAutoRemediationPolicy(session).catch((e) => { session.policyDecision = { decision: "hold", reason: `Policy check failed: ${e.message}`, gates: [] }; });
+    return session;
   } catch (e) {
     try { await transition(session, S.FAILED, { error: e.message }); } catch { /* already terminal */ }
     return session;
   }
+}
+
+// ---------------------------------------------------------------------------
+// Auto-remediation policy (services/auto-remediation.js)
+// ---------------------------------------------------------------------------
+const consoleLink = (session) => `${(process.env.PUBLIC_BASE_URL || process.env.CONSOLE_URL || "").replace(/\/$/, "")}/?intel=incident&session=${encodeURIComponent(session.id)}`;
+
+async function notifyTeams(session, kind, extra = "") {
+  try {
+    const { notify } = await import("./notifications.js");
+    const titles = {
+      fixed: `Fixed automatically: ${session.title}`,
+      rolledback: `Automatic fix rolled back: ${session.title}`,
+      held: `Needs approval: ${session.title}`,
+    };
+    await notify({
+      type: kind === "held" ? "incident_needs_approval" : "incident_auto_remediation",
+      severity: kind === "rolledback" ? "warning" : kind === "held" ? (session.severity === "SEV-1" || session.severity === "SEV-2" ? "critical" : "warning") : "info",
+      title: titles[kind] || session.title,
+      message: [
+        `${session.cluster || "local"} · ${session.namespace || ""} · ${session.incidentNumber || session.id}`,
+        session.rca?.rootCause ? `Cause: ${session.rca.rootCause} (confidence ${session.rca.confidenceScore ?? "?"} %)` : null,
+        session.remediation?.command ? `Fix: ${session.remediation.command}` : null,
+        extra || null,
+        `Open: ${consoleLink(session)}`,
+      ].filter(Boolean).join("\n"),
+      link: consoleLink(session),
+      actions: kind === "held" ? [{ label: "Approve or reject", url: consoleLink(session) }] : [{ label: "View details / undo", url: consoleLink(session) }],
+    });
+  } catch { /* notification channels optional */ }
+}
+
+/** Decide at the approval gate; approve automatically when the policy allows. */
+async function applyAutoRemediationPolicy(session) {
+  const policy = await AR.getPolicy();
+  let nsLabels = {};
+  try { nsLabels = (await ocpGet(`/api/v1/namespaces/${session.namespace}`))?.metadata?.labels || {}; } catch { /* labels unknown */ }
+  let replicas = null;
+  try { const wl = session.target && session.namespace ? await findWorkload(session.namespace, session.target) : null; replicas = wl?.obj?.spec?.replicas ?? null; } catch { /* unknown */ }
+  const majorOpen = [..._sessions.values()].find((x) => x.id !== session.id && !TERMINAL.has(x.state) && (x.severity === "SEV-1" || (x.severity === "SEV-2" && x.namespace === session.namespace)) && x.cluster === session.cluster)?.title || null;
+  let slo = null;
+  const sloDef = policy.slo?.[session.namespace];
+  if (sloDef?.errorRateQuery && sloDef?.objectivePct) {
+    try {
+      const PR = await import("./prometheus.js");
+      const r = await PR.promQuery(sloDef.errorRateQuery);
+      const v = Number(r?.data?.result?.[0]?.value?.[1] ?? r?.[0]?.value?.[1]);
+      if (Number.isFinite(v)) slo = { budgetPct: Math.max(0, 100 * (1 - v / (1 - sloDef.objectivePct / 100))) };
+    } catch { /* SLO unknown */ }
+  }
+  const recent = await AR.recentCounts({ cluster: session.cluster, namespace: session.namespace, target: session.target });
+  const dec = AR.evaluate(policy, session, { nsLabels, replicas, majorOpen, recent, slo });
+  session.policyDecision = dec;
+  await persist(session);
+  await AR.recordAction({ decision: dec.decision, wouldAuto: dec.wouldAuto, fixType: dec.fixType, cluster: session.cluster, namespace: session.namespace, target: session.target, sessionId: session.id, title: session.title, policyVersion: dec.policyVersion });
+  await audit(session, `Auto-remediation policy v${dec.policyVersion}: ${dec.decision} — ${dec.reason}`).catch(() => {});
+  if (dec.decision === "auto") {
+    session.autoApproved = true;
+    await noteOnTicket(session, `Approved automatically by the auto-remediation policy (v${dec.policyVersion}, standard change for "${AR.FIX_TYPES[dec.fixType]?.label}"). All ${dec.gates.filter((g) => g.status === "pass").length} gates passed.`);
+    return approveSession(session.id, { actor: `auto-remediation (policy v${dec.policyVersion})` });
+  }
+  if (dec.decision === "hold" && policy.mode === "on") await notifyTeams(session, "held", `Held: ${dec.reason}`);
+  return session;
+}
+
+async function audit(session, title) {
+  try { await logAuditEvent({ type: "auto_remediation", severity: "info", title, details: { sessionId: session.id, cluster: session.cluster, namespace: session.namespace }, username: "auto-remediation", source: "incident-orchestrator" }); } catch { /* optional */ }
+}
+
+/**
+ * After an automatic fix: hold it steady for stabilitySeconds and check nothing
+ * is restarting again, and (when an SLO is set) the error rate is back inside it.
+ */
+async function stabilityCheck(session, policy) {
+  const secs = Math.min(600, Math.max(0, policy.safety?.stabilitySeconds ?? 120));
+  const before = await captureWorkloadSnapshot(session.namespace, session.target, { excludeTerminating: true }).catch(() => null);
+  if (secs) await new Promise((r) => setTimeout(r, secs * 1000));
+  const after = await captureWorkloadSnapshot(session.namespace, session.target, { excludeTerminating: true }).catch(() => null);
+  const restarts = (snap) => (snap?.rows || []).reduce((s, r) => s + (parseInt(r.restarts, 10) || 0), 0);
+  const bad = (after?.rows || []).filter((r) => /CrashLoop|OOMKilled|Error|ImagePull/i.test(r.status || ""));
+  if (bad.length) return { ok: false, summary: `${bad.length} pod(s) unhealthy again after ${secs} s: ${bad.map((r) => `${r.name} ${r.status}`).join(", ")}` };
+  if (before && after && restarts(after) > restarts(before)) return { ok: false, summary: `Restarts rose from ${restarts(before)} to ${restarts(after)} within ${secs} s` };
+  const sloDef = policy.slo?.[session.namespace];
+  if (sloDef?.errorRateQuery && sloDef?.objectivePct) {
+    try {
+      const PR = await import("./prometheus.js");
+      const r = await PR.promQuery(sloDef.errorRateQuery);
+      const v = Number(r?.data?.result?.[0]?.value?.[1] ?? r?.[0]?.value?.[1]);
+      const limit = 1 - sloDef.objectivePct / 100;
+      if (Number.isFinite(v) && v > limit) return { ok: false, summary: `Error rate ${(v * 100).toFixed(2)} % is above the SLO limit ${(limit * 100).toFixed(2)} %` };
+      if (Number.isFinite(v)) return { ok: true, summary: `Stable for ${secs} s, no new restarts; error rate ${(v * 100).toFixed(2)} % within the SLO`, slo: { errorRatePct: v * 100, limitPct: limit * 100 } };
+    } catch { /* SLO check optional */ }
+  }
+  return { ok: true, summary: `Stable for ${secs} s with no new restarts` };
+}
+
+/** Reverse an automatic fix that did not verify. */
+async function autoRevert(session) {
+  try {
+    const { computeRevert } = await import("./change-ledger.js");
+    const rev = computeRevert(session.remediation, { namespace: session.namespace, target: session.target, workloadKind: session.remediation?.workloadKind || "deployment", specBefore: session.specBefore });
+    const cmd = rev.revertCommand || (session.remediation?.action === "rollout_undo" ? rev.nativeUndo : null);
+    if (!cmd) return { ok: false, command: null, summary: rev.revertReason || "Nothing to revert" };
+    const r = await executeFixCommand(cmd, { dryRun: false });
+    return { ok: !!r.success, command: cmd, summary: r.success ? "Reverted" : (r.stderr || "revert failed").slice(0, 300) };
+  } catch (e) { return { ok: false, command: null, summary: e.message }; }
+}
+
+async function recordFixOutcome(session, result) {
+  try {
+    const fixType = AR.fixTypeOf(session.remediation);
+    const mttrMin = session.detectedAt ? Math.max(0, Math.round((Date.now() - Date.parse(session.detectedAt)) / 60000)) : null;
+    const r = await AR.recordOutcome({ fixType, result, sessionId: session.id, auto: !!session.autoApproved, shadow: session.policyDecision?.decision === "shadow", title: session.title, cluster: session.cluster, namespace: session.namespace, target: session.target, mttrMin });
+    if (r?.demoted) { session.trustDemoted = r.demoted; await audit(session, `${AR.FIX_TYPES[fixType]?.label}: trust ${r.demoted.from} → ${r.demoted.to} after an automatic rollback`); }
+  } catch { /* trust record optional */ }
+}
+
+/** Post-incident review draft (SEV-1/2 by default, any on request). Markdown. */
+export function renderReviewDraft(s) {
+  const t = (iso) => (iso ? new Date(iso).toISOString().replace("T", " ").slice(0, 16) + " UTC" : "—");
+  const steps = (s.history || []).map((h) => `| ${t(h.at)} | ${String(h.to || h.state || "").replace(/_/g, " ")} | ${h.note || ""} |`).join("\n");
+  const hyp = (s.rca?.hypotheses || []).map((h) => `- **${h.title}** — ${h.status.replace("_", " ")}: ${h.why}`).join("\n");
+  return `# Post-incident review — ${s.incidentNumber || s.id}
+
+**${s.title}** · ${s.severity} · ${s.cluster || "local"} / ${s.namespace || "cluster"}
+Status: ${s.state} · Detected ${t(s.detectedAt)} · Resolved ${t(s.resolvedAt)}
+
+## Summary
+${s.rca?.rootCause || "Root cause to be confirmed."}
+
+## Impact
+${s.rca?.impact || (s.rca?.impactFacts?.business ? `${s.rca.impactFacts.business} (Tier ${s.rca.impactFacts.tier ?? "?"})` : "To be completed.")}
+
+## Timeline
+| Time | Step | Note |
+|---|---|---|
+${steps || "| | | |"}
+
+## Causes tested
+${hyp || "- (none recorded)"}
+
+## What was done
+- Fix: \`${s.remediation?.command || "manual"}\` — ${s.autoApproved ? "applied automatically under the auto-remediation policy" : s.approvedBy ? `approved by ${s.approvedBy}` : "not applied"}
+- Verification: ${s.verification?.summary || "—"}${s.stability ? `\n- Stability: ${s.stability.summary}` : ""}${s.gitops?.pr ? `\n- Follow-up: Git change ${s.gitops.pr.url}` : s.gitops?.suggested ? `\n- Follow-up: ${s.gitops.suggested}` : ""}
+
+## What went well
+- 
+
+## What to improve
+- 
+
+## Actions
+| Action | Owner | Due |
+|---|---|---|
+${(s.rca?.preventiveActions || []).map((a) => `| ${a} | | |`).join("\n") || "| | | |"}
+`;
 }
 
 // ---------------------------------------------------------------------------
@@ -1285,7 +1445,23 @@ async function runRemediationChain(session) {
     term.push("", verification.ok
       ? `# verified: ${verification.summary}`
       : `# NOT verified: ${verification.summary}`);
+    // Automatic fixes must also stay stable (and inside the SLO) before they count.
+    if (verification.ok && session.autoApproved) {
+      const policy = await AR.getPolicy();
+      const stab = await stabilityCheck(session, policy);
+      session.stability = stab;
+      term.push(stab.ok ? `# stable: ${stab.summary}` : `# NOT stable: ${stab.summary}`);
+      if (!stab.ok) { verification.ok = false; verification.summary = `${verification.summary}; then ${stab.summary}`; }
+    }
     if (!verification.ok) {
+      if (session.autoApproved) {
+        const rv = await autoRevert(session);
+        session.autoReverted = rv;
+        term.push(rv.command ? `$ ${rv.command}` : "# nothing to revert", rv.summary);
+        await noteOnTicket(session, `Automatic fix did not verify (${verification.summary}). ${rv.command ? `Reverted with: ${rv.command} — ${rv.summary}` : rv.summary}. Escalated to a person.`);
+        await notifyTeams(session, "rolledback", `${verification.summary}${rv.command ? ` · reverted: ${rv.summary}` : ""}`);
+      }
+      await recordFixOutcome(session, "rolled_back");
       await transition(session, S.ROLLED_BACK, { verification, afterSnapshot: after, terminal: term });
       await transition(session, S.ESCALATED, {
         escalationReason: `Fix was applied but verification did not pass: ${verification.summary} — escalated instead of being reported as resolved.`,
@@ -1295,6 +1471,18 @@ async function runRemediationChain(session) {
     }
 
     await transition(session, S.RESOLVED, { verification, resolvedAt: nowIso(), afterSnapshot: after, terminal: term });
+    await recordFixOutcome(session, "verified");
+    // GitOps: keep the fix in Git so Argo CD does not undo it.
+    try {
+      const GO = await import("./gitops-followup.js");
+      const git = await import("./remediation/git-providers.js");
+      session.gitops = await withSoftTimeout(GO.followUp(session, { get: ocpGet, git }), 60_000, null);
+      if (session.gitops) {
+        await persist(session);
+        await noteOnTicket(session, session.gitops.pr ? `Git follow-up opened so Argo CD keeps this fix: ${session.gitops.pr.url}` : `Argo CD manages this workload (${session.gitops.app}): ${session.gitops.suggested} ${session.gitops.error ? `(${session.gitops.error})` : ""}`);
+      }
+    } catch { /* follow-up optional */ }
+    if (session.autoApproved) await notifyTeams(session, "fixed", `Verified: ${verification.summary}${session.stability ? ` · ${session.stability.summary}` : ""}${session.gitops?.pr ? ` · Git: ${session.gitops.pr.url}` : ""}`);
 
     // Ledger the mutation with its precomputed inverse, so it can be reverted
     // later. Recorded only after verification passed — an unverified change is

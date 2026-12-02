@@ -127,6 +127,11 @@ function buildSlackPayload(event) {
             type: "section",
             fields,
           },
+          // Link buttons (e.g. "Approve or reject", "View details / undo") open the console.
+          ...(Array.isArray(event.actions) && event.actions.some((a) => a?.url) ? [{
+            type: "actions",
+            elements: event.actions.filter((a) => a?.url).slice(0, 4).map((a) => ({ type: "button", text: { type: "plain_text", text: String(a.label).slice(0, 70) }, url: a.url })),
+          }] : []),
         ],
         fallback: `${event.title}: ${event.message}`,
       },
@@ -157,6 +162,9 @@ function buildTeamsPayload(event) {
         markdown: true,
       },
     ],
+    ...(Array.isArray(event.actions) && event.actions.some((a) => a?.url) ? {
+      potentialAction: event.actions.filter((a) => a?.url).slice(0, 4).map((a) => ({ "@type": "OpenUri", name: String(a.label).slice(0, 70), targets: [{ os: "default", uri: a.url }] })),
+    } : {}),
   };
 }
 

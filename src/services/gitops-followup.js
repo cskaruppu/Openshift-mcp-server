@@ -1,0 +1,104 @@
+/**
+ * GitOps follow-up after an incident fix: when the workload is managed by
+ * Argo CD, the cluster change will be undone on the next sync unless the same
+ * change goes into Git. This works out that change and, when a GitHub/GitLab
+ * token is configured (GITHUB_TOKEN / GITLAB_TOKEN), opens a pull request on
+ * the Application's repository. Otherwise it returns the suggested change for
+ * a person to make.
+ */
+
+/** The Argo CD Application that manages an object, from its tracking annotation/label. */
+export function argoAppOf(obj) {
+  const a = obj?.metadata?.annotations || {}, l = obj?.metadata?.labels || {};
+  const tid = a["argocd.argoproj.io/tracking-id"];
+  if (tid) return { name: tid.split(":")[0], via: "tracking-id" };
+  if (l["app.kubernetes.io/instance"] && (a["argocd.argoproj.io/sync-wave"] || a["kubectl.kubernetes.io/last-applied-configuration"]?.includes("argocd"))) return { name: l["app.kubernetes.io/instance"], via: "instance label" };
+  return null;
+}
+
+const q = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/**
+ * Edit one manifest file's text for the fix. Returns the new text, or null when
+ * the file does not hold the target. Text edits keep comments and layout.
+ */
+export function patchManifest(text, remediation, { target, before = {}, after = {} } = {}) {
+  const t = String(text || "");
+  if (!new RegExp(`name:\\s*["']?${q(target)}["']?\\s*$`, "m").test(t) && remediation.action !== "rollout_undo") return null;
+  if (remediation.action === "increase_memory" && remediation.beforeMemory && remediation.afterMemory) {
+    const re = new RegExp(`(memory:\\s*["']?)${q(remediation.beforeMemory)}(["']?)`);
+    return re.test(t) ? t.replace(re, `$1${remediation.afterMemory}$2`) : null;
+  }
+  if (remediation.action === "expand_pvc" && remediation.beforeStorage && remediation.afterStorage) {
+    const re = new RegExp(`(storage:\\s*["']?)${q(remediation.beforeStorage)}(["']?)`);
+    return re.test(t) ? t.replace(re, `$1${remediation.afterStorage}$2`) : null;
+  }
+  if (remediation.action === "rollout_undo" && before.image && after.image && before.image !== after.image) {
+    const [badRepo, badTag] = splitImage(before.image), [goodRepo, goodTag] = splitImage(after.image);
+    if (t.includes(before.image)) return t.split(before.image).join(after.image);
+    // kustomize images: newTag
+    if (badRepo === goodRepo && badTag && goodTag && new RegExp(`name:\\s*${q(badRepo)}`).test(t) && new RegExp(`newTag:\\s*["']?${q(badTag)}`).test(t)) {
+      return t.replace(new RegExp(`(newTag:\\s*["']?)${q(badTag)}`), `$1${goodTag}`);
+    }
+    return null;
+  }
+  return null;
+}
+function splitImage(img) { const s = String(img).split("@")[0]; const i = s.lastIndexOf(":"); return i > s.lastIndexOf("/") ? [s.slice(0, i), s.slice(i + 1)] : [s, null]; }
+
+/** What a person would change, in words, when no pull request can be opened. */
+export function suggestedChange(remediation, { target, before = {}, after = {} }) {
+  if (remediation.action === "increase_memory") return `Set the memory limit of ${remediation.container || "the container"} in ${target} to ${remediation.afterMemory} (was ${remediation.beforeMemory}).`;
+  if (remediation.action === "expand_pvc") return `Set the storage request of PVC ${target} to ${remediation.afterStorage}.`;
+  if (remediation.action === "rollout_undo") return `Pin ${target} to ${after.image || "the previous image"} instead of ${before.image || "the failing image"}, and fix the new version before rolling it out again.`;
+  return null;
+}
+
+/**
+ * Run the follow-up for a resolved session. deps: { get(path), git: git-providers module, now }
+ * → { managed, app?, repo?, path?, pr?: { number, url }, suggested, error? } | null when not GitOps-managed.
+ */
+export async function followUp(session, deps) {
+  const rem = session.remediation;
+  if (!rem || rem.action === "rollout_restart") return null; // a restart changes nothing in Git
+  const ns = session.namespace, name = session.target;
+  let obj;
+  try {
+    obj = rem.action === "expand_pvc"
+      ? await deps.get(`/api/v1/namespaces/${ns}/persistentvolumeclaims/${encodeURIComponent(name)}`)
+      : await deps.get(`/apis/apps/v1/namespaces/${ns}/${rem.workloadKind || "deployment"}s/${encodeURIComponent(name)}`);
+  } catch { return null; }
+  const app = argoAppOf(obj);
+  if (!app) return null;
+  const before = { image: session.specBefore?.image || null }, after = { image: (obj?.spec?.template?.spec?.containers || [])[0]?.image || null };
+  const out = { managed: true, tool: "Argo CD", app: app.name, suggested: suggestedChange(rem, { target: name, before, after }), note: "Argo CD would re-apply the old value on its next sync unless Git is changed too." };
+  let appObj = null;
+  try {
+    const apps = (await deps.get("/apis/argoproj.io/v1alpha1/applications"))?.items || [];
+    appObj = apps.find((a) => a.metadata?.name === app.name) || null;
+  } catch { /* no access to Applications */ }
+  const src = appObj?.spec?.source || appObj?.spec?.sources?.[0];
+  if (!src?.repoURL) return { ...out, error: "Application source not readable" };
+  out.repo = src.repoURL; out.path = src.path || ""; out.revision = src.targetRevision || null;
+  const repo = deps.git.parseRepoUrl(src.repoURL);
+  if (!repo?.configured) return { ...out, error: repo ? `${repo.provider === "github" ? "GITHUB_TOKEN" : "GITLAB_TOKEN"} not set — change it by hand` : "Repository host not recognised" };
+  try {
+    const base = (src.targetRevision && !/^HEAD$/i.test(src.targetRevision)) ? src.targetRevision : await deps.git.defaultBranch(repo);
+    const files = (await deps.git.listFiles(repo, base, src.path || "")).filter((f) => /\.ya?ml$/i.test(f)).slice(0, 200);
+    for (const f of files) {
+      const file = await deps.git.getFile(repo, base, f);
+      if (!file) continue;
+      const next = patchManifest(file.content, rem, { target: name, before, after });
+      if (next && next !== file.content) {
+        const pr = await deps.git.openChange(repo, {
+          base, branch: `auto-remediation/${session.id}`,
+          title: `Keep incident fix for ${name}: ${rem.action.replace(/_/g, " ")} (${session.incidentNumber || session.id})`,
+          body: `TCS Agentic AI applied this fix on the cluster for ${session.title} and verified it.\n\n${out.suggested}\n\nWithout this change Argo CD would undo the fix on its next sync.\n\nIncident: ${session.incidentNumber || session.id}`,
+          files: [{ path: f, content: next, sha: file.sha }], labels: ["auto-remediation"],
+        });
+        return { ...out, pr: { number: pr.number, url: pr.url }, file: f };
+      }
+    }
+    return { ...out, error: "No manifest in the Application path holds the value to change" };
+  } catch (e) { return { ...out, error: e.message }; }
+}

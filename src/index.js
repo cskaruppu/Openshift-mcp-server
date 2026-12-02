@@ -2405,6 +2405,12 @@ async function startSSE() {
         console.log(`[knowledge-graph] fleet sync every ${Math.round(every / 60000)} min${neo ? " · Neo4j" : ""}${dbEnabled() ? " · PostgreSQL history" : ""}`);
       }
     } catch (e) { console.error("[knowledge-graph] not started:", e.message); }
+    // Auto-remediation policy: kept in the hub's store (versions, proposals, outcomes).
+    try {
+      const AR = await import("./services/auto-remediation.js");
+      const { kvStore } = await import("./utils/kv-store.js");
+      AR.configureAutoRemediation({ store: kvStore });
+    } catch (e) { console.error("[auto-remediation] store not configured:", e.message); }
     // AI answer accuracy: history and review queue in the hub's store; nightly run.
     if (MCP_MODE !== "spoke") {
       try {
@@ -5061,6 +5067,78 @@ async function startSSE() {
     // RCA document for a session. Defaults to the professional HTML report
     // (this is opened in a browser); ?format=text returns the plain-text version
     // used for ServiceNow close notes.
+    // Auto-remediation policy (services/auto-remediation.js): read, propose,
+    // approve (by a different person), pause (kill switch), export.
+    if (url.pathname === "/api/intelligence/auto-remediation" || url.pathname.startsWith("/api/intelligence/auto-remediation/")) {
+      const AR = await import("./services/auto-remediation.js");
+      const who = req.user?.name || (getAuthMode() === "none" ? "admin" : "anonymous");
+      const canManage = checkPermission(req, "manage");
+      try {
+        if (req.method === "GET" && url.pathname === "/api/intelligence/auto-remediation") {
+          const st = await AR.getState();
+          let git = [];
+          try { git = (await import("./services/remediation/git-providers.js")).gitStatus(); } catch { /* none */ }
+          return sendJson(res, 200, {
+            policy: st.policy, fixTypes: AR.FIX_TYPES, trust: AR.trustStatus(st.policy, st.outcomes),
+            stats: await AR.stats(), versions: st.versions.slice(0, 15).map(({ policy, ...v }) => v),
+            proposals: st.proposals.slice(0, 15), recent: st.actions.slice(0, 30), outcomes: st.outcomes.slice(0, 30),
+            gitConfigured: git.some((g) => g.configured), policyRepo: process.env.AUTO_REMEDIATION_POLICY_REPO || null,
+            you: { name: who, canManage, canPause: checkPermission(req, "write") },
+          });
+        }
+        if (req.method === "GET" && url.pathname === "/api/intelligence/auto-remediation/policy.yaml") {
+          res.writeHead(200, { "Content-Type": "text/yaml; charset=utf-8", "Content-Disposition": "attachment; filename=auto-remediation.yaml" });
+          return res.end(AR.toYaml(await AR.getPolicy()));
+        }
+        if (req.method === "POST" && url.pathname === "/api/intelligence/auto-remediation/pause") {
+          if (!checkPermission(req, "write")) return sendJson(res, 403, { error: "Operators only" });
+          const b = await readJsonBody(req).catch(() => ({}));
+          const p = await AR.pause({ by: who, reason: String(b.reason || "Paused from the console").slice(0, 200) });
+          logAuditTrailEvent({ type: "action_taken", severity: "warning", title: "Auto-remediation paused (kill switch)", details: { version: p.version }, username: who, source: "auto-remediation" }).catch(() => {});
+          return sendJson(res, 200, { policy: p });
+        }
+        if (!canManage) return sendJson(res, 403, { error: "Admins only" });
+        if (req.method === "POST" && url.pathname === "/api/intelligence/auto-remediation/propose") {
+          const b = await readJsonBody(req).catch(() => ({}));
+          const policy = b.yaml ? AR.fromYaml(b.yaml) : b.policy;
+          const prop = await AR.propose(policy, { by: who, note: b.note || "" });
+          // Optional: the same change as a Git pull request on the policy repository.
+          const repoUrl = process.env.AUTO_REMEDIATION_POLICY_REPO;
+          if (repoUrl) {
+            try {
+              const git = await import("./services/remediation/git-providers.js");
+              const repo = git.parseRepoUrl(repoUrl);
+              if (repo?.configured) {
+                const path = process.env.AUTO_REMEDIATION_POLICY_PATH || "policies/auto-remediation.yaml";
+                const base = await git.defaultBranch(repo);
+                const cur = await git.getFile(repo, base, path);
+                const pr = await git.openChange(repo, { base, branch: `policy/${prop.id}`, title: `Auto-remediation policy change (${prop.id})`, body: `${prop.note || "Policy change"}\n\nProposed by ${who} in TCS Agentic AI. Approve it in AI Intelligence → Automation → Auto-remediation (a different person must approve).`, files: [{ path, content: AR.toYaml(policy), sha: cur?.sha }], labels: ["auto-remediation-policy"] });
+                prop.pr = { number: pr.number, url: pr.url };
+              }
+            } catch (e) { prop.prError = e.message; }
+          }
+          logAuditTrailEvent({ type: "action_taken", severity: "info", title: `Auto-remediation policy change proposed (${prop.id})`, details: { note: prop.note }, username: who, source: "auto-remediation" }).catch(() => {});
+          return sendJson(res, 200, prop);
+        }
+        const pm = url.pathname.match(/^\/api\/intelligence\/auto-remediation\/proposals\/(pp-[a-z0-9]+)$/);
+        if (req.method === "POST" && pm) {
+          const b = await readJsonBody(req).catch(() => ({}));
+          const r = await AR.decide(pm[1], { by: who, approve: !!b.approve, reason: b.reason || "" });
+          logAuditTrailEvent({ type: "action_taken", severity: "info", title: `Auto-remediation policy ${r.status}: ${pm[1]}${r.version ? ` → v${r.version}` : ""}`, details: { by: r.by }, username: who, source: "auto-remediation" }).catch(() => {});
+          return sendJson(res, 200, r);
+        }
+        return sendJson(res, 404, { error: "Unknown auto-remediation action" });
+      } catch (e) { return sendJson(res, e.status || 500, { error: e.message }); }
+    }
+    // Post-incident review draft (Markdown)
+    const revMd = url.pathname.match(/^\/api\/intelligence\/incident-sessions\/([\w-]+)\/review$/);
+    if (revMd && req.method === "GET") {
+      const { getIncidentSession, renderReviewDraft } = await import("./services/incident-orchestrator.js");
+      const s = await getIncidentSession(revMd[1]);
+      if (!s) return sendJson(res, 404, { error: "Not found" });
+      res.writeHead(200, { "Content-Type": "text/markdown; charset=utf-8", "Content-Disposition": `inline; filename=review-${s.incidentNumber || s.id}.md` });
+      return res.end(renderReviewDraft(s));
+    }
     // Was the RCA right? (feeds the RCA agent's accuracy)
     const rcaFb = url.pathname.match(/^\/api\/intelligence\/incident-sessions\/([\w-]+)\/rca-feedback$/);
     if (rcaFb && req.method === "POST") {
