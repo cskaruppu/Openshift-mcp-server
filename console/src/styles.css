@@ -11220,3 +11220,4 @@ body:not(.light-theme) .pl-cat.ai { color: #a98bf2; }
 .ny-oc b { font-size: .9rem; } .ny-oc small { color: var(--vc-ink-3); }
 .ny-oc.on { border: 2px solid var(--tcs-blue-dark, #1559b4); background: rgba(47,127,224,.06); }
 .ny-oc:disabled { cursor: default; }
+.ny-noai { margin-top: 8px; padding: 7px 10px; border-radius: 8px; background: rgba(222,160,46,.1); border: 1px solid rgba(222,160,46,.4); font-size: .76rem; display: flex; flex-direction: column; gap: 2px; }

@@ -61,7 +61,8 @@ function Card({ s, cluster, busy, onAct }) {
   const ruledOut = (r.hypotheses || []).filter((h) => h.status === "ruled_out").map((h) => h.title.replace(/^A |^An /, "").toLowerCase());
   const ids = [...new Set(confirmed.flatMap((h) => h.evidence || []))].slice(0, 4);
   const used = r.engine?.used;
-  const engineText = !r.aiAnalysed && !used ? "built-in analysis" : ENGINE_LABEL[used] || ENGINE_LABEL.default;
+  const noAI = !r.aiAnalysed;
+  const engineText = noAI ? "not from AI yet" : ENGINE_LABEL[used] || ENGINE_LABEL.default;
   const p = `/api/intelligence/incident-sessions/${s.id}`;
   const gate = s.state === "awaiting_approval";
   const why = s.policyDecision?.reason || (r.impactFacts?.tier === 1 ? "Tier 1 — always needs a person" : "");
@@ -91,6 +92,12 @@ function Card({ s, cluster, busy, onAct }) {
             <Ring value={r.confidenceScore} />
             <p className="ny-big">{r.rootCause || "Working it out…"} {ids.map((id) => <code key={id} className="ny-ev">{id}</code>)}</p>
           </div>
+          {noAI && (
+            <div className="ny-noai" role="status">
+              <b>Evidence-tested cause shown — AI analysis {(s.rcaAttempts || 0) < 5 ? "is being retried" : "did not answer"}.</b>
+              <span>{s.rcaLastError || r.aiUnavailableReason || "No AI model answered in time."}{s.rcaAttempts ? ` · tried ${s.rcaAttempts}×` : ""}</span>
+            </div>
+          )}
           <div className="ny-mini">
             {r.claims && <span className="ny-ok">✓ {r.claims.verified} of {r.claims.checked} facts verified</span>}
             {ruledOut.length > 0 && <span>ruled out: {ruledOut.slice(0, 2).join(", ")}</span>}
@@ -114,6 +121,7 @@ function Card({ s, cluster, busy, onAct }) {
         {gate && rem.command && !s.dryRunOk && <button className="vc-btn sm" disabled={busy[`${p}/dry-run`]} onClick={() => onAct(`${p}/dry-run`, {}, "Dry run complete")}>Dry run</button>}
         {s.state === "escalated" && <button className="vc-btn sm" disabled={busy[`${p}/replan`]} onClick={() => onAct(`${p}/replan`, {}, "Looking for a fix again")}>Find a fix again</button>}
         {gate && <button className="vc-btn ghost sm" disabled={busy[`${p}/reject`]} onClick={() => onAct(`${p}/reject`, { actor: "operator", reason: "Rejected from Needs you" }, "Rejected — left for manual handling")}>Reject</button>}
+        <button className={"vc-btn sm" + (noAI ? "" : " ghost")} disabled={busy[`${p}/reanalyze`]} onClick={() => onAct(`${p}/reanalyze`, {}, "Root cause worked out again")} title="Ask the root cause engine again with fresh evidence">{busy[`${p}/reanalyze`] ? "Analysing…" : noAI ? "Run AI analysis" : "Re-run AI analysis"}</button>
         <button className="vc-btn ghost sm" onClick={() => setOpen((v) => !v)} aria-expanded={open}>{open ? "Hide evidence" : `Evidence (${(r.evidenceItems || []).length})`}</button>
         <span className="ny-sp" />
         {why && <span className="ny-why">{s.policyDecision?.decision === "hold" ? "Auto-remediation: waiting for you — " : ""}{why.replace(/^Waiting for you · /, "")}</span>}

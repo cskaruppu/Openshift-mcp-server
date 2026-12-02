@@ -5291,6 +5291,16 @@ async function startSSE() {
       res.writeHead(200, { "Content-Type": "text/markdown; charset=utf-8", "Content-Disposition": `inline; filename=review-${s.incidentNumber || s.id}.md` });
       return res.end(renderReviewDraft(s));
     }
+    // Work the root cause out again with AI (button on the card)
+    const reAn = url.pathname.match(/^\/api\/intelligence\/incident-sessions\/([\w-]+)\/reanalyze$/);
+    if (reAn && req.method === "POST") {
+      if (!checkPermission(req, "write")) return sendJson(res, 403, { error: "Operators only" });
+      if (enforceRateLimit(req, res, { burst: 3, refillPerSec: 0.05 })) return;
+      try {
+        const { reanalyzeRCA } = await import("./services/incident-orchestrator.js");
+        return sendJson(res, 200, await reanalyzeRCA(reAn[1], { by: req.user?.name || "operator" }));
+      } catch (e) { return sendJson(res, e.status || 500, { error: e.message }); }
+    }
     // Was the RCA right? (feeds the RCA agent's accuracy)
     const rcaFb = url.pathname.match(/^\/api\/intelligence\/incident-sessions\/([\w-]+)\/rca-feedback$/);
     if (rcaFb && req.method === "POST") {
@@ -12384,6 +12394,11 @@ spec:
         const { mergeDuplicateSessions } = await import("./services/incident-orchestrator.js");
         const dups = await mergeDuplicateSessions();
         if (dups.length) console.log(`[incident-loop] ${dups.length} duplicate incident(s) merged into the one already open`);
+        // The root cause must come from AI: retry the ones that fell back to rules.
+        const { retryMissingAI } = await import("./services/incident-orchestrator.js");
+        const re = await retryMissingAI();
+        const got = re.filter((r) => r.aiAnalysed && r.updated);
+        if (got.length) console.log(`[incident-loop] AI root cause found on retry for ${got.length} incident(s)`);
       } catch (e) { console.error("[incident-loop] duplicate merge:", e.message); }
       const extClosed = await reconcileExternalClosures();
       if (extClosed.length) {

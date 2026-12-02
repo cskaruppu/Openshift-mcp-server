@@ -2314,3 +2314,43 @@ export async function mergeDuplicateSessions({ cluster = null } = {}) {
   }
   return merged;
 }
+
+/* ───────────── the root cause must come from AI ───────────── */
+
+const AI_RETRY_MAX = Math.max(1, Number(process.env.RCA_AI_RETRIES || 5));
+
+/**
+ * Work the root cause out again for a waiting incident (on its cluster). The
+ * new RCA replaces the old one when it was done by AI, or scores higher.
+ * → { updated, aiAnalysed, engine, score, reason }
+ */
+export async function reanalyzeRCA(sessionId, { by = "system" } = {}) {
+  await hydrate();
+  const s = _sessions.get(sessionId);
+  if (!s) throw Object.assign(new Error(`Incident session ${sessionId} not found`), { status: 404 });
+  if (TERMINAL.has(s.state)) throw Object.assign(new Error("This incident is closed"), { status: 409 });
+  const d = { rule: s.rule, signal: s.signal, signals: s.signals, namespace: s.namespace, target: s.target, node: s.node, kind: s.kind,
+    thresholdStandard: s.thresholdStandard, dwellMinutes: s.dwellMinutes, symptomCount: s.symptomCount, correlation: s.correlation,
+    occurrences: s.occurrences, affected: s.affected || [], evidence: s.evidence || [], cluster: s.cluster, severity: s.severity };
+  s.rcaAttempts = (s.rcaAttempts || 0) + 1;
+  s.rcaLastTry = nowIso();
+  let rca = null;
+  try { rca = await _clusterRunner(s.cluster, () => buildRCA(d)); } catch (e) { rca = null; s.rcaLastError = e.message; }
+  const old = s.rca || {};
+  const better = rca && (rca.aiAnalysed && !old.aiAnalysed || (rca.aiAnalysed === !!old.aiAnalysed && (rca.confidenceScore || 0) > (old.confidenceScore || 0)));
+  if (better) { s.rca = { ...rca, reanalyzedAt: nowIso(), reanalyzedBy: by }; s.rcaLastError = null; }
+  else if (rca && !rca.aiAnalysed) s.rcaLastError = rca.aiUnavailableReason || "No AI model answered";
+  await persist(s);
+  return { updated: !!better, aiAnalysed: !!s.rca?.aiAnalysed, engine: s.rca?.engine?.used || null, score: s.rca?.confidenceScore ?? null, reason: s.rcaLastError || null, attempts: s.rcaAttempts };
+}
+
+/** Background: waiting incidents whose root cause is not from AI yet are retried (backing off, up to RCA_AI_RETRIES). */
+export async function retryMissingAI({ now = Date.now(), limit = 3 } = {}) {
+  await hydrate();
+  const due = [..._sessions.values()].filter((s) => PRE_ACTION.has(s.state) && s.rca && !s.rca.aiAnalysed && (s.rcaAttempts || 0) < AI_RETRY_MAX
+    && now - Date.parse(s.rcaLastTry || s.updatedAt || 0) > Math.min(30, 2 ** (s.rcaAttempts || 0)) * 60_000);
+  const out = [];
+  for (const s of due.slice(0, limit)) out.push({ id: s.id, ...(await reanalyzeRCA(s.id).catch((e) => ({ error: e.message }))) });
+  return out;
+}
+export const aiRetryMax = () => AI_RETRY_MAX;

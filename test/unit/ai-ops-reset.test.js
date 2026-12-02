@@ -134,3 +134,17 @@ describe("Needs you: one incident per problem", () => {
     assert.equal(other.id, "w3", "the same signature on another cluster is that cluster's incident");
   });
 });
+
+describe("AI root cause retries", () => {
+  it("retries only waiting incidents whose root cause is not from AI, with back-off and a limit", async () => {
+    const now = Date.now();
+    ORCH._seedSessionsForTest([
+      sess({ id: "ai", cluster: "local", rca: { aiAnalysed: true } }),
+      sess({ id: "recent", cluster: "local", rca: { aiAnalysed: false }, rcaAttempts: 2, rcaLastTry: new Date(now - 60_000).toISOString() }),
+      sess({ id: "spent", cluster: "local", rca: { aiAnalysed: false }, rcaAttempts: ORCH.aiRetryMax() }),
+      sess({ id: "closed", cluster: "local", state: "closed", rca: { aiAnalysed: false } }),
+    ]);
+    assert.deepEqual(await ORCH.retryMissingAI({ now }), []);
+    await assert.rejects(ORCH.reanalyzeRCA("closed"), /closed/);
+  });
+});
