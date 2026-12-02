@@ -9,6 +9,7 @@ import { formatTimestamp } from "../utils/format";
 import { SopRunner } from "../components/SopRunner";
 import { OpsHeader, OpsSide, OPS_SUBS, RegisterCleanup } from "../components/intel/AIOps";
 import AiQuality from "../components/intel/AiQuality";
+import AutoRemediation, { AutoFixed, PolicyNote, RcaEvidence } from "../components/intel/AutoRemediation";
 
 const SEV = { critical: "#ef4444", warning: "#f59e0b", info: "#3b82f6" };
 // How long a closed incident keeps its card — and therefore its CLI transcript
@@ -1345,9 +1346,10 @@ export function IntelligenceView() {
                           {s.rca?.whyChain?.length > 0 && (
                             <div style={{ marginTop: 6, fontSize: 11.5, opacity: .88 }}>
                               <strong>Causal chain:</strong>{" "}
-                              {s.rca.whyChain.join(" → ")}
+                              {s.rca.whyChain.filter((w, i, a) => i === 0 || w !== a[i - 1]).join(" → ")}
                             </div>
                           )}
+                          <RcaEvidence s={s} cluster={cluster} />
                           {s.rca?.logLines?.length > 0 && (
                             <details style={{ marginTop: 6 }}>
                               <summary style={{ cursor: "pointer", fontSize: 11.5, opacity: .85 }}>
@@ -1365,6 +1367,7 @@ export function IntelligenceView() {
                             </div>
                           )}
 
+                          <PolicyNote s={s} />
                           {s.remediation?.command && (
                             <div className="intel-card-reco" style={{ flexDirection: "column", alignItems: "flex-start", gap: 4 }}>
                               <span className="intel-card-reco-lbl">
@@ -2178,6 +2181,8 @@ export function IntelligenceView() {
 
       {/* ═══ 7. TEAM PLAYBOOK ═══ */}
       {activeTab === "quality" && <AiQuality />}
+      {activeTab === "autoremediation" && <AutoRemediation />}
+      {activeTab === "autofixed" && <AutoFixed sessions={sessions} cluster={cluster} canWrite />}
 
       {activeTab === "playbook" && (
         <div className="intel-section">

@@ -1301,7 +1301,7 @@ async function applyAutoRemediationPolicy(session) {
   const dec = AR.evaluate(policy, session, { nsLabels, replicas, majorOpen, recent, slo });
   session.policyDecision = dec;
   await persist(session);
-  await AR.recordAction({ decision: dec.decision, wouldAuto: dec.wouldAuto, fixType: dec.fixType, cluster: session.cluster, namespace: session.namespace, target: session.target, sessionId: session.id, title: session.title, policyVersion: dec.policyVersion });
+  await AR.recordAction({ decision: dec.decision, wouldAuto: dec.wouldAuto, fixType: dec.fixType, cluster: session.cluster, namespace: session.namespace, target: session.target, sessionId: session.id, title: session.title, policyVersion: dec.policyVersion, reason: dec.reason });
   await audit(session, `Auto-remediation policy v${dec.policyVersion}: ${dec.decision} — ${dec.reason}`).catch(() => {});
   if (dec.decision === "auto") {
     session.autoApproved = true;

@@ -26,10 +26,12 @@ export const OPS_SUBS = {
     { key: "changes", label: "Cluster changes", tab: "timeline" },
     { key: "cross", label: "Cross-cluster", tab: "correlation" },
     { key: "history", label: "Fix history", tab: "autodetect", sub: "history" },
+    { key: "autofixed", label: "Auto-fixed", tab: "autofixed" },
   ],
   prevent: [{ key: "predictions", label: "Predictions", tab: "predictions" }],
   automation: [
     { key: "policy", label: "Policy & thresholds", tab: "autodetect", sub: "policy" },
+    { key: "autorem", label: "Auto-remediation", tab: "autoremediation" },
     { key: "rules", label: "Automation rules", tab: "rules" },
     { key: "playbook", label: "Playbooks", tab: "playbook" },
     { key: "kb", label: "Knowledge base", tab: "kb" },
