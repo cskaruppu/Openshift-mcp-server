@@ -47,7 +47,7 @@ import { flags } from "./feature-flags.js";
 import { AUTO_REMEDIABLE_RULES } from "./incident-detector.js";
 import * as RE from "./rca-evidence.js";
 import * as AR from "./auto-remediation.js";
-import { sameCluster } from "../utils/cluster-id.js";
+import { sameCluster, clusterKey } from "../utils/cluster-id.js";
 
 export const INCIDENT_STATES = {
   DETECTED: "detected",
@@ -1095,9 +1095,16 @@ export async function promoteDetection(detection, { cluster = "local", actor = "
     throw new Error(`Namespace "${detection.namespace}" is protected — incidents there must be handled manually.`);
   }
 
-  // Idempotency: one live session per signature.
+  // Idempotency: one live session per problem on this cluster. The detector
+  // names one workload "wl:ns:owner" or "<rule>:ns:owner" depending on how many
+  // signals fire, so both forms count as the same problem.
   for (const s of _sessions.values()) {
-    if (s.signature === detection.signature && !TERMINAL.has(s.state)) return s;
+    if (TERMINAL.has(s.state) || !sameCluster(s.cluster, cluster)) continue;
+    if (s.signature === detection.signature || sameProblem(s.signature, detection.signature)) {
+      const sig = detection.signal;
+      if (sig && !(s.signals || []).includes(sig)) { s.signals = [...(s.signals || [s.signal]), sig]; await persist(s); }
+      return s;
+    }
   }
   const active = [..._sessions.values()].filter((s) => !TERMINAL.has(s.state)).length;
   if (active >= MAX_ACTIVE_SESSIONS) {
@@ -1824,17 +1831,19 @@ export async function reconcileExternalClosures() {
 export async function autoPromoteDetections(detections = [], { cluster = "local" } = {}) {
   if (!flags.incidentAutoAct()) return { enabled: false, promoted: [], skipped: detections.length };
   await hydrate();
-  const managed = new Set([..._sessions.values()].filter((s) => !TERMINAL.has(s.state) && sameCluster(s.cluster, cluster)).map((s) => s.signature));
+  await mergeDuplicateSessions({ cluster });
+  const live = [..._sessions.values()].filter((s) => !TERMINAL.has(s.state) && sameCluster(s.cluster, cluster));
+  const managed = new Set([...live.map((s) => s.signature), ...live.map((s) => problemOf(s.signature)).filter(Boolean)]);
   const promoted = [];
   const skipped = [];
   for (const d of detections) {
     if (!d.autoTicketEligible) { skipped.push({ signature: d.signature, why: d.autoTicketBlockedBy || "not-eligible" }); continue; }
-    if (managed.has(d.signature)) { skipped.push({ signature: d.signature, why: "already-managed" }); continue; }
+    if (managed.has(d.signature) || managed.has(problemOf(d.signature))) { skipped.push({ signature: d.signature, why: "already-managed" }); continue; }
     if (!ticketBudgetAvailable()) { skipped.push({ signature: d.signature, why: "rate-limited" }); continue; }
     try {
       const s = await promoteDetection(d, { cluster, actor: "auto-detect", unattended: true });
       promoted.push({ signature: d.signature, sessionId: s.id, state: s.state, incidentNumber: s.incidentNumber || null });
-      managed.add(d.signature);
+      managed.add(d.signature); if (problemOf(d.signature)) managed.add(problemOf(d.signature));
     } catch (e) {
       skipped.push({ signature: d.signature, why: e.message });
     }
@@ -2204,3 +2213,56 @@ export async function expireStale({ staleHours = 24, keepClosedDays = 7, now = D
 
 /** Test hook: put sessions in memory without a database. */
 export function _seedSessionsForTest(list = []) { _hydrated = true; _sessions.clear(); _archived.clear(); for (const s of list) _sessions.set(s.id, { history: [], ...s }); }
+
+
+/* ───────────── one incident per problem ───────────── */
+
+/**
+ * The problem a signature names, without the rule: "wl:shop:cart" and
+ * "crashLoop:shop:cart" are both "shop:cart". Null when there is no workload
+ * or node to tell problems apart (cluster-wide signals keep their rule).
+ */
+export function problemOf(signature = "") {
+  const parts = String(signature).split(":");
+  if (parts.length < 3) return null;
+  const tail = parts.slice(1).join(":");
+  const owner = parts.slice(2).join(":");
+  return !owner || owner === "-" ? null : `p:${tail}`;
+}
+export const sameProblem = (a, b) => { const x = problemOf(a); return !!x && x === problemOf(b); };
+
+const IN_FIX = new Set([S.APPROVED, S.REMEDIATING, S.VERIFYING]);
+const STAGE = { [S.APPROVED]: 9, [S.REMEDIATING]: 9, [S.VERIFYING]: 9, [S.AWAITING_APPROVAL]: 5, [S.DRY_RUN_PASSED]: 4, [S.FIX_PROPOSED]: 3, [S.ESCALATED]: 3, [S.INC_RAISED]: 2, [S.TRIAGED]: 1, [S.DETECTED]: 0 };
+
+/**
+ * Clean up duplicates already open: per cluster and problem, keep one waiting
+ * incident (furthest along, with a ticket, oldest) and archive the others as
+ * "Duplicate of …" (their ticket gets a note). Incidents being fixed are never touched.
+ */
+export async function mergeDuplicateSessions({ cluster = null } = {}) {
+  await hydrate();
+  const groups = new Map();
+  for (const s of _sessions.values()) {
+    if (!PRE_ACTION.has(s.state) && !IN_FIX.has(s.state)) continue;
+    if (cluster && !sameCluster(s.cluster, cluster)) continue;
+    const p = problemOf(s.signature);
+    if (!p) continue;
+    const k = `${clusterKey(s.cluster)}|${p}`;
+    (groups.get(k) || groups.set(k, []).get(k)).push(s);
+  }
+  const merged = [];
+  for (const list of groups.values()) {
+    if (list.length < 2) continue;
+    list.sort((a, b) => (STAGE[b.state] ?? 0) - (STAGE[a.state] ?? 0) || (b.incidentSysId ? 1 : 0) - (a.incidentSysId ? 1 : 0) || Date.parse(a.detectedAt || 0) - Date.parse(b.detectedAt || 0));
+    const [keep, ...rest] = list;
+    const dups = rest.filter((d) => PRE_ACTION.has(d.state)); // a fix in progress is never archived
+    for (const d of dups) {
+      keep.signals = [...new Set([...(keep.signals || [keep.signal]), ...(d.signals || [d.signal])].filter(Boolean))];
+      await noteOnTicket(d, `Duplicate of ${keep.incidentNumber || keep.id} for the same problem (${keep.namespace}/${keep.target}). Tracked there by TCS Agentic AI.`);
+      await archiveSessions([d.id], { resetId: "duplicate", by: "system", reason: `Duplicate of ${keep.incidentNumber || keep.title}` });
+      merged.push({ kept: keep.id, archived: d.id });
+    }
+    await persist(keep);
+  }
+  return merged;
+}

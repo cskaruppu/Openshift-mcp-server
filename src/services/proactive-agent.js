@@ -23,6 +23,7 @@ import { recordIncident as leRecordIncident, signatureForInsight } from "./learn
 import { cacheGet, cacheSet } from "../utils/cache.js";
 import { scanForChanges, getWatchedNamespaces, autoDiscoverAndWatch } from "../tools/app-change-watcher.js";
 import { runImageScan } from "../tools/image-vulnerability-scanner.js";
+import { workloadOf } from "../utils/workload-name.js";
 
 const SCAN_INTERVAL_MS = parseInt(process.env.PROACTIVE_SCAN_INTERVAL || "60000", 10);
 const APP_CHANGE_INTERVAL_MS = parseInt(process.env.APP_CHANGE_SCAN_INTERVAL || "300000", 10);   // 5 min
@@ -146,6 +147,7 @@ async function runScan() {
     await Promise.allSettled(detectors);
 
     correlateInsights();
+    expireUnseen();
 
     _baseline.lastScan = Date.now();
 
@@ -647,10 +649,22 @@ async function runImageVulnScan() {
   }
 }
 
+// Insights the per-minute scan re-reports while the problem lasts. One not seen
+// for 3 scans is over: drop it (other detectors keep their own schedule).
+const PER_SCAN_TYPES = new Set(["CrashLoopBackOff", "OOMKilled", "ImagePullBackOff", "PodPending", "HighRestartRate", "NodeNotReady", "MemoryPressure", "DiskPressure", "EventStorm", "PVCNearFull", "PVCPending", "EndpointNotReady", "QuotaExhausted", "CertExpiringSoon", "OperatorDegraded", "OperatorUnavailable", "CorrelatedIssues"]);
+export function expireUnseen(now = Date.now(), list = _insights) {
+  const cutoff = now - 3 * SCAN_INTERVAL_MS;
+  let removed = 0;
+  for (let i = list.length - 1; i >= 0; i--) {
+    if (PER_SCAN_TYPES.has(list[i].type) && (list[i].lastSeen || 0) < cutoff) { list.splice(i, 1); removed++; }
+  }
+  return removed;
+}
+
 function correlateInsights() {
   const byNs = {};
   for (const ins of _insights) {
-    if (!ins.namespace) continue;
+    if (!ins.namespace || ins.type === "CorrelatedIssues") continue;
     if (!byNs[ins.namespace]) byNs[ins.namespace] = [];
     byNs[ins.namespace].push(ins);
   }
@@ -661,6 +675,7 @@ function correlateInsights() {
       const existing = _insights.find(
         (i) => i.type === "CorrelatedIssues" && i.namespace === ns
       );
+      if (existing) existing.lastSeen = Date.now(); // still true this scan
       if (!existing) {
         addInsight({
           type: "CorrelatedIssues",
@@ -677,16 +692,26 @@ function correlateInsights() {
 }
 
 function addInsight(insight) {
-  const id = `${insight.type}:${insight.namespace}:${insight.resource}`;
+  // Pods are keyed by their workload: a recreated pod (new name) is the same
+  // problem, not a new insight.
+  const res = String(insight.resource || "");
+  const pod = res.startsWith("pod/") ? res.slice(4) : null;
+  const id = `${insight.type}:${insight.namespace}:${pod ? `wl/${workloadOf(pod)}` : res}`;
   const existing = _insights.find((i) => i.id === id);
   if (existing) {
     existing.lastSeen = Date.now();
     existing.count = (existing.count || 1) + 1;
+    if (pod) {
+      existing.pods = [...new Set([pod, ...(existing.pods || [])])].slice(0, 20);
+      existing.resource = res; existing.title = insight.title || existing.title; existing.detail = insight.detail || existing.detail;
+    }
+    if (insight.severity != null) existing.severity = insight.severity;
     return;
   }
   const enriched = {
     ...insight,
     id,
+    ...(pod ? { workload: workloadOf(pod), pods: [pod] } : {}),
     firstSeen: Date.now(),
     lastSeen: Date.now(),
     count: 1,

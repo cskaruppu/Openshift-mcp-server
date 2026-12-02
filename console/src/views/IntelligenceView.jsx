@@ -11,6 +11,7 @@ import { OpsHeader, OpsSide, OPS_SUBS, RegisterCleanup } from "../components/int
 import AiQuality from "../components/intel/AiQuality";
 import AutoRemediation, { AutoFixed, PolicyNote, RcaEvidence } from "../components/intel/AutoRemediation";
 import { FreshStartDialog, FreshBanner, ArchiveList } from "../components/intel/FreshStart";
+import { mergeProblems } from "../utils/alertDedupe";
 
 const SEV = { critical: "#ef4444", warning: "#f59e0b", info: "#3b82f6" };
 // How long a closed incident keeps its card — and therefore its CLI transcript
@@ -312,7 +313,6 @@ export function IntelligenceView() {
       });
     }
     for (const a of alerts) {
-      if (items.find((i) => i.resource === a.resource && i.namespace === a.namespace && i.title === a.name)) continue;
       items.push({
         id: `alert-${items.length}`, kind: "alert", title: a.name,
         severity: a.severity, sevBucket: sevBucket(a.severity),
@@ -320,6 +320,10 @@ export function IntelligenceView() {
         source: a.source || "alertmanager", cluster: null, timestamp: a.since, count: a.count, raw: a,
       });
     }
+    // One row per problem: the AI monitor, Alertmanager and Kubernetes events
+    // report the same failure, once per pod (see utils/alertDedupe.js).
+    const merged = mergeProblems(items);
+    items.length = 0; items.push(...merged);
     items.sort((a, b) => {
       const order = { critical: 0, warning: 1, info: 2 };
       // Severity first, then recurrence (count), then recency — so a recurring
@@ -828,7 +832,8 @@ export function IntelligenceView() {
                         <span className="intel-card-title">{item.title}</span>
                         <span className={"intel-card-sev-badge " + item.sevBucket}>{sevLabel(item.severity)}</span>
                         <span className={"intel-card-kind-badge " + item.kind}>{item.kind === "insight" ? "AI Insight" : "Alert"}</span>
-                        {item.source && <span className="intel-card-source">{item.source}</span>}
+                        {item.source && <span className="intel-card-source" title={item.merged > 1 ? `Same problem reported ${item.merged}× by ${item.sources.join(", ")}` : ""}>{item.merged > 1 ? item.sources.join(" + ") : item.source}</span>}
+                        {item.pods?.length > 1 && <span className="intel-card-source" title={item.pods.join(", ")}>{item.pods.length} pods</span>}
                       </div>
                       {item.message && <div className="intel-card-msg">{item.message}</div>}
                       {!isExp && item.recommendation && (

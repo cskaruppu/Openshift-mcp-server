@@ -12312,6 +12312,12 @@ spec:
 
       // 1b. Tickets an admin closed directly in ServiceNow — stop tracking them
       // so the queue reflects reality and a recurrence can open a fresh ticket.
+      // One incident per problem: archive duplicates already open (all clusters).
+      try {
+        const { mergeDuplicateSessions } = await import("./services/incident-orchestrator.js");
+        const dups = await mergeDuplicateSessions();
+        if (dups.length) console.log(`[incident-loop] ${dups.length} duplicate incident(s) merged into the one already open`);
+      } catch (e) { console.error("[incident-loop] duplicate merge:", e.message); }
       const extClosed = await reconcileExternalClosures();
       if (extClosed.length) {
         console.log(`[incident-loop] closed in ServiceNow by a human: ${extClosed.map(s => s.incidentNumber || s.id).join(", ")}`);

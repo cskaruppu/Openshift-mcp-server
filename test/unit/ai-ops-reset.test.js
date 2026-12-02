@@ -104,3 +104,33 @@ describe("Automatic expiry and per-cluster self-heal", () => {
     assert.equal((await ORCH.getIncidentSession("remote")).state, "awaiting_approval");
   });
 });
+
+describe("Needs you: one incident per problem", () => {
+  beforeEach(() => { delete process.env.INCIDENT_AUTO_ACT; ORCH._seedSessionsForTest([
+    sess({ id: "w1", cluster: "local", signature: "wl:mlflow:mlflow-server", title: "OOMKilled — mlflow/mlflow-server (+1 related signal)", namespace: "mlflow", target: "mlflow-server", incidentSysId: "t1", incidentNumber: "INC1", detectedAt: ago(5) }),
+    sess({ id: "w2", cluster: "local", signature: "oomKilled:mlflow:mlflow-server", title: "OOMKilled — mlflow/mlflow-server", namespace: "mlflow", target: "mlflow-server", state: "dry_run_passed", detectedAt: ago(1) }),
+    sess({ id: "w3", cluster: "Cluster01", signature: "oomKilled:mlflow:mlflow-server", namespace: "mlflow", target: "mlflow-server" }),
+    sess({ id: "w4", cluster: "local", signature: "crashLoop:shop:cart", namespace: "shop", target: "cart", state: "remediating" }),
+    sess({ id: "w5", cluster: "local", signature: "wl:shop:cart", namespace: "shop", target: "cart" }),
+  ]); });
+  it("treats both signature forms of a workload as one problem", () => {
+    assert.equal(ORCH.sameProblem("wl:mlflow:mlflow-server", "oomKilled:mlflow:mlflow-server"), true);
+    assert.equal(ORCH.sameProblem("oomKilled:mlflow:a", "oomKilled:mlflow:b"), false);
+    assert.equal(ORCH.problemOf("eventStorm:cluster:-"), null);
+  });
+  it("archives duplicates already open, keeps the one furthest along, never touches other clusters or a fix in progress", async () => {
+    const m = await ORCH.mergeDuplicateSessions();
+    assert.deepEqual(m.sort((a, b) => a.archived.localeCompare(b.archived)), [{ kept: "w1", archived: "w2" }, { kept: "w4", archived: "w5" }]);
+    const live = (await ORCH.listSessions({ cluster: "local" })).map((s) => s.id).sort();
+    assert.deepEqual(live, ["w1", "w4"], "the fix in progress stays; its waiting duplicate goes");
+    assert.equal((await ORCH.listSessions({ cluster: "Cluster01" })).length, 1);
+    assert.match((await ORCH.getIncidentSession("w2")).archived.reason, /Duplicate of INC1/);
+  });
+  it("a new detection for the same workload joins the open incident instead of opening another", async () => {
+    const s = await ORCH.promoteDetection({ signature: "oomKilled:mlflow:mlflow-server", title: "OOMKilled — mlflow/mlflow-server", signal: "memoryLimitHit", namespace: "mlflow", target: "mlflow-server" }, { cluster: "hub-cluster" });
+    assert.equal(s.id, "w1");
+    assert.ok(s.signals.includes("memoryLimitHit"));
+    const other = await ORCH.promoteDetection({ signature: "oomKilled:mlflow:mlflow-server", signal: "x" }, { cluster: "Cluster01" });
+    assert.equal(other.id, "w3", "the same signature on another cluster is that cluster's incident");
+  });
+});
