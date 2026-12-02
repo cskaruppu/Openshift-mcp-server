@@ -5061,6 +5061,20 @@ async function startSSE() {
     // RCA document for a session. Defaults to the professional HTML report
     // (this is opened in a browser); ?format=text returns the plain-text version
     // used for ServiceNow close notes.
+    // Was the RCA right? (feeds the RCA agent's accuracy)
+    const rcaFb = url.pathname.match(/^\/api\/intelligence\/incident-sessions\/([\w-]+)\/rca-feedback$/);
+    if (rcaFb && req.method === "POST") {
+      if (!checkPermission(req, "write")) return sendJson(res, 403, { error: "Operators only" });
+      try {
+        const b = await readJsonBody(req).catch(() => ({}));
+        const { recordRcaFeedback } = await import("./services/incident-orchestrator.js");
+        return sendJson(res, 200, await recordRcaFeedback(rcaFb[1], { correct: !!b.correct, actualCause: b.actualCause || null, by: req.user?.name || "operator" }));
+      } catch (e) { return sendJson(res, e.status || 500, { error: e.message }); }
+    }
+    if (url.pathname === "/api/intelligence/rca-accuracy" && req.method === "GET") {
+      const { rcaAccuracy } = await import("./services/incident-orchestrator.js");
+      return sendJson(res, 200, await rcaAccuracy({ days: Number(url.searchParams.get("days")) || 30 }));
+    }
     const rcaMatch = url.pathname.match(/^\/api\/intelligence\/incident-sessions\/([\w-]+)\/rca$/);
     if (rcaMatch && req.method === "GET") {
       try {

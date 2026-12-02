@@ -44,6 +44,7 @@ import { isServiceNowEnabled } from "./action-workflow.js";
 import { query, isEnabled as dbEnabled } from "../utils/db.js";
 import { flags } from "./feature-flags.js";
 import { AUTO_REMEDIABLE_RULES } from "./incident-detector.js";
+import * as RE from "./rca-evidence.js";
 
 export const INCIDENT_STATES = {
   DETECTED: "detected",
@@ -509,8 +510,89 @@ async function gatherEvidence(namespace, podName) {
   return out;
 }
 
+/**
+ * More evidence for an evidence-first RCA, all read-only and bounded:
+ * rollout history (what changed and when, limits before/after), the memory
+ * trend from Prometheus, the node's conditions, the namespace's business labels.
+ */
+async function gatherExtras(d, ev) {
+  const extras = { changes: [], metrics: [], node: [], impact: [], scheduling: [] };
+  const facts = { changes: [], memoryGrowthMiPerH: null, limitChanged: null, node: false };
+  const ns = d.namespace, failAt = Date.parse(d.firstSeen || d.detectedAt || "") || Date.now();
+  // Rollout history of the workload.
+  try {
+    const wl = ns && d.target ? await findWorkload(ns, d.target) : null;
+    if (wl?.plural === "deployments") {
+      const items = (await ocpGet(`/apis/apps/v1/namespaces/${ns}/replicasets?limit=200`)).items || [];
+      const rev = (rs) => parseInt(rs.metadata?.annotations?.["deployment.kubernetes.io/revision"] || "0", 10);
+      const owned = items.filter((rs) => (rs.metadata?.ownerReferences || []).some((o) => o.kind === "Deployment" && o.name === wl.obj.metadata.name)).sort((a, b) => rev(b) - rev(a));
+      const [cur, prev] = owned;
+      if (cur && prev) {
+        const img = (rs) => (rs.spec?.template?.spec?.containers || []).map((c) => c.image.split("/").pop()).join(", ");
+        const mem = (rs) => (rs.spec?.template?.spec?.containers || []).map((c) => c.resources?.limits?.memory || "none").join(",");
+        const at = Date.parse(cur.metadata.creationTimestamp);
+        const minutesBefore = Math.round((failAt - at) / 60000);
+        const what = img(cur) !== img(prev) ? `image ${img(prev)} → ${img(cur)}` : mem(cur) !== mem(prev) ? `memory limit ${mem(prev)} → ${mem(cur)}` : "pod template changed";
+        const ch = { text: `${cur.metadata.creationTimestamp} ${wl.obj.metadata.name} revision ${rev(prev)} → ${rev(cur)}: ${what}`, minutesBefore, onPath: true, at: cur.metadata.creationTimestamp };
+        extras.changes.push(ch); facts.changes.push(ch);
+        const toMi = (q) => parseMemToMi(q) || 0;
+        const cm = (cur.spec?.template?.spec?.containers || [])[0]?.resources?.limits?.memory, pm = (prev.spec?.template?.spec?.containers || [])[0]?.resources?.limits?.memory;
+        facts.limitChanged = cm && pm ? toMi(cm) < toMi(pm) : false;
+      } else facts.changes = [];
+    }
+  } catch { /* rollout history optional */ }
+  // Other recorded changes in the namespace (change timeline), last 6 h.
+  try {
+    const CT = await import("./change-timeline.js");
+    const tl = await CT.getTimeline({ namespace: ns, fromDate: new Date(failAt - 6 * 3600_000).toISOString(), toDate: new Date(failAt).toISOString(), limit: 10 }).catch(() => null);
+    for (const e of (tl?.events || tl || []).slice(0, 5)) {
+      const at = Date.parse(e.timestamp || e.at || e.created_at || "");
+      const ch = { text: `${e.timestamp || e.at || ""} ${e.title || e.summary || e.type || "change"}`.trim(), minutesBefore: at ? Math.round((failAt - at) / 60000) : null, onPath: !!(d.target && JSON.stringify(e).includes(d.target)) };
+      extras.changes.push(ch); facts.changes.push(ch);
+    }
+  } catch { /* timeline optional */ }
+  // Memory trend over 6 h (Prometheus), for memory-class signals.
+  const pod = d.affected?.find((a) => a.pod)?.pod;
+  if (pod && ns && ["oomKilled", "crashLoop", "podNotReady"].includes(d.rule)) {
+    try {
+      const PR = await import("./prometheus.js");
+      const end = Math.floor(Date.now() / 1000);
+      const r = await PR.promRange(`sum(container_memory_working_set_bytes{namespace="${ns}",pod="${pod}",container!="",container!="POD"})`, end - 6 * 3600, end, "600s");
+      const vals = (r?.data?.result?.[0]?.values || r?.[0]?.values || []).map(([t, v]) => [Number(t), Number(v) / 1048576]).filter(([, v]) => Number.isFinite(v));
+      if (vals.length >= 4) {
+        const n = vals.length, mx = vals.reduce((s, [t]) => s + t, 0) / n, my = vals.reduce((s, [, v]) => s + v, 0) / n;
+        const slope = vals.reduce((s, [t, v]) => s + (t - mx) * (v - my), 0) / Math.max(1, vals.reduce((s, [t]) => s + (t - mx) ** 2, 0));
+        facts.memoryGrowthMiPerH = slope * 3600;
+        extras.metrics.push({ text: `memory over 6 h: ${Math.round(vals[0][1])} → ${Math.round(vals[n - 1][1])} MiB (~${Math.round(facts.memoryGrowthMiPerH)} MiB/h)` });
+      }
+    } catch { /* metrics optional */ }
+  }
+  // Node conditions.
+  if (ev?.pod?.node) {
+    try {
+      const node = await ocpGet(`/api/v1/nodes/${encodeURIComponent(ev.pod.node)}`);
+      const cond = (node.status?.conditions || []).map((c) => `${c.type}=${c.status}`).join(", ");
+      const pressure = (node.status?.conditions || []).filter((c) => /Pressure/.test(c.type) && c.status === "True").map((c) => c.type);
+      extras.node.push({ text: `node ${ev.pod.node}: ${pressure.length ? pressure.join(", ") : "no pressure"} (${cond})` });
+      facts.node = true;
+    } catch { /* node optional */ }
+  }
+  // Business impact from the namespace labels.
+  if (ns) {
+    try {
+      const l = (await ocpGet(`/api/v1/namespaces/${ns}`))?.metadata?.labels || {};
+      const parts = [l["tcs.com/business-service"] && `business service ${l["tcs.com/business-service"]}`, l["tcs.com/tier"] && `Tier ${l["tcs.com/tier"]}`, l["tcs.com/data-class"] && `data class ${l["tcs.com/data-class"]}`].filter(Boolean);
+      if (parts.length) extras.impact.push({ text: `namespace ${ns}: ${parts.join(" · ")}` });
+      facts.tier = parseInt(l["tcs.com/tier"] || "", 10) || null;
+      facts.dataClass = l["tcs.com/data-class"] || null;
+      facts.business = l["tcs.com/business-service"] || null;
+    } catch { /* labels optional */ }
+  }
+  return { extras, facts };
+}
+
 /** Ask the LLM for a deep, grounded diagnosis. Returns null when unavailable. */
-async function aiDiagnose(d, ev, deterministic) {
+async function aiDiagnose(d, ev, deterministic, numbered = null) {
   if (!llmEnabled()) return null;
   const logExcerpt = ev.logLines.length ? ev.logLines.slice(0, 12).join("\n") : "(no error lines found in logs)";
   const eventText = ev.events.length ? ev.events.map((e) => `${e.reason}: ${e.message}`).join("\n") : "(no warning events)";
@@ -543,6 +625,12 @@ ${fenceUntrusted("CONTAINER_LOGS", logExcerpt)}
 
 ${fenceUntrusted("KUBERNETES_EVENTS", eventText)}
 
+${numbered ? `NUMBERED EVIDENCE (cite these ids in square brackets, e.g. [E1] [M1]; never cite an id that is not listed, never state a fact that is not here)
+${fenceUntrusted("EVIDENCE", RE.evidenceForPrompt(numbered.items))}
+
+CAUSES ALREADY TESTED AGAINST THE EVIDENCE
+${numbered.hypotheses.map((h) => `- ${h.title}: ${h.status} — ${h.why} ${h.evidence.map((e) => `[${e}]`).join(" ")}`).join("\n") || "(none)"}
+` : ""}
 Respond with EXACTLY this JSON shape:
 {
   "rootCause": "one precise sentence naming the actual cause, citing the evidence",
@@ -559,8 +647,10 @@ Respond with EXACTLY this JSON shape:
   try {
     const r = await classifyJSON({
       prompt,
-      system: "You are a senior OpenShift/Kubernetes SRE writing a blameless root-cause analysis. Be specific and cite evidence — never invent log lines or metrics that were not provided. If the evidence is thin, say so and set confidence low. Output JSON only.",
-      maxTokens: 900,
+      system: "You are a senior OpenShift/Kubernetes SRE writing a blameless root-cause analysis. Be specific and cite evidence ids like [E1] — never invent log lines, metrics, changes or names that were not provided. If the evidence is thin, say so and set confidence low. Output JSON only.",
+      maxTokens: 1100,
+      // The deep model when one is configured (CHAT_DEEP_*): RCA is a hard question.
+      tier: "deep",
     });
     if (!r || !r.rootCause) return null;
     return r;
@@ -608,13 +698,35 @@ async function buildRCA(d) {
   const logText = evidenceBundle.logLines.join("\n");
   const patternCategory = (ERROR_HINTS.find((h) => h.re.test(logText)) || {}).category || null;
 
-  // 4. AI deep analysis — bounded, and the RCA is complete without it.
-  const ai = await withSoftTimeout(aiDiagnose(d, evidenceBundle, base), 35_000, null);
+  // 3b. More evidence, numbered, and the likely causes tested against it.
+  const { extras, facts } = await withSoftTimeout(gatherExtras(d, ev), 15_000, { extras: {}, facts: {} });
+  const items = RE.indexEvidence(evidenceBundle, extras);
+  const hypotheses = RE.testHypotheses(d.rule, items, facts);
+  base.causalChain = RE.dedupeChain(base.causalChain || []);
+  let pastMatch = false;
+  try {
+    const LE = await import("./learning-engine.js");
+    const sig = LE.buildSignature({ type: d.rule, resource: d.target, namespace: d.namespace, reason: base.rootCause });
+    const past = await withSoftTimeout(LE.findSimilarIncidents(sig, { limit: 3 }), 5_000, []);
+    pastMatch = (past || []).some((p) => p.status === "resolved" || p.resolved || p.resolution || p.resolution_summary);
+  } catch { /* history optional */ }
+
+  // 4. AI deep analysis — bounded (RCA_AI_TIMEOUT_MS, default 60 s), one retry
+  //    when the first answer is empty or not JSON. The RCA is complete without it.
+  const aiTimeout = Math.max(10_000, Number(process.env.RCA_AI_TIMEOUT_MS) || 60_000);
+  const t0 = Date.now();
+  let aiRaw = await withSoftTimeout(aiDiagnose(d, evidenceBundle, base, { items, hypotheses }), aiTimeout, null);
+  if (!aiRaw && llmEnabled() && Date.now() - t0 < aiTimeout / 2) aiRaw = await withSoftTimeout(aiDiagnose(d, evidenceBundle, base, { items, hypotheses }), aiTimeout, null);
+  // Every claim checked against the numbered evidence; unsupported ones removed.
+  const checked = RE.checkRcaClaims(aiRaw, items);
+  const ai = aiRaw && !checked.rootCauseUnsupported ? checked.ai : (aiRaw ? { ...checked.ai, rootCause: null } : null);
+  const confirmedTop = hypotheses.find((h) => h.status === "confirmed" && h.evidence.length);
+  const conf = RE.computeConfidence({ hypotheses, changeOnPath: !!(facts.changes || []).find((c) => c.onPath && c.minutesBefore != null && c.minutesBefore >= 0 && c.minutesBefore <= 360), pastMatch, claims: aiRaw ? checked.claims : null, aiAnalysed: !!aiRaw });
 
   return {
     ...base,
     // AI narrative wins for the headline when present, deterministic stays as evidence.
-    rootCause: ai?.rootCause || base.rootCause,
+    rootCause: ai?.rootCause || (confirmedTop ? `${base.rootCause}: ${confirmedTop.title.toLowerCase()} — ${confirmedTop.why}` : base.rootCause),
     deterministicRootCause: base.rootCause,
     category: ai?.category || patternCategory || null,
     analysis: ai?.analysis || null,
@@ -623,9 +735,18 @@ async function buildRCA(d) {
     whyChain: ai?.whyChain || (base.causalChain || []).map((c) => c.cause || c.evidence).filter(Boolean),
     investigationSteps: ai?.investigationSteps || [],
     preventiveActions: ai?.preventiveActions || [],
-    confidence: ai?.confidence || (evidenceBundle.logLines.length ? "medium" : "low"),
+    confidence: conf.level,
+    confidenceScore: conf.score,
+    confidenceParts: conf.parts,
+    hypotheses,
+    evidenceItems: items.map(({ id, kind, text }) => ({ id, kind, text })),
+    changes: extras.changes || [],
+    impactFacts: { tier: facts.tier || null, dataClass: facts.dataClass || null, business: facts.business || null },
+    claims: aiRaw ? { checked: checked.claims?.checked || 0, verified: checked.claims?.verified || 0, removed: (checked.claims?.unverified || []).slice(0, 6), rootCauseRejected: !!checked.rootCauseUnsupported } : null,
+    pastMatch,
     aiAnalysed: !!ai,
-    aiUnavailableReason: ai ? null : (llmEnabled() ? "AI analysis timed out or returned no result — deterministic RCA shown" : "No LLM provider configured — deterministic RCA shown"),
+    aiUnavailableReason: ai ? null : aiRaw && checked.rootCauseUnsupported ? "The AI's root cause cited evidence that was not read, so it was set aside — the evidence-tested cause is shown"
+      : (llmEnabled() ? `AI analysis timed out (${Math.round(aiTimeout / 1000)} s, retried) or returned no usable result — evidence-tested RCA shown` : "No LLM provider configured — evidence-tested RCA shown"),
     evidence: d.evidence || [],
     logLines: evidenceBundle.logLines,
     events: evidenceBundle.events,
@@ -1692,6 +1813,26 @@ export async function getIncidentSession(sessionId) {
 }
 
 /** RCA document for a session, for download/attachment. */
+/** Was the RCA right? Recorded on the session; feeds the RCA accuracy figure. */
+export async function recordRcaFeedback(sessionId, { correct, actualCause = null, by = "operator" } = {}) {
+  await hydrate();
+  const session = _sessions.get(sessionId);
+  if (!session) throw Object.assign(new Error(`Incident session ${sessionId} not found`), { status: 404 });
+  session.rcaFeedback = { correct: !!correct, actualCause: actualCause ? String(actualCause).slice(0, 400) : null, by, at: nowIso() };
+  await persist(session);
+  try { await logAuditEvent({ type: "rca_feedback", severity: "info", title: `RCA ${correct ? "confirmed" : "marked wrong"}: ${session.title}`, details: { sessionId, actualCause }, username: by, source: "incident-orchestrator" }); } catch { /* audit optional */ }
+  return session.rcaFeedback;
+}
+
+/** Share of RCAs confirmed right by the people who resolved the incidents. */
+export async function rcaAccuracy({ days = 30 } = {}) {
+  await hydrate();
+  const since = Date.now() - days * 86400000;
+  const rated = [..._sessions.values()].filter((s) => s.rcaFeedback && Date.parse(s.rcaFeedback.at) >= since);
+  const right = rated.filter((s) => s.rcaFeedback.correct).length;
+  return { rated: rated.length, right, accuracy: rated.length ? Math.round((right / rated.length) * 1000) / 10 : null, days };
+}
+
 export async function getSessionRCA(sessionId) {
   const s = await getIncidentSession(sessionId);
   return s ? renderRCADocument(s) : null;
