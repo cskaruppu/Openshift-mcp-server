@@ -99,3 +99,26 @@ describe("GitOps follow-up", () => {
     assert.match(GO.patchManifest(k, { action: "rollout_undo" }, { target: "cart", before: { image: "quay.io/shop/cart:v2.8.1" }, after: { image: "quay.io/shop/cart:v2.8.0" } }), /newTag: v2.8.0/);
   });
 });
+
+describe("auto-remediation: single approver", () => {
+  beforeEach(() => { AR._resetAutoRemediation(); const m = new Map(); AR.configureAutoRemediation({ store: { get: async (k) => m.get(k), set: async (k, v) => m.set(k, v) } }); });
+  it("is off by default: one person cannot apply a change", async () => {
+    delete process.env.AUTO_REMEDIATION_SINGLE_APPROVER;
+    assert.equal(AR.singleApprover(), false);
+    const p = await AR.getPolicy();
+    await assert.rejects(AR.applyNow({ ...p, mode: "on" }, { by: "rahul" }), /second person/);
+  });
+  it("lets one admin switch On and Off at once when AUTO_REMEDIATION_SINGLE_APPROVER=true", async () => {
+    process.env.AUTO_REMEDIATION_SINGLE_APPROVER = "true";
+    try {
+      const p = await AR.getPolicy();
+      const r = await AR.applyNow({ ...p, mode: "on" }, { by: "rahul", note: "turn on" });
+      assert.equal(r.applied, true);
+      assert.equal((await AR.getPolicy()).mode, "on");
+      const off = await AR.applyNow({ ...(await AR.getPolicy()), mode: "off" }, { by: "rahul" });
+      assert.equal((await AR.getPolicy()).mode, "off");
+      assert.equal(off.version, p.version + 2);
+      assert.equal((await AR.getState()).versions[0].selfApproved, true);
+    } finally { delete process.env.AUTO_REMEDIATION_SINGLE_APPROVER; }
+  });
+});

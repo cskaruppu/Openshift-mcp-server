@@ -56,19 +56,20 @@ export default function AutoRemediation() {
   if (!d) return <div className="intel-section"><div className="vgf-empty">Reading the auto-remediation policy…</div></div>;
   const P = d.policy, st = d.stats || {}, you = d.you || {};
   const pending = (d.proposals || []).filter((p) => p.status === "pending");
+  const single = !!d.singleApprover;
 
   const propose = async (policy, why) => {
     setBusy(true);
     try {
       const r = await call(`${BASE}/propose`, { method: "POST", body: { policy, note: why } });
-      showToast(r.pr ? `Proposed — a second person must approve. Git PR #${r.pr.number} opened.` : "Proposed — a second person must approve it", "ok");
+      showToast(r.applied ? `Saved — policy is now v${r.version}` : r.pr ? `Proposed — a second person must approve. Git PR #${r.pr.number} opened.` : "Proposed — a second person must approve it", "ok");
       setYaml(null); setNote(""); load();
     } catch (e) { showToast(e.message, "err"); }
     setBusy(false);
   };
   const proposeYaml = async () => {
     setBusy(true);
-    try { await call(`${BASE}/propose`, { method: "POST", body: { yaml, note: note || "Edited as YAML" } }); showToast("Proposed — a second person must approve it", "ok"); setYaml(null); setNote(""); load(); }
+    try { const r = await call(`${BASE}/propose`, { method: "POST", body: { yaml, note: note || "Edited as YAML" } }); showToast(r.applied ? `Saved — policy is now v${r.version}` : "Proposed — a second person must approve it", "ok"); setYaml(null); setNote(""); load(); }
     catch (e) { showToast(e.message, "err"); }
     setBusy(false);
   };
@@ -94,7 +95,7 @@ export default function AutoRemediation() {
       <div className="arx-head">
         <div>
           <div className="aq-title">Auto-remediation policy <span className="kg-tag b">v{P.version}</span></div>
-          <div className="kg-note">Which incident fixes may run without a person, where, and when. Every change is proposed and approved by a second person, versioned and exported as YAML{d.policyRepo ? ` (and opened as a pull request on ${d.policyRepo})` : ""}.</div>
+          <div className="kg-note">Which incident fixes may run without a person, where, and when. {single ? "Admins change it directly (single approver)" : "Every change is proposed and approved by a second person"}; every change is versioned and exported as YAML{d.policyRepo && !single ? ` (and opened as a pull request on ${d.policyRepo})` : ""}.</div>
         </div>
         <div className="kg-form">
           <a className="vc-btn ghost sm" href={`${BASE}/policy.yaml`} download>Export YAML</a>
@@ -109,7 +110,7 @@ export default function AutoRemediation() {
             <button key={m} role="radio" aria-checked={P.mode === m} className={P.mode === m ? `on ${m}` : ""} disabled={!you.canManage || busy} onClick={() => setMode(m)}>{m === "on" ? "On" : m === "off" ? "Off" : "Shadow"}</button>
           ))}
         </div>
-        <div className="arx-mode-t"><b>{P.mode === "on" ? "On" : P.mode === "off" ? "Off" : "Shadow"}</b> — {MODE_HELP[P.mode]}{you.canManage ? " Changing it creates a proposal." : ""}</div>
+        <div className="arx-mode-t"><b>{P.mode === "on" ? "On" : P.mode === "off" ? "Off" : "Shadow"}</b> — {MODE_HELP[P.mode]}{you.canManage ? (single ? " Changing it takes effect at once." : " Changing it creates a proposal that a second admin approves.") : ""}</div>
       </div>
 
       <div className="ua-kpis arx-kpis">
@@ -130,7 +131,7 @@ export default function AutoRemediation() {
                 <div><b>{p.note || "Policy change"}</b><div className="gr-muted">{p.by} · {ago(p.at)} · from v{p.baseVersion}{p.pr ? <> · <a href={p.pr.url} target="_blank" rel="noreferrer">Git PR #{p.pr.number}</a></> : null}</div></div>
                 <div className="kg-form">
                   <button className="vc-btn ghost sm" onClick={() => setOpenDiff(openDiff === p.id ? null : p.id)}>{openDiff === p.id ? "Hide change" : "Show change"}</button>
-                  {you.canManage && <button className="vc-btn primary sm" disabled={p.by === you.name} title={p.by === you.name ? "You proposed it — a different person must approve" : ""} onClick={() => decide(p.id, true)}>Approve</button>}
+                  {you.canManage && <button className="vc-btn primary sm" disabled={p.by === you.name && !single} title={p.by === you.name && !single ? "You proposed it — a different person must approve" : ""} onClick={() => decide(p.id, true)}>Approve</button>}
                   {you.canManage && <button className="vc-btn ghost sm" onClick={() => decide(p.id, false)}>Reject</button>}
                 </div>
               </div>
@@ -142,11 +143,11 @@ export default function AutoRemediation() {
 
       {yaml != null && (
         <div className="vc-card">
-          <div className="vgf-label">Policy as code — saved as a proposal; a second person approves it</div>
+          <div className="vgf-label">Policy as code — {single ? "saved as a new version at once" : "saved as a proposal; a second person approves it"}</div>
           <textarea className="arx-yaml" value={yaml} onChange={(e) => setYaml(e.target.value)} spellCheck={false} aria-label="Policy YAML" />
           <div className="kg-form" style={{ marginTop: 8 }}>
             <input className="aq-in" placeholder="What changes and why" value={note} onChange={(e) => setNote(e.target.value)} aria-label="Change note" style={{ flex: 1 }} />
-            <button className="vc-btn primary sm" disabled={busy} onClick={proposeYaml}>Propose</button>
+            <button className="vc-btn primary sm" disabled={busy} onClick={proposeYaml}>{single ? "Save" : "Propose"}</button>
             <button className="vc-btn ghost sm" onClick={() => setYaml(null)}>Cancel</button>
           </div>
         </div>
@@ -164,7 +165,7 @@ export default function AutoRemediation() {
                   <td className="gr-muted">{Object.entries(cfg.limits || {}).map(([k, v]) => `${k} ${v}`).join(" · ") || "—"}</td>
                   <td>
                     <div className="arx-ladder">{["shadow", "suggest", "auto"].map((l) => (
-                      <button key={l} className={(cfg.trust === l ? "on " : "") + l} disabled={!you.canManage || busy || !cfg.enabled} onClick={() => cfg.trust !== l && setTrust(id, l)} title={`Propose ${TRUST_LABEL[l]}`}>{TRUST_LABEL[l]}</button>
+                      <button key={l} className={(cfg.trust === l ? "on " : "") + l} disabled={!you.canManage || busy || !cfg.enabled} onClick={() => cfg.trust !== l && setTrust(id, l)} title={`${single ? "Set" : "Propose"} ${TRUST_LABEL[l]}`}>{TRUST_LABEL[l]}</button>
                     ))}</div>
                     {t.readyToPromote && <div className="arx-promo">{t.streak} verified in a row — ready for {TRUST_LABEL[t.next]}</div>}
                   </td>
@@ -228,7 +229,7 @@ export default function AutoRemediation() {
         </div>
         <div className="vc-card">
           <div className="vgf-label">Versions</div>
-          <ul className="arx-vers">{(d.versions || []).map((v) => <li key={v.version}><b>v{v.version}</b><span>{v.note || "—"}</span><small>{v.by}{v.approvedBy ? ` · approved by ${v.approvedBy}` : ""} · {ago(v.at)}</small></li>)}</ul>
+          <ul className="arx-vers">{(d.versions || []).map((v) => <li key={v.version}><b>v{v.version}</b><span>{v.note || "—"}</span><small>{v.by}{v.selfApproved ? " · single approver" : v.approvedBy ? ` · approved by ${v.approvedBy}` : ""} · {ago(v.at)}</small></li>)}</ul>
         </div>
       </div>
     </div>

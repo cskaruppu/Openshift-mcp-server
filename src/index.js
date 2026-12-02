@@ -5082,7 +5082,7 @@ async function startSSE() {
             policy: st.policy, fixTypes: AR.FIX_TYPES, trust: AR.trustStatus(st.policy, st.outcomes),
             stats: await AR.stats(), versions: st.versions.slice(0, 15).map(({ policy, ...v }) => v),
             proposals: st.proposals.slice(0, 15), recent: st.actions.slice(0, 30), outcomes: st.outcomes.slice(0, 30),
-            gitConfigured: git.some((g) => g.configured), policyRepo: process.env.AUTO_REMEDIATION_POLICY_REPO || null,
+            gitConfigured: git.some((g) => g.configured), policyRepo: process.env.AUTO_REMEDIATION_POLICY_REPO || null, singleApprover: AR.singleApprover(),
             you: { name: who, canManage, canPause: checkPermission(req, "write") },
           });
         }
@@ -5101,6 +5101,12 @@ async function startSSE() {
         if (req.method === "POST" && url.pathname === "/api/intelligence/auto-remediation/propose") {
           const b = await readJsonBody(req).catch(() => ({}));
           const policy = b.yaml ? AR.fromYaml(b.yaml) : b.policy;
+          // Single-approver mode applies the change at once; it is still a new, audited version.
+          if (AR.singleApprover()) {
+            const r = await AR.applyNow(policy, { by: who, note: b.note || "" });
+            logAuditTrailEvent({ type: "action_taken", severity: "info", title: `Auto-remediation policy changed → v${r.version} (single approver)`, details: { note: r.note, mode: policy?.mode }, username: who, source: "auto-remediation" }).catch(() => {});
+            return sendJson(res, 200, r);
+          }
           const prop = await AR.propose(policy, { by: who, note: b.note || "" });
           // Optional: the same change as a Git pull request on the policy repository.
           const repoUrl = process.env.AUTO_REMEDIATION_POLICY_REPO;

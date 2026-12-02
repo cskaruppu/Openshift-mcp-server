@@ -231,7 +231,14 @@ export function diffPolicies(a, b) {
   return out.filter((l) => l.line !== undefined);
 }
 
-/** Propose a change; a different person approves it. */
+/**
+ * AUTO_REMEDIATION_SINGLE_APPROVER=true lets one admin change the policy
+ * straight away (each change is still a new, audited version). Default: a
+ * second person approves.
+ */
+export const singleApprover = (env = process.env) => /^(1|true|yes|on)$/i.test(String(env.AUTO_REMEDIATION_SINGLE_APPROVER || ""));
+
+/** Propose a change; a different person approves it (unless single-approver mode). */
 export async function propose(newPolicy, { by, note = "" }) {
   validatePolicy(newPolicy);
   const st = await state();
@@ -243,17 +250,17 @@ export async function propose(newPolicy, { by, note = "" }) {
   return prop;
 }
 
-export async function decide(proposalId, { by, approve, reason = "" }) {
+export async function decide(proposalId, { by, approve, reason = "", single = singleApprover() }) {
   const st = await state();
   const p = st.proposals.find((x) => x.id === proposalId);
   if (!p) throw Object.assign(new Error("Proposal not found"), { status: 404 });
   if (p.status !== "pending") throw Object.assign(new Error(`Proposal is ${p.status}`), { status: 409 });
-  if (approve && by === p.by) throw Object.assign(new Error("The person who proposed a policy change cannot approve it"), { status: 403 });
+  if (approve && by === p.by && !single) throw Object.assign(new Error("The person who proposed a policy change cannot approve it"), { status: 403 });
   if (!approve) { Object.assign(p, { status: "rejected", decidedBy: by, decidedAt: new Date().toISOString(), reason }); await save(); return p; }
   if (p.baseVersion !== st.policy.version) throw Object.assign(new Error("The policy changed since this was proposed — propose again"), { status: 409 });
   const version = st.policy.version + 1;
   st.policy = { ...p.policy, version };
-  st.versions.unshift({ version, policy: st.policy, by: p.by, approvedBy: by, at: new Date().toISOString(), note: p.note });
+  st.versions.unshift({ version, policy: st.policy, by: p.by, approvedBy: by, selfApproved: by === p.by, at: new Date().toISOString(), note: p.note });
   st.versions = st.versions.slice(0, 100);
   Object.assign(p, { status: "approved", decidedBy: by, decidedAt: new Date().toISOString(), version });
   await save();
@@ -261,6 +268,13 @@ export async function decide(proposalId, { by, approve, reason = "" }) {
 }
 
 /** Kill switch: immediate, no approval (turning it back on is a normal proposal). */
+/** Single-approver mode: propose and apply in one step. */
+export async function applyNow(newPolicy, { by, note = "" }) {
+  if (!singleApprover()) throw Object.assign(new Error("A second person must approve policy changes (set AUTO_REMEDIATION_SINGLE_APPROVER=true to allow one admin)"), { status: 403 });
+  const prop = await propose(newPolicy, { by, note });
+  return { ...(await decide(prop.id, { by, approve: true, single: true })), diff: prop.diff, applied: true };
+}
+
 export async function pause({ by, reason = "Paused" }) {
   const st = await state();
   const version = st.policy.version + 1;

@@ -38,6 +38,16 @@ This builds on the incident orchestrator (AI Intelligence → approval inbox). D
 
 **Changes need two people.** Every change is a proposal, and the person who proposed it cannot approve it. Every version is kept. Export with `GET /api/intelligence/auto-remediation/policy.yaml`. Set `AUTO_REMEDIATION_POLICY_REPO` (plus `GITHUB_TOKEN` or `GITLAB_TOKEN`) and each proposal is also opened as a pull request. The default path is `policies/auto-remediation.yaml`; change it with `AUTO_REMEDIATION_POLICY_PATH`.
 
+**Single approver (optional).** To let one admin switch Off / Shadow / On (and change anything else in the policy) at once without a second approver, set this on the hub:
+
+```bash
+oc -n openshift-mcp set env deploy/agentic-ai-control-plane AUTO_REMEDIATION_SINGLE_APPROVER=true
+# back to two people:
+oc -n openshift-mcp set env deploy/agentic-ai-control-plane AUTO_REMEDIATION_SINGLE_APPROVER-
+```
+
+Each change is still a new version in the history (marked "single approver") and in the audit trail.
+
 **Kill switch.** "Stop all automatic fixes" sets the mode to Off immediately. It needs the operator role, not a second approver.
 
 **SLO check (optional).** Add `slo: { <namespace>: { errorRateQuery: "<PromQL>", objectivePct: 99.9 } }` to the policy. A burning error budget holds the fix, and the error rate is checked again after the fix.
