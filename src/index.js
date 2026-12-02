@@ -489,12 +489,13 @@ function aiEvalStatus(id) {
 }
 const _quality = { running: null, progress: {} };
 /** Run every cluster (hub). Results become one record per cluster in the history. */
-function qualityFleetRun({ by = "schedule" } = {}) {
+function qualityFleetRun({ by = "schedule", only = null } = {}) {
   if (_quality.running) return _quality.running;
   _quality.running = (async () => {
     const Q = await import("./services/ai-quality.js");
     const out = [];
     for (const c of graphClusters()) {
+      if (only && !sameCluster(c.name, only)) continue; // "Run now" runs the chosen cluster
       _quality.progress[c.name] = { status: "starting" };
       try {
         const custom = await Q.customQuestions(c.name);
@@ -3628,7 +3629,12 @@ async function startSSE() {
 
     // Knowledge Base
     if (url.pathname === "/api/intelligence/kb" && req.method === "GET") {
-      return sendJson(res, 200, { entries: kbGetAll(50), stats: kbGetStats() });
+      // Shared know-how: this cluster's entries first, others marked "learned on …".
+      const kc = requestedCluster(url);
+      const { learnedOn } = await import("./services/knowledge-base.js");
+      const entries = kbGetAll(50).map((e) => { const lo = learnedOn(e); return { ...e, learnedOn: lo, here: !lo || sameCluster(lo, kc) }; })
+        .sort((a, b) => Number(b.here) - Number(a.here));
+      return sendJson(res, 200, { entries, stats: kbGetStats(), cluster: kc });
     }
     if (url.pathname === "/api/intelligence/kb/search" && req.method === "POST") {
       const body = await readJsonBody(req);
@@ -3637,7 +3643,7 @@ async function startSSE() {
     }
     if (url.pathname === "/api/intelligence/kb/record" && req.method === "POST") {
       const body = await readJsonBody(req);
-      const entry = await recordResolution(body);
+      const entry = await recordResolution({ ...body, cluster: requestedCluster(url) });
       return sendJson(res, 201, { entry });
     }
     if (url.pathname === "/api/intelligence/kb/rate" && req.method === "POST") {
@@ -5169,21 +5175,21 @@ async function startSSE() {
           let git = [];
           try { git = (await import("./services/remediation/git-providers.js")).gitStatus(); } catch { /* none */ }
           return sendJson(res, 200, {
-            policy: st.policy, fixTypes: AR.FIX_TYPES, trust: AR.trustStatus(st.policy, st.outcomes),
-            stats: await AR.stats({ cluster: arCluster === "all" ? null : arCluster }), versions: st.versions.slice(0, 15).map(({ policy, ...v }) => v),
-            proposals: st.proposals.slice(0, 15), recent: st.actions.filter(mine).slice(0, 30), outcomes: st.outcomes.filter(mine).slice(0, 30), cluster: arCluster,
+            policy: await AR.getPolicy(arCluster), inherited: await AR.inherits(arCluster), fixTypes: AR.FIX_TYPES, trust: AR.trustStatus(await AR.getPolicy(arCluster), st.outcomes.filter(mine)),
+            stats: await AR.stats({ cluster: arCluster === "all" ? null : arCluster }), versions: st.versions.filter((v) => !v.cluster || sameCluster(v.cluster, arCluster)).slice(0, 15).map(({ policy, ...v }) => v),
+            proposals: st.proposals.filter((p) => !p.cluster || sameCluster(p.cluster, arCluster)).slice(0, 15), recent: st.actions.filter(mine).slice(0, 30), outcomes: st.outcomes.filter(mine).slice(0, 30), cluster: arCluster,
             gitConfigured: git.some((g) => g.configured), policyRepo: process.env.AUTO_REMEDIATION_POLICY_REPO || null, singleApprover: AR.singleApprover(),
             you: { name: who, canManage, canPause: checkPermission(req, "write") },
           });
         }
         if (req.method === "GET" && url.pathname === "/api/intelligence/auto-remediation/policy.yaml") {
           res.writeHead(200, { "Content-Type": "text/yaml; charset=utf-8", "Content-Disposition": "attachment; filename=auto-remediation.yaml" });
-          return res.end(AR.toYaml(await AR.getPolicy()));
+          return res.end(AR.toYaml(await AR.getPolicy(requestedCluster(url))));
         }
         if (req.method === "POST" && url.pathname === "/api/intelligence/auto-remediation/pause") {
           if (!checkPermission(req, "write")) return sendJson(res, 403, { error: "Operators only" });
           const b = await readJsonBody(req).catch(() => ({}));
-          const p = await AR.pause({ by: who, reason: String(b.reason || "Paused from the console").slice(0, 200) });
+          const p = await AR.pause({ by: who, reason: String(b.reason || "Paused from the console").slice(0, 200), cluster: requestedCluster(url) });
           logAuditTrailEvent({ type: "action_taken", severity: "warning", title: "Auto-remediation paused (kill switch)", details: { version: p.version }, username: who, source: "auto-remediation" }).catch(() => {});
           return sendJson(res, 200, { policy: p });
         }
@@ -5193,11 +5199,11 @@ async function startSSE() {
           const policy = b.yaml ? AR.fromYaml(b.yaml) : b.policy;
           // Single-approver mode applies the change at once; it is still a new, audited version.
           if (AR.singleApprover()) {
-            const r = await AR.applyNow(policy, { by: who, note: b.note || "" });
+            const r = await AR.applyNow(policy, { by: who, note: b.note || "", cluster: requestedCluster(url) });
             logAuditTrailEvent({ type: "action_taken", severity: "info", title: `Auto-remediation policy changed → v${r.version} (single approver)`, details: { note: r.note, mode: policy?.mode }, username: who, source: "auto-remediation" }).catch(() => {});
             return sendJson(res, 200, r);
           }
-          const prop = await AR.propose(policy, { by: who, note: b.note || "" });
+          const prop = await AR.propose(policy, { by: who, note: b.note || "", cluster: requestedCluster(url) });
           // Optional: the same change as a Git pull request on the policy repository.
           const repoUrl = process.env.AUTO_REMEDIATION_POLICY_REPO;
           if (repoUrl) {
@@ -5205,7 +5211,8 @@ async function startSSE() {
               const git = await import("./services/remediation/git-providers.js");
               const repo = git.parseRepoUrl(repoUrl);
               if (repo?.configured) {
-                const path = process.env.AUTO_REMEDIATION_POLICY_PATH || "policies/auto-remediation.yaml";
+                const base0 = process.env.AUTO_REMEDIATION_POLICY_PATH || "policies/auto-remediation.yaml";
+                const path = prop.cluster === "local" ? base0 : base0.replace(/(\.ya?ml)?$/, `-${prop.cluster}$1`);
                 const base = await git.defaultBranch(repo);
                 const cur = await git.getFile(repo, base, path);
                 const pr = await git.openChange(repo, { base, branch: `policy/${prop.id}`, title: `Auto-remediation policy change (${prop.id})`, body: `${prop.note || "Policy change"}\n\nProposed by ${who} in TCS Agentic AI. Approve it in AI Intelligence → Automation → Auto-remediation (a different person must approve).`, files: [{ path, content: AR.toYaml(policy), sha: cur?.sha }], labels: ["auto-remediation-policy"] });
@@ -5271,7 +5278,12 @@ async function startSSE() {
     if (url.pathname === "/api/intelligence/correlations" && req.method === "GET") {
       const force = url.searchParams.get("force") === "true";
       const result = await runCorrelation({ force });
-      return sendJson(res, 200, result);
+      // AI Intelligence is one cluster's section: only matches that include it.
+      const cc = requestedCluster(url);
+      const correlations = (result.correlations || []).filter((c) => (c.clusters || []).some((x) => sameCluster(x, cc)))
+        .map((c) => ({ ...c, otherClusters: (c.clusters || []).filter((x) => !sameCluster(x, cc)) }));
+      return sendJson(res, 200, { ...result, correlations, correlationCount: correlations.length,
+        criticalCount: correlations.filter((c) => c.severity === "critical").length, warningCount: correlations.filter((c) => c.severity === "warning").length, cluster: cc });
     }
 
     if (url.pathname === "/api/intelligence/correlations/investigate" && req.method === "POST") {
@@ -8933,7 +8945,12 @@ spec:
       try {
         const limit = Math.min(parseInt(url.searchParams.get("limit"), 10) || 20, 100);
         const sinceDays = Math.min(parseInt(url.searchParams.get("sinceDays"), 10) || 90, 365);
-        const playbook = await getTeamPlaybook({ limit, sinceDays });
+        const pc = requestedCluster(url);
+        const playbook = (await getTeamPlaybook({ limit, sinceDays })).map((p) => {
+          const cl = (p.clusters || []).filter(Boolean);
+          const here = !cl.length || cl.some((c) => sameCluster(c, pc));
+          return { ...p, here, learnedOn: here ? null : cl.filter((c) => !sameCluster(c, pc)) };
+        }).sort((a, b) => Number(b.here) - Number(a.here));
         const stats = await getIncidentStats({ sinceDays });
         return sendJson(res, 200, { playbook, stats, sinceDays });
       } catch (e) {
@@ -10440,17 +10457,18 @@ spec:
       const isAdmin = checkPermission(req, "manage") || getAuthMode() === "none";
       try {
         if (req.method === "GET" && url.pathname === "/api/ai-quality") {
-          const runs = await Q.runs();
+          const qc = requestedCluster(url);
+          const runs = (await Q.runs()).filter((r) => sameCluster(r.cluster, qc));
           const latest = {};
           for (const r of runs) if (!latest[r.cluster]) latest[r.cluster] = r;
-          const fb = await Q.feedback();
+          const fb = (await Q.feedback()).filter((f) => !f.cluster || sameCluster(f.cluster, qc));
           const { deepTier } = await import("./services/llm.js");
           const deep = deepTier();
           return sendJson(res, 200, {
             latest: Object.values(latest),
             trend: runs.slice(0, 60).map((r) => ({ cluster: r.cluster, at: r.at, accuracy: r.summary?.accuracy, madeUp: r.summary?.madeUpReachingUsers })).reverse(),
             feedback: { new: fb.filter((f) => f.status === "new").length, accepted: fb.filter((f) => f.status === "accepted").length, items: fb.filter((f) => f.status !== "dismissed").slice(0, 50) },
-            running: !!_quality.running, progress: _quality.progress, lastAt: _quality.lastAt || null,
+            running: !!_quality.running, progress: Object.fromEntries(Object.entries(_quality.progress).filter(([c]) => sameCluster(c, qc))), lastAt: _quality.lastAt || null,
             settings: { nightly: String(process.env.AI_QUALITY_NIGHTLY || "on").toLowerCase() !== "off", hour: Number(process.env.AI_QUALITY_HOUR ?? 1), deepModel: deep ? (deep.azureDeployment || deep.model || deep.provider) : null, grounding: (await import("./services/answer-grounding.js")).groundingMode(), maxQuestions: Number(process.env.AI_QUALITY_MAX_QUESTIONS) || 150 },
             you: { isAdmin },
           });
@@ -10458,7 +10476,7 @@ spec:
         if (!isAdmin) return sendJson(res, 403, { error: "Admins only" });
         if (req.method === "POST" && url.pathname === "/api/ai-quality/run") {
           if (enforceRateLimit(req, res, { burst: 2, refillPerSec: 0.01 })) return;
-          qualityFleetRun({ by: req.user?.name || "admin" }).catch(() => {});
+          qualityFleetRun({ by: req.user?.name || "admin", only: requestedCluster(url) }).catch(() => {});
           return sendJson(res, 202, { started: true });
         }
         const fm = url.pathname.match(/^\/api\/ai-quality\/feedback\/([a-z0-9-]{3,40})$/);

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { showToast } from "../../store/toastStore";
+import { clusterUrl } from "../../api/client";
 
 // AI Intelligence → AI accuracy: golden questions whose answers are worked out
 // from the live clusters, asked through the real AI Chat every night, scored.
@@ -14,24 +15,17 @@ async function call(path, { method = "GET", body } = {}) {
 const ago = (iso) => { if (!iso) return "never"; const m = Math.round((Date.now() - Date.parse(iso)) / 60000); return m < 60 ? `${m} min ago` : m < 2880 ? `${Math.round(m / 60)} h ago` : `${Math.round(m / 1440)} d ago`; };
 const pct = (x) => (x == null ? "—" : `${x}%`);
 
-export default function AiQuality() {
+export default function AiQuality({ cluster = "local" }) {
   const [d, setD] = useState(null);
   const [err, setErr] = useState(null);
   const [busy, setBusy] = useState(false);
-  const [cluster, setCluster] = useState(null);
   const [expect, setExpect] = useState({});
-  const load = () => call("/api/ai-quality").then((j) => { setD(j); setErr(null); }).catch((e) => setErr(e.message));
-  useEffect(() => { load(); const t = setInterval(load, 20_000); return () => clearInterval(t); }, []);
-  const run = async () => { setBusy(true); try { await call("/api/ai-quality/run", { method: "POST" }); showToast("Accuracy run started on every cluster", "ok"); load(); } catch (e) { showToast(e.message, "err"); } setBusy(false); };
+  const load = () => call(clusterUrl("/api/ai-quality", cluster)).then((j) => { setD(j); setErr(null); }).catch((e) => setErr(e.message));
+  useEffect(() => { load(); const t = setInterval(load, 20_000); return () => clearInterval(t); }, [cluster]);
+  const run = async () => { setBusy(true); try { await call(clusterUrl("/api/ai-quality/run", cluster), { method: "POST" }); showToast("Accuracy run started for this cluster", "ok"); load(); } catch (e) { showToast(e.message, "err"); } setBusy(false); };
   const review = async (id, action) => { try { await call(`/api/ai-quality/feedback/${id}`, { method: "POST", body: { action, expect: expect[id] || "" } }); showToast(action === "accept" ? "Added to the golden questions" : "Dismissed", "ok"); load(); } catch (e) { showToast(e.message, "err"); } };
 
-  const cur = useMemo(() => (d?.latest || []).find((r) => r.cluster === cluster) || d?.latest?.[0] || null, [d, cluster]);
-  const fleet = useMemo(() => {
-    const L = d?.latest || [];
-    if (!L.length) return null;
-    const tot = L.reduce((s, r) => s + (r.summary?.total || 0), 0), cor = L.reduce((s, r) => s + (r.summary?.correct || 0), 0);
-    return { accuracy: tot ? Math.round((cor / tot) * 1000) / 10 : null, total: tot, correct: cor };
-  }, [d]);
+  const cur = useMemo(() => d?.latest?.[0] || null, [d]);
   if (err) return <div className="intel-section"><div className="vgf-empty">AI accuracy not available: {err}</div></div>;
   if (!d) return <div className="intel-section"><div className="vgf-empty">Reading AI accuracy…</div></div>;
   const s = cur?.summary;
@@ -45,14 +39,13 @@ export default function AiQuality() {
           <div className="kg-note">Golden questions with answers worked out from the live cluster, asked through the real AI Chat {d.settings.nightly ? `every night at ${d.settings.hour}:00` : "on demand"}. Every 👎 in AI Chat comes here for review.</div>
         </div>
         <div className="kg-form">
-          {(d.latest || []).length > 1 && <select aria-label="Cluster" value={cur?.cluster || ""} onChange={(e) => setCluster(e.target.value)}>{d.latest.map((r) => <option key={r.cluster} value={r.cluster}>{r.cluster}</option>)}</select>}
           {d.you?.isAdmin && <button className="vc-btn primary" disabled={busy || d.running} onClick={run}>{d.running ? "Running…" : "Run now"}</button>}
         </div>
       </div>
       {d.running && <div className="kg-note">Running: {Object.entries(d.progress || {}).map(([c, p]) => `${c} ${p.status === "running" ? `${p.done}/${p.total}` : p.status}${p.error ? ` (${p.error})` : ""}`).join(" · ")}</div>}
       {!cur ? <div className="vgf-empty">No run yet. {d.you?.isAdmin ? "Click Run now to measure today's accuracy (each cluster's agent needs the latest image)." : ""}</div> : <>
         <div className="ua-kpis aq-kpis">
-          <div className={"ua-kpi" + (s.accuracy >= 90 ? " ok" : s.accuracy >= 75 ? " warn" : " crit")}><b>{pct(s.accuracy)}</b><span>correct answers · {s.correct} of {s.total}{fleet && d.latest.length > 1 ? ` · fleet ${pct(fleet.accuracy)}` : ""}</span></div>
+          <div className={"ua-kpi" + (s.accuracy >= 90 ? " ok" : s.accuracy >= 75 ? " warn" : " crit")}><b>{pct(s.accuracy)}</b><span>correct answers · {s.correct} of {s.total}</span></div>
           <div className={"ua-kpi" + (s.madeUpReachingUsers > 2 ? " warn" : " ok")}><b>{pct(s.madeUpReachingUsers)}</b><span>answers with unsupported statements · {s.caughtByChecker} caught by the checker</span></div>
           <div className={"ua-kpi" + (s.honesty && s.honesty.ok < s.honesty.total ? " warn" : " ok")}><b>{s.honesty ? `${s.honesty.ok} / ${s.honesty.total}` : "—"}</b><span>said “couldn't find” for things that don't exist</span></div>
           <div className="ua-kpi"><b>{s.medianMs != null ? `${(s.medianMs / 1000).toFixed(1)} s` : "—"}</b><span>median answer time</span></div>

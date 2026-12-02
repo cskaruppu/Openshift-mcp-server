@@ -108,7 +108,10 @@ export async function recordResolution({
   resolution,
   commands,
   tags,
+  cluster = null,
 }) {
+  // Where it was learned travels as a tag ("learned-on:<cluster>").
+  if (cluster) tags = [...new Set([...(tags || []), `learned-on:${String(cluster).toLowerCase()}`])];
   const entry = {
     type: type || "unknown",
     resource_pattern: resourcePattern || "*",
@@ -252,3 +255,6 @@ export function getStats() {
 export function getAllEntries(limit = 50) {
   return _memKB.slice(0, limit);
 }
+
+/** The cluster an entry was learned on (null for older, shared entries). */
+export const learnedOn = (e) => (e?.tags || []).find((t) => String(t).startsWith("learned-on:"))?.slice(11) || null;

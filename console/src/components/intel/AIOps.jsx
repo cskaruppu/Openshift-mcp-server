@@ -24,7 +24,7 @@ export const OPS_SUBS = {
     { key: "register", label: "Incident register", tab: "incidents" },
     { key: "signals", label: "Alerts & AI insights", tab: "insights" },
     { key: "changes", label: "Cluster changes", tab: "timeline" },
-    { key: "cross", label: "Cross-cluster", tab: "correlation" },
+    { key: "cross", label: "Seen on other clusters", tab: "correlation" },
     { key: "history", label: "Fix history", tab: "autodetect", sub: "history" },
     { key: "autofixed", label: "Auto-fixed", tab: "autofixed" },
   ],
@@ -123,7 +123,7 @@ export function RegisterCleanup({ cluster, open, shown, canAdmin, onDone }) {
   const [openPanel, setOpenPanel] = useState(false);
   const [days, setDays] = useState(7);
   const [dup, setDup] = useState(true);
-  const [all, setAll] = useState(false);
+  const all = false; // AI Intelligence is one cluster's section
   const [pv, setPv] = useState(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState(null);
@@ -162,7 +162,6 @@ export function RegisterCleanup({ cluster, open, shown, canAdmin, onDone }) {
               <select value={days} onChange={(e) => { const d = Number(e.target.value); setDays(d); preview(d); }}>{[3, 7, 14, 30, 90].map((d) => <option key={d} value={d}>{d} days</option>)}</select>
             </label>
             <label><input type="checkbox" checked={dup} onChange={(e) => { setDup(e.target.checked); preview(days, e.target.checked); }} /> and duplicates of a newer open record (the newest stays open)</label>
-            <label><input type="checkbox" checked={all} onChange={(e) => { setAll(e.target.checked); preview(days, dup, e.target.checked); }} /> every cluster</label>
           </div>
           {err && <div className="aio-err">{err}</div>}
           {busy && !pv && <div className="aio-muted">Reading the register…</div>}

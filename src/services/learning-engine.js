@@ -439,7 +439,8 @@ export async function getTeamPlaybook({ limit = 20, sinceDays = 90 } = {}) {
                 COUNT(*) FILTER (WHERE resolution_success = true) AS successful_fixes,
                 MAX(resolved_at) AS last_resolved,
                 MAX(resolution_command) AS sample_command,
-                COUNT(DISTINCT cluster_name) AS clusters_affected
+                COUNT(DISTINCT cluster_name) AS clusters_affected,
+                ARRAY_AGG(DISTINCT cluster_name) AS clusters
          FROM incident_history
          WHERE occurred_at > $1
          GROUP BY issue_signature, issue_type
@@ -474,7 +475,7 @@ export async function getTeamPlaybook({ limit = 20, sinceDays = 90 } = {}) {
   }
   return [...groups.values()]
     .filter((g) => g.resolved_count > 0)
-    .map((g) => ({ ...g, clusters_affected: g.clusters.size }))
+    .map((g) => ({ ...g, clusters_affected: g.clusters.size, clusters: [...g.clusters] }))
     .sort((a, b) => b.resolved_count - a.resolved_count || b.occurrences - a.occurrences)
     .slice(0, limit);
 }

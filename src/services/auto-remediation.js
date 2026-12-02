@@ -18,7 +18,7 @@
  * is immediate and needs no approval.
  */
 import yaml from "js-yaml";
-import { sameCluster } from "../utils/cluster-id.js";
+import { sameCluster, clusterKey } from "../utils/cluster-id.js";
 
 export const FIX_TYPES = {
   restart: { label: "Restart a stuck workload", action: "rollout_restart", risk: "low", reversible: true, about: "CrashLoopBackOff · not ready · replicas missing" },
@@ -197,7 +197,16 @@ async function state() {
 }
 async function save() { try { await _store?.set(KEY, _state); } catch { /* memory only */ } }
 
-export async function getPolicy() { return (await state()).policy; }
+/*
+ * One policy per cluster. A cluster without its own yet uses the shared
+ * starting policy (st.policy); its first change gives it its own copy.
+ */
+const slotKey = (cluster) => clusterKey(cluster || "local");
+function policyOf(st, cluster) { return st.policies?.[slotKey(cluster)] || st.policy; }
+function setPolicyOf(st, cluster, p) { st.policies = st.policies || {}; st.policies[slotKey(cluster)] = p; }
+/** True when the cluster still uses the shared starting policy. */
+export async function inherits(cluster) { const st = await state(); return !st.policies?.[slotKey(cluster)]; }
+export async function getPolicy(cluster = "local") { return policyOf(await state(), cluster); }
 export async function getState() { return state(); }
 
 /** Validate a policy object (from the editor or YAML). */
@@ -240,11 +249,12 @@ export function diffPolicies(a, b) {
 export const singleApprover = (env = process.env) => /^(1|true|yes|on)$/i.test(String(env.AUTO_REMEDIATION_SINGLE_APPROVER || ""));
 
 /** Propose a change; a different person approves it (unless single-approver mode). */
-export async function propose(newPolicy, { by, note = "" }) {
+export async function propose(newPolicy, { by, note = "", cluster = "local" }) {
   validatePolicy(newPolicy);
   const st = await state();
   const id = `pp-${Date.now().toString(36)}`;
-  const prop = { id, policy: newPolicy, by, note: String(note).slice(0, 300), at: new Date().toISOString(), status: "pending", baseVersion: st.policy.version, diff: diffPolicies(st.policy, { ...newPolicy, version: st.policy.version }) };
+  const cur = policyOf(st, cluster);
+  const prop = { id, cluster: slotKey(cluster), policy: newPolicy, by, note: String(note).slice(0, 300), at: new Date().toISOString(), status: "pending", baseVersion: cur.version, diff: diffPolicies(cur, { ...newPolicy, version: cur.version }) };
   st.proposals.unshift(prop);
   st.proposals = st.proposals.slice(0, 50);
   await save();
@@ -258,10 +268,12 @@ export async function decide(proposalId, { by, approve, reason = "", single = si
   if (p.status !== "pending") throw Object.assign(new Error(`Proposal is ${p.status}`), { status: 409 });
   if (approve && by === p.by && !single) throw Object.assign(new Error("The person who proposed a policy change cannot approve it"), { status: 403 });
   if (!approve) { Object.assign(p, { status: "rejected", decidedBy: by, decidedAt: new Date().toISOString(), reason }); await save(); return p; }
-  if (p.baseVersion !== st.policy.version) throw Object.assign(new Error("The policy changed since this was proposed — propose again"), { status: 409 });
-  const version = st.policy.version + 1;
-  st.policy = { ...p.policy, version };
-  st.versions.unshift({ version, policy: st.policy, by: p.by, approvedBy: by, selfApproved: by === p.by, at: new Date().toISOString(), note: p.note });
+  const cur = policyOf(st, p.cluster);
+  if (p.baseVersion !== cur.version) throw Object.assign(new Error("The policy changed since this was proposed — propose again"), { status: 409 });
+  const version = cur.version + 1;
+  const next = { ...p.policy, version };
+  setPolicyOf(st, p.cluster, next);
+  st.versions.unshift({ version, cluster: slotKey(p.cluster), policy: next, by: p.by, approvedBy: by, selfApproved: by === p.by, at: new Date().toISOString(), note: p.note });
   st.versions = st.versions.slice(0, 100);
   Object.assign(p, { status: "approved", decidedBy: by, decidedAt: new Date().toISOString(), version });
   await save();
@@ -270,19 +282,21 @@ export async function decide(proposalId, { by, approve, reason = "", single = si
 
 /** Kill switch: immediate, no approval (turning it back on is a normal proposal). */
 /** Single-approver mode: propose and apply in one step. */
-export async function applyNow(newPolicy, { by, note = "" }) {
+export async function applyNow(newPolicy, { by, note = "", cluster = "local" }) {
   if (!singleApprover()) throw Object.assign(new Error("A second person must approve policy changes (set AUTO_REMEDIATION_SINGLE_APPROVER=true to allow one admin)"), { status: 403 });
-  const prop = await propose(newPolicy, { by, note });
+  const prop = await propose(newPolicy, { by, note, cluster });
   return { ...(await decide(prop.id, { by, approve: true, single: true })), diff: prop.diff, applied: true };
 }
 
-export async function pause({ by, reason = "Paused" }) {
+export async function pause({ by, reason = "Paused", cluster = "local" }) {
   const st = await state();
-  const version = st.policy.version + 1;
-  st.policy = { ...st.policy, mode: "off", version };
-  st.versions.unshift({ version, policy: st.policy, by, at: new Date().toISOString(), note: `Kill switch: ${reason}` });
+  const cur = policyOf(st, cluster);
+  const version = cur.version + 1;
+  const next = { ...cur, mode: "off", version };
+  setPolicyOf(st, cluster, next);
+  st.versions.unshift({ version, cluster: slotKey(cluster), policy: next, by, at: new Date().toISOString(), note: `Kill switch: ${reason}` });
   await save();
-  return st.policy;
+  return next;
 }
 
 /** Record how a fix went; an automatic rollback demotes the fix type by itself. */
@@ -294,13 +308,15 @@ export async function recordOutcome({ fixType, result, sessionId, auto = false, 
   st.outcomes = st.outcomes.slice(0, 500);
   let demoted = null;
   if (auto && result !== "verified") {
-    const before = st.policy.fixTypes?.[fixType]?.trust;
-    const next = demote(st.policy, fixType);
+    const cur = policyOf(st, cluster);
+    const before = cur.fixTypes?.[fixType]?.trust;
+    const next = demote(cur, fixType);
     if (next.fixTypes[fixType].trust !== before) {
-      const version = st.policy.version + 1;
-      st.policy = { ...next, version };
-      st.versions.unshift({ version, policy: st.policy, by: "system", at: o.at, note: `${FIX_TYPES[fixType].label}: ${before} → ${st.policy.fixTypes[fixType].trust} after an automatic rollback (${title || sessionId})` });
-      demoted = { from: before, to: st.policy.fixTypes[fixType].trust };
+      const version = cur.version + 1;
+      const pol = { ...next, version };
+      setPolicyOf(st, cluster, pol);
+      st.versions.unshift({ version, cluster: slotKey(cluster), policy: pol, by: "system", at: o.at, note: `${FIX_TYPES[fixType].label}: ${before} → ${pol.fixTypes[fixType].trust} after an automatic rollback (${title || sessionId})` });
+      demoted = { from: before, to: pol.fixTypes[fixType].trust };
     }
   }
   await save();
@@ -318,7 +334,7 @@ export async function recordAction(a) {
 /** Recent counts the gates need, for one cluster / workload. */
 export async function recentCounts({ cluster, namespace, target, now = Date.now() }) {
   const st = await state();
-  const P = st.policy;
+  const P = policyOf(st, cluster);
   const hourAgo = now - 3600_000, rbWin = now - (P.safety?.rollbackWindowHours ?? 24) * 3600_000, rep = now - (P.safety?.repeatWindowHours ?? 24) * 3600_000;
   const autos = st.actions.filter((a) => a.decision === "auto");
   return {

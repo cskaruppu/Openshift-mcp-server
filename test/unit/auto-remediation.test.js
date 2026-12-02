@@ -51,7 +51,7 @@ describe("auto-remediation: decision at the gate", () => {
 describe("auto-remediation: trust, approvals, kill switch", () => {
   beforeEach(() => { AR._resetAutoRemediation(); const m = new Map(); AR.configureAutoRemediation({ store: { get: async (k) => m.get(k), set: async (k, v) => m.set(k, v) } }); });
   it("earns promotion after 10 verified runs and drops back after an automatic rollback", async () => {
-    for (let i = 0; i < 10; i++) await AR.recordOutcome({ fixType: "restart", result: "verified", sessionId: `s${i}`, cluster: "c" });
+    for (let i = 0; i < 10; i++) await AR.recordOutcome({ fixType: "restart", result: "verified", sessionId: `s${i}`, cluster: "local" });
     const st = await AR.getState();
     assert.equal(AR.trustStatus(st.policy, st.outcomes).restart.readyToPromote, true);
     const p = JSON.parse(JSON.stringify(st.policy)); p.fixTypes.restart.trust = "auto";
@@ -60,7 +60,7 @@ describe("auto-remediation: trust, approvals, kill switch", () => {
     const ok = await AR.decide(prop.id, { by: "anita", approve: true });
     assert.equal(ok.status, "approved");
     assert.equal((await AR.getPolicy()).fixTypes.restart.trust, "auto");
-    const r = await AR.recordOutcome({ fixType: "restart", result: "rolled_back", sessionId: "bad", auto: true, cluster: "c" });
+    const r = await AR.recordOutcome({ fixType: "restart", result: "rolled_back", sessionId: "bad", auto: true, cluster: "local" });
     assert.deepEqual(r.demoted, { from: "auto", to: "suggest" });
     assert.equal((await AR.getPolicy()).fixTypes.restart.trust, "suggest");
     assert.match((await AR.getState()).versions[0].note, /after an automatic rollback/);
@@ -120,5 +120,32 @@ describe("auto-remediation: single approver", () => {
       assert.equal(off.version, p.version + 2);
       assert.equal((await AR.getState()).versions[0].selfApproved, true);
     } finally { delete process.env.AUTO_REMEDIATION_SINGLE_APPROVER; }
+  });
+});
+
+describe("auto-remediation: one policy per cluster", () => {
+  beforeEach(() => { AR._resetAutoRemediation(); const m = new Map(); AR.configureAutoRemediation({ store: { get: async (k) => m.get(k), set: async (k, v) => m.set(k, v) } }); process.env.AUTO_REMEDIATION_SINGLE_APPROVER = "true"; });
+  it("starts every cluster from the shared policy; a change applies to that cluster only", async () => {
+    assert.equal(await AR.inherits("Cluster01"), true);
+    await AR.applyNow({ ...(await AR.getPolicy("Cluster01")), mode: "on" }, { by: "rahul", cluster: "Cluster01" });
+    assert.equal((await AR.getPolicy("Cluster01")).mode, "on");
+    assert.equal((await AR.getPolicy("cluster02-gpu")).mode, "shadow", "another cluster is unchanged");
+    assert.equal((await AR.getPolicy("local")).mode, "shadow");
+    assert.equal(await AR.inherits("Cluster01"), false);
+    await AR.pause({ by: "oncall", cluster: "cluster02-gpu" });
+    assert.equal((await AR.getPolicy("cluster02-gpu")).mode, "off");
+    assert.equal((await AR.getPolicy("Cluster01")).mode, "on", "the kill switch stops one cluster");
+    const st = await AR.getState();
+    assert.deepEqual(st.versions.slice(0, 2).map((v) => v.cluster), ["cluster02-gpu", "cluster01"]);
+    delete process.env.AUTO_REMEDIATION_SINGLE_APPROVER;
+  });
+  it("an automatic rollback demotes the fix type on that cluster only", async () => {
+    const p = JSON.parse(JSON.stringify(await AR.getPolicy("Cluster01"))); p.fixTypes.restart.trust = "auto";
+    await AR.applyNow(p, { by: "rahul", cluster: "Cluster01" });
+    await AR.applyNow(JSON.parse(JSON.stringify(p)), { by: "rahul", cluster: "local" });
+    await AR.recordOutcome({ fixType: "restart", result: "rolled_back", auto: true, cluster: "Cluster01", sessionId: "x" });
+    assert.equal((await AR.getPolicy("Cluster01")).fixTypes.restart.trust, "suggest");
+    assert.equal((await AR.getPolicy("local")).fixTypes.restart.trust, "auto");
+    delete process.env.AUTO_REMEDIATION_SINGLE_APPROVER;
   });
 });

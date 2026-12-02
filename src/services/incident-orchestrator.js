@@ -1292,7 +1292,7 @@ async function notifyTeams(session, kind, extra = "") {
 
 /** Decide at the approval gate; approve automatically when the policy allows. */
 async function applyAutoRemediationPolicy(session) {
-  const policy = await AR.getPolicy();
+  const policy = await AR.getPolicy(session.cluster);
   let nsLabels = {};
   try { nsLabels = (await ocpGet(`/api/v1/namespaces/${session.namespace}`))?.metadata?.labels || {}; } catch { /* labels unknown */ }
   let replicas = null;
@@ -1458,7 +1458,7 @@ async function runRemediationChain(session) {
       : `# NOT verified: ${verification.summary}`);
     // Automatic fixes must also stay stable (and inside the SLO) before they count.
     if (verification.ok && session.autoApproved) {
-      const policy = await AR.getPolicy();
+      const policy = await AR.getPolicy(session.cluster);
       const stab = await stabilityCheck(session, policy);
       session.stability = stab;
       term.push(stab.ok ? `# stable: ${stab.summary}` : `# NOT stable: ${stab.summary}`);

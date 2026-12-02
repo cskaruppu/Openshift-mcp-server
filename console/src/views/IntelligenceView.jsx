@@ -270,7 +270,6 @@ export function IntelligenceView() {
   }, [goOps]);
   const [sevFilter, setSevFilter] = useState("all");
   const [search, setSearch] = useState("");
-  const [clusterFilterVal, setClusterFilterVal] = useState("all");
   const [nsFilter, setNsFilter] = useState("all");
   const [insightTab, setInsightTab] = useState("all");
   const [expandedCards, setExpandedCards] = useState({});
@@ -349,14 +348,13 @@ export function IntelligenceView() {
     if (insightTab === "insights") list = list.filter((i) => i.kind === "insight");
     if (insightTab === "alerts") list = list.filter((i) => i.kind === "alert");
     if (sevFilter !== "all") list = list.filter((i) => i.sevBucket === sevFilter);
-    if (clusterFilterVal !== "all") list = list.filter((i) => i.cluster === clusterFilterVal);
     if (nsFilter !== "all") list = list.filter((i) => i.namespace === nsFilter);
     if (search.trim()) {
       const q = search.toLowerCase();
       list = list.filter((i) => [i.title, i.message, i.namespace, i.resource, i.source, i.cluster].filter(Boolean).join(" ").toLowerCase().includes(q));
     }
     return list;
-  }, [allItems, insightTab, sevFilter, clusterFilterVal, nsFilter, search]);
+  }, [allItems, insightTab, sevFilter, nsFilter, search]);
 
   const toggleCard = useCallback((id) => setExpandedCards((p) => ({ ...p, [id]: !p[id] })), []);
 
@@ -545,6 +543,7 @@ export function IntelligenceView() {
   const kbEntries = kbData?.entries || [];
   const kbStats = kbData?.stats || {};
   const playbook = playbookData?.playbook || {};
+  const pbList = Array.isArray(playbook) ? playbook : (playbook.patterns || playbook.topIssues || []);
   const playbookStats = playbookData?.stats || {};
   const silences = silencesData?.silences || [];
   const tlEvents = timelineData?.events || [];
@@ -719,7 +718,7 @@ export function IntelligenceView() {
           { key: "rules", label: "Automation Rules", count: rules.length },
           { key: "kb", label: "Knowledge Base", count: kbEntries.length },
           { key: "playbook", label: "Team Playbook" },
-          { key: "correlation", label: "Cross-Cluster", count: corrData?.correlationCount || 0 },
+          { key: "correlation", label: "Seen on other clusters", count: corrData?.correlationCount || 0 },
         ]).map((t) => (
           <button key={t.key} className={"intel-tab" + (activeTab === t.key ? " active" : "")} onClick={() => setActiveTab(t.key)}>
             {t.label}
@@ -747,7 +746,7 @@ export function IntelligenceView() {
                   { key: "rules", label: "Automation Rules", count: rules.length },
                   { key: "kb", label: "Knowledge Base", count: kbEntries.length },
                   { key: "playbook", label: "Team Playbook · SOP Runner" },
-                  { key: "correlation", label: "Cross-Cluster", count: corrData?.correlationCount || 0 },
+                  { key: "correlation", label: "Seen on other clusters", count: corrData?.correlationCount || 0 },
                 ].map((m) => (
                   <button key={m.key}
                     onClick={() => { setActiveTab(m.key); setMoreOpen(false); }}
@@ -2173,7 +2172,8 @@ export function IntelligenceView() {
                     <div className="intel-card-row1">
                       <span className="intel-card-title">{e.type || "Resolution"}</span>
                       <span className="intel-card-source">{e.resource_pattern || "*"}</span>
-                      {e.tags?.length > 0 && e.tags.slice(0, 3).map((t) => <span key={t} className="intel-card-kind-badge insight">{t}</span>)}
+                      {e.learnedOn && !e.here && <span className="intel-card-kind-badge" title="A fix learned on another cluster — shared know-how, not an incident here">learned on {e.learnedOn}</span>}
+                      {e.tags?.length > 0 && e.tags.filter((t) => !String(t).startsWith("learned-on:")).slice(0, 3).map((t) => <span key={t} className="intel-card-kind-badge insight">{t}</span>)}
                     </div>
                     {e.symptoms && <div className="intel-card-msg"><strong>Symptoms:</strong> {e.symptoms}</div>}
                     {e.root_cause && <div className="intel-card-msg"><strong>Root Cause:</strong> {e.root_cause}</div>}
@@ -2197,7 +2197,7 @@ export function IntelligenceView() {
       )}
 
       {/* ═══ 7. TEAM PLAYBOOK ═══ */}
-      {activeTab === "quality" && <AiQuality />}
+      {activeTab === "quality" && <AiQuality cluster={cluster} />}
       {activeTab === "autoremediation" && <AutoRemediation cluster={cluster} />}
       {activeTab === "autofixed" && <AutoFixed sessions={sessions} cluster={cluster} canWrite />}
 
@@ -2223,19 +2223,20 @@ export function IntelligenceView() {
 
           {/* Playbook patterns */}
           <div className="intel-card-list">
-            {(!playbook.patterns || playbook.patterns.length === 0) && (!playbook.topIssues || playbook.topIssues.length === 0) && (
+            {pbList.length === 0 && (
               <div className="intel-empty">No playbook patterns yet — they build as incidents are resolved</div>
             )}
-            {(playbook.patterns || playbook.topIssues || []).map((p, i) => (
+            {pbList.map((p, i) => (
               <div key={i} className="intel-card" style={{ "--card-sev": "#f59e0b" }}>
                 <div className="intel-card-head">
                   <div className="intel-card-body">
                     <div className="intel-card-row1">
-                      <span className="intel-card-title">{p.type || p.issueType || p.signature || "Pattern"}</span>
-                      {p.count && <span className="intel-card-source">{p.count} occurrences</span>}
+                      <span className="intel-card-title">{p.type || p.issueType || p.issue_type || p.signature || p.issue_signature || "Pattern"}</span>
+                      {(p.count || p.occurrences) && <span className="intel-card-source">{p.count || p.occurrences} occurrences{p.resolved_count ? ` · ${p.resolved_count} resolved` : ""}</span>}
+                      {p.learnedOn?.length > 0 && <span className="intel-card-kind-badge" title="Learned on another cluster — shared know-how">learned on {p.learnedOn.join(", ")}</span>}
                       {p.avgResolutionMinutes && <span className="intel-card-kind-badge insight">~{Math.round(p.avgResolutionMinutes)}m to resolve</span>}
                     </div>
-                    {p.lastResolution && <div className="intel-card-msg"><strong>Last fix:</strong> {p.lastResolution}</div>}
+                    {(p.lastResolution || p.sample_command) && <div className="intel-card-msg"><strong>Last fix:</strong> {p.lastResolution || <code>{p.sample_command}</code>}</div>}
                     {p.commonNamespaces?.length > 0 && (
                       <div className="intel-card-meta"><span>Common NS: {p.commonNamespaces.join(", ")}</span></div>
                     )}
@@ -2290,7 +2291,7 @@ export function IntelligenceView() {
               <div className="intel-empty">
                 {corrData?.totalSignals === 0
                   ? "No signals detected — cluster data will appear as agents report"
-                  : "No cross-cluster correlations detected — all anomalies appear isolated to individual clusters"}
+                  : "This cluster's problems are not happening on other clusters right now"}
               </div>
             )}
             {(corrData?.correlations || []).map((c) => (
@@ -2305,7 +2306,7 @@ export function IntelligenceView() {
                         {c.types?.join(", ") || "Correlated Anomaly"}
                       </span>
                       <span className="intel-card-source" style={{ marginLeft: "auto" }}>
-                        {c.signalCount} signals · {c.clusterCount} clusters
+                        {c.otherClusters?.length ? `also on ${c.otherClusters.join(", ")}` : `${c.signalCount} signals · ${c.clusterCount} clusters`}
                       </span>
                     </div>
                     <div className="intel-card-msg" style={{ marginTop: 6 }}>{c.summary}</div>

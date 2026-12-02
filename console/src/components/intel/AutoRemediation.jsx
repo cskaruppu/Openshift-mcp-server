@@ -94,7 +94,7 @@ export default function AutoRemediation({ cluster = "local" }) {
     <div className="intel-section arx">
       <div className="arx-head">
         <div>
-          <div className="aq-title">Auto-remediation policy <span className="kg-tag b">v{P.version}</span> <span className="kg-tag v" title="The policy applies to every cluster; the figures and decisions below are this cluster's">policy: all clusters</span></div>
+          <div className="aq-title">Auto-remediation policy <span className="kg-tag b">v{P.version}</span> <span className="kg-tag v" title={d.inherited ? "This cluster still uses the shared starting policy; its first change gives it its own" : "This cluster's own policy"}>{d.inherited ? "starting policy (not changed yet)" : "this cluster's policy"}</span></div>
           <div className="kg-note">Which incident fixes may run without a person, where, and when. {single ? "Admins change it directly (single approver)" : "Every change is proposed and approved by a second person"}; every change is versioned and exported as YAML{d.policyRepo && !single ? ` (and opened as a pull request on ${d.policyRepo})` : ""}.</div>
         </div>
         <div className="kg-form">
