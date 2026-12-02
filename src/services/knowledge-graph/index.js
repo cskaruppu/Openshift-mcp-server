@@ -78,6 +78,7 @@ export async function ask(cluster, question, params = {}) {
     case "who-can": return { cluster, subjects: A.whoCan(g, params), at: g.meta.at };
     case "hidden-admins": return { cluster, users: A.hiddenAdmins(g), serviceAccounts: A.powerfulServiceAccounts(g), at: g.meta.at };
     case "blast": return { cluster, ...A.blastRadius(g, params), at: g.meta.at };
+    case "depends": return { cluster, ...A.dependsOn(g, params), at: g.meta.at };
     case "attack-paths": {
       let kev = null;
       try { kev = await _deps.kev(); } catch { kev = null; }

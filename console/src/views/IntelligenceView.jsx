@@ -13,6 +13,7 @@ import AutoRemediation, { AutoFixed, PolicyNote, RcaEvidence } from "../componen
 import { FreshStartDialog, FreshBanner, ArchiveList } from "../components/intel/FreshStart";
 import { mergeProblems } from "../utils/alertDedupe";
 import NeedsYou, { RcaEngineSettings, problemOf as needsProblemOf } from "../components/intel/NeedsYou";
+import IncidentInsights, { RcaButtons, RecurringProblems } from "../components/intel/Insights";
 
 const SEV = { critical: "#ef4444", warning: "#f59e0b", info: "#3b82f6" };
 // How long a closed incident keeps its card — and therefore its CLI transcript
@@ -94,6 +95,7 @@ export function IntelligenceView() {
   const sessions = useMemo(() => (Array.isArray(sessData?.sessions) ? sessData.sessions : []), [sessData]);
   const [freshOpen, setFreshOpen] = useState(false);
   const [archView, setArchView] = useState("since");
+  const [insightsId, setInsightsId] = useState(null);
   const awaiting = useMemo(() => sessions.filter((s) => s.state === "awaiting_approval"), [sessions]);
   const liveSessions = useMemo(() => sessions.filter((s) => s.state !== "closed"), [sessions]);
   // A closed session still carries the evidence for what was done — the CLI
@@ -1207,7 +1209,7 @@ export function IntelligenceView() {
             <NeedsYou sessions={sessions} detected={detected} detectAt={detectAt} cluster={cluster} busy={busySession}
               onAct={callSession} onAllIncidents={() => goOps("incidents")} onEngine={() => goOps("automation", "rcaengine")}
               recurring={escalations.filter((e) => !managedSigs.has(e.signature) && !sessions.some((x) => x.state !== "closed" && needsProblemOf(x.signature) && needsProblemOf(x.signature) === needsProblemOf(e.signature)))}
-              onOpenRecurring={(e) => promoteDetection(e)} />
+              onOpenRecurring={(e) => promoteDetection(e)} onInsights={setInsightsId} />
           )}
           {false && (
             <div className="aio-calm">
@@ -1531,10 +1533,8 @@ export function IntelligenceView() {
                               {busySession[pPath] ? "…" : "↻ Retry auto-fix"}
                             </button>
                           )}
-                          <a className="intel-card-btn" href={clusterUrl(`/api/intelligence/incident-sessions/${s.id}/rca`, cluster)}
-                            target="_blank" rel="noreferrer" style={{ textDecoration: "none" }}>
-                            View RCA
-                          </a>
+                          <button className="intel-card-btn" onClick={() => setInsightsId(s.id)}>Insights</button>
+                          <RcaButtons s={s} cluster={cluster} />
                         </div>
                       </div>
                     </div>
@@ -2208,6 +2208,8 @@ export function IntelligenceView() {
       {activeTab === "quality" && <AiQuality cluster={cluster} />}
       {activeTab === "autoremediation" && <AutoRemediation cluster={cluster} />}
       {activeTab === "rcaengine" && <RcaEngineSettings cluster={cluster} />}
+      {activeTab === "recurring" && <RecurringProblems cluster={cluster} onOpen={setInsightsId} />}
+      {insightsId && <IncidentInsights id={insightsId} cluster={cluster} onClose={() => setInsightsId(null)} />}
       {activeTab === "autofixed" && <AutoFixed sessions={sessions} cluster={cluster} canWrite />}
 
       {activeTab === "playbook" && (

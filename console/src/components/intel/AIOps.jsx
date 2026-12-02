@@ -27,6 +27,7 @@ export const OPS_SUBS = {
     { key: "cross", label: "Seen on other clusters", tab: "correlation" },
     { key: "history", label: "Fix history", tab: "autodetect", sub: "history" },
     { key: "autofixed", label: "Auto-fixed", tab: "autofixed" },
+    { key: "recurring", label: "Recurring problems", tab: "recurring" },
   ],
   prevent: [{ key: "predictions", label: "Predictions", tab: "predictions" }],
   automation: [

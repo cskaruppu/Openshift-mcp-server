@@ -604,7 +604,9 @@ function correlate(symptoms) {
  * Evaluate every threshold against live cluster state and return the incidents
  * that WOULD be opened. Read-only. Never raises a ticket (shadow mode).
  */
-export async function detectIncidents() {
+export async function detectIncidents({ cluster = "local" } = {}) {
+  // Episodes are remembered per cluster: the same app on two clusters is two histories.
+  const ck = String(cluster || "local").toLowerCase();
   const T = getThresholds();
 
   const [pods, nodes, deploys, operators, pvcs, amAlerts] = await Promise.all([
@@ -643,7 +645,7 @@ export async function detectIncidents() {
       ? `wl:${p.namespace || "cluster"}:${p.owner || stableName(p.pod) || "-"}`
       : `${p.rule}:${p.namespace || "cluster"}:${p.owner || p.node || stableName(p.pod) || "-"}`;
     seenThisScan.add(signature);
-    const prev = _seen.get(signature);
+    const prev = _seen.get(`${ck}|${signature}`);
 
     // True recurrence = the condition disappeared for longer than the gap and
     // then returned. A continuously-present condition stays occurrence #1 no
@@ -654,7 +656,7 @@ export async function detectIncidents() {
     const firstSeen = isNewEpisode
       ? new Date(now - (p.dwellMinutes || 0) * 60000).toISOString()
       : prev.firstSeen;
-    _seen.set(signature, { firstSeen, lastSeen: nowIso, occurrences });
+    _seen.set(`${ck}|${signature}`, { firstSeen, lastSeen: nowIso, occurrences });
 
     // Strongest live restart activity across the correlated symptoms.
     const activeRestart = inc.symptoms.map((s) => s.restartRate).filter(Boolean)
@@ -758,8 +760,9 @@ export async function detectIncidents() {
 
   // Age out signatures that have fully cleared, so a later reappearance counts
   // as a real recurrence and self-heal detection can see them disappear.
-  for (const [sig, rec] of _seen) {
-    if (!seenThisScan.has(sig) && (minutesSince(rec.lastSeen) ?? 0) > 24 * 60) _seen.delete(sig);
+  for (const [key, rec] of _seen) {
+    const [kc, ...rest] = key.split("|"); const sig = rest.join("|");
+    if (kc === ck && !seenThisScan.has(sig) && (minutesSince(rec.lastSeen) ?? 0) > 24 * 60) _seen.delete(key);
   }
 
   out.sort((a, b) => SEV_RANK[a.severity] - SEV_RANK[b.severity] || (b.symptomCount - a.symptomCount));

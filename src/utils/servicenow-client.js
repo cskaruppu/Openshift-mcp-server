@@ -173,6 +173,25 @@ export async function createIncident({
   }
 }
 
+/**
+ * Create a Problem record (ITIL problem management) for a problem that keeps
+ * coming back. correlation_id lets a repeat call find the open one instead.
+ */
+export async function createProblem({ shortDescription, description, impact = "2", urgency = "2", correlationId = "", assignmentGroup = "" }) {
+  if (correlationId) {
+    try {
+      const q = `correlation_id=${correlationId}^stateNOT IN106,107`;
+      const found = await snowFetch(`/now/table/problem?sysparm_query=${encodeURIComponent(q)}&sysparm_limit=1&sysparm_fields=sys_id,number`, { timeoutMs: 15000 });
+      if (found?.result?.[0]?.sys_id) return { result: found.result[0], existing: true };
+    } catch { /* query optional: create below */ }
+  }
+  const payload = { short_description: shortDescription, description, impact, urgency };
+  if (correlationId) payload.correlation_id = correlationId;
+  const group = assignmentGroup || process.env.SERVICENOW_ASSIGNMENT_GROUP || "";
+  if (group) payload.assignment_group = group;
+  return snowFetch("/now/table/problem", { method: "POST", body: JSON.stringify(payload), timeoutMs: 30000 });
+}
+
 /** Create a change request */
 export async function createChangeRequest({
   shortDescription,

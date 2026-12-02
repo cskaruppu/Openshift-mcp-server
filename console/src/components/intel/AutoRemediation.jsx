@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { clusterUrl } from "../../api/client";
 import { showToast } from "../../store/toastStore";
+import { RcaButtons } from "./Insights";
 
 // Zero-touch incident remediation, on top of the incident orchestrator:
 //  - AutoRemediation: the policy page (mode, fix types and trust, gates, scope,
@@ -341,6 +342,7 @@ export function AutoFixed({ sessions, cluster, canWrite }) {
       <td className="gr-muted">{ago(s.resolvedAt || s.detectedAt)}</td>
       <td>
         <div className="kg-form">
+          <RcaButtons s={s} cluster={cluster} />
           <a className="vc-btn ghost sm" href={clusterUrl(`/api/intelligence/incident-sessions/${s.id}/review`, cluster)} target="_blank" rel="noreferrer">Review</a>
           {s.autoApproved && s.changeId && canWrite && s.state !== "rolled_back" && <button className="vc-btn sm" disabled={busy === s.id} onClick={() => undo(s)}>{busy === s.id ? "…" : "Undo"}</button>}
         </div>

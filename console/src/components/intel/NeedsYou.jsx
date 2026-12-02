@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { clusterUrl } from "../../api/client";
 import { showToast } from "../../store/toastStore";
 import { RcaEvidence } from "./AutoRemediation";
+import { RcaButtons } from "./Insights";
 
 // AI Intelligence → Needs you: only problems happening right now on this
 // cluster, each with what's happening, the root cause (and which model found
@@ -49,7 +50,7 @@ function Ring({ value }) {
   return <div className="ny-ring" style={{ background: `conic-gradient(${col} 0 ${v}%, var(--vc-line) 0)` }} title={`Confidence ${v} of 100`}><b>{value ?? "—"}</b></div>;
 }
 
-function Card({ s, cluster, busy, onAct }) {
+function Card({ s, cluster, busy, onAct, onInsights }) {
   const [open, setOpen] = useState(false);
   const r = s.rca || {};
   const rem = s.remediation || {};
@@ -123,6 +124,8 @@ function Card({ s, cluster, busy, onAct }) {
         {gate && <button className="vc-btn ghost sm" disabled={busy[`${p}/reject`]} onClick={() => onAct(`${p}/reject`, { actor: "operator", reason: "Rejected from Needs you" }, "Rejected — left for manual handling")}>Reject</button>}
         <button className={"vc-btn sm" + (noAI ? "" : " ghost")} disabled={busy[`${p}/reanalyze`]} onClick={() => onAct(`${p}/reanalyze`, {}, "Root cause worked out again")} title="Ask the root cause engine again with fresh evidence">{busy[`${p}/reanalyze`] ? "Analysing…" : noAI ? "Run AI analysis" : "Re-run AI analysis"}</button>
         <button className="vc-btn ghost sm" onClick={() => setOpen((v) => !v)} aria-expanded={open}>{open ? "Hide evidence" : `Evidence (${(r.evidenceItems || []).length})`}</button>
+        <button className="vc-btn sm" onClick={() => onInsights?.(s.id)} title="Timeline, history, permanent fix, dependencies, prediction, ask AI">Insights{s.occurrences > 1 ? ` · ${s.occurrences}×` : ""}</button>
+        <RcaButtons s={s} cluster={cluster} />
         <span className="ny-sp" />
         {why && <span className="ny-why">{s.policyDecision?.decision === "hold" ? "Auto-remediation: waiting for you — " : ""}{why.replace(/^Waiting for you · /, "")}</span>}
       </footer>
@@ -131,7 +134,7 @@ function Card({ s, cluster, busy, onAct }) {
   );
 }
 
-export default function NeedsYou({ sessions, detected, detectAt, cluster, busy, onAct, onAllIncidents, onEngine, recurring = [], onOpenRecurring }) {
+export default function NeedsYou({ sessions, detected, detectAt, cluster, busy, onAct, onAllIncidents, onEngine, recurring = [], onOpenRecurring, onInsights }) {
   const [eng, setEng] = useState(null);
   const [, tick] = useState(0);
   useEffect(() => { call(clusterUrl("/api/intelligence/rca-engine", cluster)).then(setEng).catch(() => setEng(null)); }, [cluster]);
@@ -158,7 +161,7 @@ export default function NeedsYou({ sessions, detected, detectAt, cluster, busy, 
       {n.shown.length === 0 && (
         <div className="ny-calm"><b>Nothing needs you right now.</b><span>No live problem on this cluster is waiting for a decision.</span></div>
       )}
-      {n.shown.map((s) => <Card key={s.id} s={s} cluster={cluster} busy={busy} onAct={onAct} />)}
+      {n.shown.map((s) => <Card key={s.id} s={s} cluster={cluster} busy={busy} onAct={onAct} onInsights={onInsights} />)}
 
       {recurring.length > 0 && (
         <div className="ny-rec">

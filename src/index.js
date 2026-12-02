@@ -425,6 +425,111 @@ async function graphAsk(cluster, pathAndQuery) {
   const p = Object.fromEntries(u.searchParams);
   return KG.ask("local", u.pathname.replace("/api/graph/", ""), { ...p, verb: p.verb || "*", resource: p.resource || "*" });
 }
+/* ── Incident insights helpers: AI through the root cause engine, Problem records ── */
+const clusterKeyOf = (c) => (sameCluster(c, "local") ? "local" : String(c || "local").toLowerCase());
+const problemAutoAfter = () => (String(process.env.PROBLEM_AUTO || "on").toLowerCase() === "off" ? null : Math.max(2, Number(process.env.PROBLEM_AUTO_AFTER) || 3));
+
+/** Ask the cluster's root cause engine (Auto: private first, then Azure) for JSON. */
+async function engineJSON(cluster, { prompt, system, maxTokens = 700 }) {
+  const RCAE = await import("./services/rca-engine.js");
+  const { classifyJSON } = await import("./services/llm.js");
+  const { redactString } = await import("./services/redaction.js");
+  const pl = RCAE.plan(await RCAE.getSettings(cluster), { avail: await RCAE.availability() });
+  for (const eng of pl.order.length ? pl.order : [null]) {
+    const o = eng ? await RCAE.optsFor(eng) : { tier: "deep" };
+    if (!o) continue;
+    try {
+      const r = await Promise.race([
+        classifyJSON({ prompt: eng === "azure" ? RCAE.maskForExternal(prompt, redactString) : prompt, system, maxTokens, ...o }),
+        new Promise((_, j) => setTimeout(() => j(new Error("timed out")), 60_000)),
+      ]);
+      if (r) return { ...r, engine: eng || "default" };
+    } catch { /* next engine */ }
+  }
+  return null;
+}
+async function incidentNarrative(s, rec, deps) {
+  const INS = await import("./services/incident-insights.js");
+  const r = await engineJSON(s.cluster, {
+    prompt: INS.narrativePrompt(s, rec, deps),
+    system: "You are a senior SRE. Use ONLY the evidence and history given; cite evidence ids like [E1]. Never invent changes, metrics or names. Output JSON only.",
+  });
+  if (!r) throw new Error("No AI model answered");
+  const ids = new Set((s.rca?.evidenceItems || []).map((e) => e.id));
+  const badRef = (t) => (String(t || "").match(/\[([A-Z]\d{1,3})\]/g) || []).some((x) => !ids.has(x.slice(1, -1)));
+  return { timeline: badRef(r.timeline) ? null : r.timeline || null, whyRecurring: r.whyRecurring || null,
+    permanentFix: r.permanentFix && !badRef(r.permanentFix.detail) ? r.permanentFix : null, confidence: r.confidence || null, engine: r.engine, at: new Date().toISOString() };
+}
+async function incidentAsk(s, question) {
+  const { checkAnswer, removeUnverified } = await import("./services/answer-grounding.js");
+  const items = s.rca?.evidenceItems || [];
+  const ctx = `Incident: ${s.title} (${s.namespace}/${s.target}). Root cause: ${s.rca?.rootCause || "unknown"}. Fix: ${s.remediation?.command || "none"}.
+History: ${(s.insightsAI?.whyRecurring) || "n/a"}
+EVIDENCE:
+${items.map((e) => `[${e.id}] ${e.text}`).join("\n") || "(none)"}`;
+  const r = await engineJSON(s.cluster, {
+    prompt: `${ctx}\n\nQuestion: ${question}\n\nAnswer ONLY from the evidence above, citing ids. If the evidence does not answer it, say what is missing and how to check it. Respond with JSON {"answer": "2-5 sentences"}.`,
+    system: "You answer questions about one incident using only its evidence. Output JSON only.", maxTokens: 500,
+  });
+  if (!r?.answer) throw Object.assign(new Error("No AI model answered"), { status: 503 });
+  const chk = checkAnswer(r.answer, items.map((e) => ({ label: e.id, text: `${e.id} ${e.text}`.toLowerCase() })), { minCorpus: 40 });
+  return { answer: removeUnverified(r.answer, chk.unverified || []), engine: r.engine, verified: chk.verified ?? null, checked: chk.checked ?? null, removed: (chk.unverified || []).slice(0, 5) };
+}
+/** Raise (or find) the ServiceNow Problem record for a recurring problem. */
+async function raiseProblem(cluster, p, { by = "system" } = {}) {
+  const { kvStore } = await import("./utils/kv-store.js");
+  const probs = (await kvStore.get("problem_records").catch(() => null)) || {};
+  const key = `${clusterKeyOf(cluster)}|${p.key}`;
+  if (probs[key]?.number) return { ...probs[key], existing: true };
+  if (!process.env.SERVICENOW_INSTANCE) throw Object.assign(new Error("ServiceNow is not configured"), { status: 409 });
+  const SN = await import("./utils/servicenow-client.js");
+  const ORCH = await import("./services/incident-orchestrator.js");
+  const last = p.sessionId ? await ORCH.getIncidentSession(p.sessionId) : null;
+  const fixes = Object.entries(p.fixes || {}).map(([f, n]) => `${f} ×${n}`).join(", ") || "none";
+  const out = await SN.createProblem({
+    shortDescription: `[Recurring ${p.count}×] ${p.title} — TCS Agentic AI`,
+    description: `This problem came back ${p.count} times in the last 30 days on ${cluster === "local" ? "the hub cluster" : cluster} (${p.namespace}/${p.target}).\nTime lost: ${Math.round(p.timeLostMin / 6) / 10} h. Fixes tried: ${fixes}.\nWhy it comes back (AI): ${p.why || last?.recurrenceWhy || "not analysed yet"}.\nPermanent fix suggested: ${last?.insightsAI?.permanentFix ? `${last.insightsAI.permanentFix.title} — ${last.insightsAI.permanentFix.detail}` : "see the incident insights"}.\nLatest root cause: ${last?.rca?.rootCause || "—"}`,
+    correlationId: `tcs-ai-problem:${key}`,
+  });
+  const rec = { number: out?.result?.number || null, sysId: out?.result?.sys_id || null, at: new Date().toISOString(), by, count: p.count };
+  probs[key] = rec;
+  await kvStore.set("problem_records", probs);
+  logAuditTrailEvent({ type: "action_taken", severity: "info", title: `Problem record ${rec.number || ""} raised for recurring ${p.title}`, details: { cluster, key: p.key, count: p.count }, username: by, source: "ai-operations" }).catch(() => {});
+  return rec;
+}
+async function weekStats(cluster) {
+  const ORCH = await import("./services/incident-orchestrator.js");
+  const wk = Date.now() - 7 * 86400000;
+  const list = (await ORCH.allSessionsOf(cluster)).filter((x) => Date.parse(x.detectedAt || 0) >= wk);
+  const mt = list.filter((x) => x.resolvedAt).map((x) => (Date.parse(x.resolvedAt) - Date.parse(x.detectedAt)) / 60000).sort((a, b) => a - b);
+  return { incidents: list.length, autoFixed: list.filter((x) => x.autoApproved && x.verification?.ok).length, cleared: list.filter((x) => x.selfHealed).length, mttrMin: mt.length ? Math.round(mt[Math.floor(mt.length / 2)]) : null };
+}
+/** Hourly: Problem records after N occurrences; Monday morning: the weekly report to Teams / Slack / webhook. */
+async function problemsAndReports() {
+  const INS = await import("./services/incident-insights.js");
+  const ORCH = await import("./services/incident-orchestrator.js");
+  const { kvStore } = await import("./utils/kv-store.js");
+  const clusters = ["local", ...Object.keys(getAllSpokes() || {}).filter((c) => !sameCluster(c, "local"))];
+  const after = problemAutoAfter();
+  const now = new Date();
+  const weekKey = `${now.getFullYear()}-W${Math.ceil(((now - new Date(now.getFullYear(), 0, 1)) / 86400000 + 1) / 7)}`;
+  const sent = (await kvStore.get("weekly_report_sent").catch(() => null)) || {};
+  const reportDue = now.getDay() === Number(process.env.WEEKLY_REPORT_DAY ?? 1) && now.getHours() >= Number(process.env.WEEKLY_REPORT_HOUR ?? 8) && String(process.env.WEEKLY_REPORT || "on").toLowerCase() !== "off";
+  for (const c of clusters) {
+    try {
+      const list = INS.recurringProblems(await ORCH.allSessionsOf(c), { cluster: c, sameCluster });
+      if (after && process.env.SERVICENOW_INSTANCE) for (const p of list.filter((x) => x.count >= after)) await raiseProblem(c, p).catch((e) => console.error(`[problems] ${c}: ${e.message}`));
+      if (reportDue && sent[c] !== weekKey) {
+        const probs = (await kvStore.get("problem_records").catch(() => null)) || {};
+        const text = INS.weeklyReport({ cluster: c, problems: list.map((p) => ({ ...p, problemNumber: probs[`${clusterKeyOf(c)}|${p.key}`]?.number })), stats: await weekStats(c) });
+        const { notify } = await import("./services/notifications.js");
+        await notify({ type: "report", severity: "info", title: `AI Operations weekly report · ${c === "local" ? "hub cluster" : c}`, message: text, cluster: c }).catch(() => {});
+        sent[c] = weekKey;
+      }
+    } catch (e) { console.error(`[problems] ${c}: ${e.message}`); }
+  }
+  if (reportDue) await kvStore.set("weekly_report_sent", sent).catch(() => {});
+}
 const _graphSync = { running: null, at: null };
 function graphFleetSync() {
   if (_graphSync.running) return _graphSync.running;
@@ -2458,6 +2563,7 @@ async function startSSE() {
           await ORCH.purgeArchived({ days: Math.max(7, Number(process.env.INCIDENT_ARCHIVE_DAYS || 90)) });
         } catch (e) { console.error("[incident-expiry]", e.message); }
       };
+      if (MCP_MODE !== "spoke") { const tp = setInterval(() => problemsAndReports().catch((e) => console.error("[problems]", e.message)), 60 * 60_000); if (tp.unref) tp.unref(); }
       if (String(process.env.INCIDENT_EXPIRY || "on").toLowerCase() !== "off") {
         const t = setInterval(tick, 30 * 60_000); if (t.unref) t.unref();
         setTimeout(tick, 5 * 60_000).unref?.();
@@ -3824,7 +3930,7 @@ async function startSSE() {
       }
       try {
         const { detectIncidents } = await import("./services/incident-detector.js");
-        const out = await withClusterContext(url, async () => detectIncidents());
+        const out = await withClusterContext(url, async () => detectIncidents({ cluster: url.searchParams.get("cluster") || "local" }));
         if (out === null) {
           return sendJson(res, 200, { shadowMode: true, incidents: [], error: "Selected cluster is not reachable." });
         }
@@ -3837,6 +3943,76 @@ async function startSSE() {
     // ── Autonomous incident sessions (Phase 2) ────────────────────────────
     // Managed lifecycle: promote a detection → RCA → ServiceNow INC → fix →
     // dry-run → AWAITING_APPROVAL → (human click) → apply → verify → close.
+    // ── Incident insights (one incident) and recurring problems (one cluster) ──
+    {
+      const insM = url.pathname.match(/^\/api\/intelligence\/incident-sessions\/([\w-]+)\/(insights|insights\/refresh|ask)$/);
+      if (insM) {
+        try {
+          const ORCH = await import("./services/incident-orchestrator.js");
+          const INS = await import("./services/incident-insights.js");
+          const s = await ORCH.getIncidentSession(insM[1]);
+          if (!s) return sendJson(res, 404, { error: "Incident not found" });
+          if (insM[2] === "ask") {
+            if (req.method !== "POST") return sendJson(res, 405, { error: "Method not allowed" });
+            if (enforceRateLimit(req, res, { burst: 6, refillPerSec: 0.1 })) return;
+            const b = await readJsonBody(req).catch(() => ({}));
+            const question = String(b.question || "").slice(0, 500).trim();
+            if (!question) return sendJson(res, 400, { error: "question required" });
+            return sendJson(res, 200, await incidentAsk(s, question));
+          }
+          const all = await ORCH.allSessionsOf(s.cluster);
+          const rec = INS.recurrence(all, s, { sameCluster });
+          if (rec.occurrences.length) rec.occurrences[rec.occurrences.length - 1].current = s.id === rec.occurrences[rec.occurrences.length - 1].id;
+          let deps = null;
+          if (s.namespace && s.target) {
+            try { deps = await graphAsk(sameCluster(s.cluster, "local") ? "local" : s.cluster, `/api/graph/depends?ns=${encodeURIComponent(s.namespace)}&name=${encodeURIComponent(s.target)}`); }
+            catch (e) { deps = { error: e.message }; }
+          }
+          let ai = s.insightsAI || null;
+          const stale = !ai || insM[2] === "insights/refresh" || (ai.occurrences !== rec.count);
+          if (stale && req.method === "POST") { // the panel asks for the AI part separately, so it opens at once
+            ai = await incidentNarrative(s, rec, deps?.error ? null : deps).catch((e) => ({ error: e.message }));
+            if (ai && !ai.error) await ORCH.saveInsights(s.id, { insightsAI: { ...ai, occurrences: rec.count }, recurrenceWhy: ai.whyRecurring || null });
+          }
+          const { kvStore } = await import("./utils/kv-store.js");
+          const probs = (await kvStore.get("problem_records").catch(() => null)) || {};
+          const pkey = `${String(s.cluster || "local").toLowerCase()}|${INS.problemOf(s.signature)}`;
+          return sendJson(res, 200, {
+            id: s.id, title: s.title, cluster: s.cluster, severity: s.severity,
+            timeline: INS.timeline(s), recurrence: rec, prediction: INS.predict(s, rec),
+            narrative: ai, depends: deps, problem: probs[pkey] || null,
+            rca: { before: true, after: !!(s.verification || s.resolvedAt) },
+          });
+        } catch (e) { return sendJson(res, e.status || 500, { error: e.message }); }
+      }
+      if (url.pathname === "/api/intelligence/recurring" || url.pathname.startsWith("/api/intelligence/recurring/")) {
+        try {
+          const ORCH = await import("./services/incident-orchestrator.js");
+          const INS = await import("./services/incident-insights.js");
+          const rc = requestedCluster(url);
+          const days = Math.max(7, Math.min(90, Number(url.searchParams.get("days")) || 30));
+          const { kvStore } = await import("./utils/kv-store.js");
+          const probs = (await kvStore.get("problem_records").catch(() => null)) || {};
+          const list = INS.recurringProblems(await ORCH.allSessionsOf(rc), { cluster: rc, days, sameCluster })
+            .map((p) => ({ ...p, problem: probs[`${clusterKeyOf(rc)}|${p.key}`] || null }));
+          if (req.method === "GET" && url.pathname === "/api/intelligence/recurring") {
+            return sendJson(res, 200, { cluster: rc, days, problems: list, autoProblemAfter: problemAutoAfter(), servicenow: !!process.env.SERVICENOW_INSTANCE });
+          }
+          if (req.method === "GET" && url.pathname === "/api/intelligence/recurring/report") {
+            res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8", "Content-Disposition": `attachment; filename=ai-operations-weekly-${rc}.txt` });
+            return res.end(INS.weeklyReport({ cluster: rc, problems: list.map((p) => ({ ...p, problemNumber: p.problem?.number })), stats: await weekStats(rc) }));
+          }
+          if (req.method === "POST" && url.pathname === "/api/intelligence/recurring/problem") {
+            if (!checkPermission(req, "write")) return sendJson(res, 403, { error: "Operators only" });
+            const b = await readJsonBody(req).catch(() => ({}));
+            const p = list.find((x) => x.key === b.key);
+            if (!p) return sendJson(res, 404, { error: "No such recurring problem" });
+            return sendJson(res, 200, await raiseProblem(rc, p, { by: req.user?.name || "operator" }));
+          }
+          return sendJson(res, 405, { error: "Method not allowed" });
+        } catch (e) { return sendJson(res, e.status || 500, { error: e.message }); }
+      }
+    }
     // ── Root cause engine (per cluster): Auto / Azure OpenAI / Private AI Factory ──
     if (url.pathname === "/api/intelligence/rca-engine" || url.pathname === "/api/intelligence/rca-engine/test") {
       const RCAE = await import("./services/rca-engine.js");
@@ -5329,8 +5505,15 @@ async function startSSE() {
         const session = await getIncidentSession(rcaMatch[1]);
         if (!session) return sendJson(res, 404, { error: "Session not found" });
         const { renderRCAHtml } = await import("./services/incident-rca-report.js");
+        // ?stage=before — the RCA and proposed fix as they were before anything changed;
+        // ?stage=after — the final RCA with the fix, verification and before/after state.
+        const stage = url.searchParams.get("stage");
+        const { beforeFixView } = await import("./services/incident-orchestrator.js");
+        const fixed = !!(session.verification || session.resolvedAt);
+        if (stage === "after" && !fixed) return sendJson(res, 409, { error: "The final RCA is available once the fix has been applied and verified" });
+        const view = stage === "before" ? beforeFixView(session) : stage === "after" ? { ...session, _stage: "after" } : session;
         res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-        return res.end(renderRCAHtml(session));
+        return res.end(renderRCAHtml(view));
       } catch (err) { return sendJson(res, 500, { error: err.message }); }
     }
 
@@ -10568,6 +10751,7 @@ spec:
         if (url.pathname === "/api/graph/who-can") return sendJson(res, 200, await KG.ask(kgCluster, "who-can", { verb: q("verb", 64) || "get", resource: q("resource", 64) || "secrets", namespace: q("namespace"), fresh }));
         if (url.pathname === "/api/graph/hidden-admins") return sendJson(res, 200, await KG.ask(kgCluster, "hidden-admins", { fresh }));
         if (url.pathname === "/api/graph/blast") return sendJson(res, 200, await KG.ask(kgCluster, "blast", { node: q("node"), includeSystem: url.searchParams.get("system") === "true", fresh }));
+        if (url.pathname === "/api/graph/depends") return sendJson(res, 200, await KG.ask(kgCluster, "depends", { ns: q("ns"), name: q("name"), fresh }));
         if (url.pathname === "/api/graph/attack-paths") return sendJson(res, 200, await KG.ask(kgCluster, "attack-paths", { includeSystem: url.searchParams.get("system") === "true", fresh }));
         if (url.pathname === "/api/graph/ai-bom") return sendJson(res, 200, await KG.ask(kgCluster, "ai-bom", { model: q("model"), fresh }));
         return sendJson(res, 404, { error: "Unknown graph question" });
@@ -12405,13 +12589,36 @@ spec:
         console.log(`[incident-loop] closed in ServiceNow by a human: ${extClosed.map(s => s.incidentNumber || s.id).join(", ")}`);
       }
 
-      // 2. Open incidents for eligible breaches (no-op unless AUTO_ACT is on).
-      const promo = await autoPromoteDetections(result.incidents || [], { cluster: "local" });
-      if (promo.enabled && promo.promoted.length) {
-        console.log(`[incident-loop] auto-raised: ${promo.promoted.map(p => `${p.incidentNumber || p.sessionId}(${p.state})`).join(", ")}`);
+      // 2. Open incidents for eligible breaches (INCIDENT_AUTO_ACT, on by default).
+      //    Agents leave this to the hub, which keeps the incidents and tickets.
+      if (MCP_MODE !== "spoke") {
+        const promo = await autoPromoteDetections(result.incidents || [], { cluster: "local" });
+        if (promo.enabled && promo.promoted.length) {
+          console.log(`[incident-loop] auto-raised: ${promo.promoted.map(p => `${p.incidentNumber || p.sessionId}(${p.state})`).join(", ")}`);
+        }
+        // 3. Every other connected cluster: detect there, raise and self-heal here.
+        await pollRemoteClusters({ detectIncidents, reconcileSelfHealed, autoPromoteDetections });
       }
     } catch (e) {
       console.error(`[incident-loop] ${e.message}`);
+    }
+  }
+
+  async function pollRemoteClusters({ detectIncidents, reconcileSelfHealed, autoPromoteDetections }) {
+    let names = Object.keys(getAllSpokes() || {});
+    try { const CC = await import("./utils/cluster-credentials.js"); names = [...names, ...((await CC.list()) || []).map((c) => c.name || c.clusterName || c)]; } catch { /* none */ }
+    names = [...new Set(names.filter((n) => typeof n === "string" && n && !sameCluster(n, "local")))];
+    for (const c of names) {
+      try {
+        const r = await withClusterContext(new URL(`http://hub/?cluster=${encodeURIComponent(c)}`), async () => {
+          const result = await detectIncidents({ cluster: c });
+          const healed = await reconcileSelfHealed(result.activeSignatures || [], { cluster: c });
+          const promo = await autoPromoteDetections(result.incidents || [], { cluster: c });
+          return { healed, promo };
+        });
+        if (r?.promo?.promoted?.length) console.log(`[incident-loop] ${c}: auto-raised ${r.promo.promoted.map((p) => p.incidentNumber || p.sessionId).join(", ")}`);
+        if (r?.healed?.length) console.log(`[incident-loop] ${c}: self-healed & closed ${r.healed.map((h) => h.incidentNumber || h.id).join(", ")}`);
+      } catch (e) { console.error(`[incident-loop] ${c}: ${e.message}`); }
     }
   }
 

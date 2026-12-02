@@ -62,7 +62,10 @@ export const flags = {
   // Master safety interlock for autonomous ACTION (ticket creation +
   // remediation). Stays OFF until thresholds have been validated in shadow
   // mode; Phase 1 never reads it as anything but a display value.
-  incidentAutoAct: () => envFlag("INCIDENT_AUTO_ACT", false),
+  // Incidents (and their ServiceNow tickets) are raised automatically when a
+  // detection qualifies. Fixes still need approval unless the auto-remediation
+  // policy allows them. Set INCIDENT_AUTO_ACT=false to raise them by hand.
+  incidentAutoAct: () => envFlag("INCIDENT_AUTO_ACT", true),
 };
 
 /** Snapshot of all flag states for the admin endpoint. */

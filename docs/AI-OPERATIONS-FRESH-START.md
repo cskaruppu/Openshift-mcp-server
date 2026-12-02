@@ -79,3 +79,46 @@ Options:
 - SEV-1 can ask Azure OpenAI first.
 
 Every engine gets the same numbered evidence and the same claim check. Each RCA records which engine was used. "Was this RCA right?" feeds an accuracy figure per engine (`GET /api/intelligence/rca-engine`).
+
+## Incidents raised automatically, on every cluster
+
+`INCIDENT_AUTO_ACT` is now **on by default**. A qualifying detection becomes an incident and a ServiceNow ticket without anyone clicking. Fixes still need approval unless the auto-remediation policy allows them.
+
+The hub's incident loop now covers **every connected cluster**, not only the hub's own. It detects on each cluster, then raises and self-heals incidents on the hub, where the incidents and tickets are kept. Agents no longer raise incidents into their own store. The detector remembers episodes per cluster.
+
+Set `INCIDENT_AUTO_ACT=false` to go back to raising incidents by hand.
+
+## RCA before and after the fix
+
+Every card has two RCA buttons:
+
+| Button | What it shows | When |
+|---|---|---|
+| **RCA · before fix** | The root cause, evidence and proposed fix, as they stood before anything changed | Always |
+| **Final RCA · after fix** | Adds the fix applied, verification, stability and the before/after pod state | Enabled once the fix is verified |
+
+Endpoint: `GET /api/intelligence/incident-sessions/:id/rca?stage=before|after`.
+
+## Incident insights
+
+Open **Insights** on any card in Needs you, the approval inbox, Auto-fixed or Recurring problems. It shows:
+
+- **What happened when:** changes, memory against the limit, kills, signals and AI Operations steps on one time axis, plus an AI sentence linking them (evidence ids cited).
+- **Has this happened before?** Each occurrence on this cluster in the last 90 days, the fix used, how long it held, and a verdict (e.g. "restarts never held more than 7 days — a permanent fix is needed"), plus why it comes back (AI).
+- **Permanent fix:** what to change so it stops coming back (AI, through the cluster's root cause engine).
+- **What depends on it:** routes, services, app, business service and storage, from the knowledge graph.
+- **What's next:** when memory reaches the limit again, or the usual gap between occurrences.
+- **Ask about this incident:** answered from this incident's evidence only; facts not in the evidence are removed.
+
+API: `GET /api/intelligence/incident-sessions/:id/insights`, `POST …/insights/refresh` (AI part), `POST …/ask {question}`.
+
+## Recurring problems and Problem records
+
+**Incidents → Recurring problems** lists problems that came back on this cluster, ranked by time lost: times, weekly trend, fixes tried, why it comes back, and the Problem record.
+
+| Setting (default) | Effect |
+|---|---|
+| `PROBLEM_AUTO_AFTER` (3) | A ServiceNow **Problem** record is raised automatically after this many occurrences, once per problem. It says what was tried and suggests the permanent fix. |
+| `PROBLEM_AUTO=off` | Problem records are raised by hand only. |
+| `WEEKLY_REPORT_DAY` (1 = Monday), `WEEKLY_REPORT_HOUR` (8) | When the weekly report is sent through the notification channels (Teams / Slack / webhook). Channels filtered by event type need `report`. |
+| `WEEKLY_REPORT=off` | Turns the weekly report off. It can still be downloaded from the page. |

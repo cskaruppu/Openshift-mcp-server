@@ -429,3 +429,42 @@ export function moveGroups({ flows = [], vms = [], minBytes = 1_000_000 } = {}) 
     kpis: { vms: names.length, groups: groups.length, crossing: cross.length, external: external.size, downtimeMin: groups.reduce((s, gr) => s + (gr.downtimeMin || 0), 0) || null },
   };
 }
+
+/**
+ * What depends on a workload, and what it uses — for an incident's "What
+ * depends on it". upstream: who reaches it (internet → route → service);
+ * app / business service / models; downstream: volumes it claims.
+ */
+export function dependsOn(g, { ns, name } = {}) {
+  const wKey = id("Workload", name, ns);
+  const w = g.get(wKey);
+  if (!w) throw Object.assign(new Error(`No workload ${ns}/${name} in the graph`), { status: 404 });
+  const pods = g.in(wKey, "PART_OF").map((e) => e.from);
+  const services = new Set(), routes = new Set(), claims = new Set();
+  let internet = false;
+  for (const p of pods) {
+    for (const e of g.in(p, "SELECTS")) services.add(e.from);
+    for (const e of g.out(p, "CLAIMS")) claims.add(e.to);
+  }
+  for (const s of services) {
+    for (const e of g.in(s, "TO")) routes.add(e.from);
+    if (g.in(s, "REACHES").length) internet = true;
+  }
+  for (const r of routes) if (g.in(r, "REACHES").length) internet = true;
+  const app = g.out(wKey, "PART_OF").map((e) => g.get(e.to))[0] || null;
+  const appKey = app ? id("App", app.name, app.ns) : null;
+  const business = appKey ? g.out(appKey, "SUPPORTS").map((e) => ({ name: g.get(e.to).name, tier: g.get(e.to).props.tier ?? null })) : [];
+  const models = appKey ? g.out(appKey, "CALLS_MODEL").map((e) => g.get(e.to).name) : [];
+  // Other workloads of the same app (they fail together with it, or call it).
+  const siblings = appKey ? g.in(appKey, "PART_OF").map((e) => g.get(e.from)).filter((x) => x && x.id !== wKey).map((x) => x.name) : [];
+  const nm = (k) => { const n = g.get(k); return n ? { kind: n.kind, name: n.name, ns: n.ns } : null; };
+  return {
+    workload: { name, ns, kind: w.props.workloadKind || null, replicas: w.props.replicas ?? null, pods: pods.length },
+    internet,
+    routes: [...routes].map(nm).filter(Boolean),
+    services: [...services].map(nm).filter(Boolean),
+    app: app ? { name: app.name, owner: app.props.owner || null } : null,
+    business, models, siblings: siblings.slice(0, 10),
+    storage: [...claims].map(nm).filter(Boolean),
+  };
+}

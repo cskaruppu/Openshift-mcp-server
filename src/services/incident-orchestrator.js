@@ -567,6 +567,7 @@ async function gatherExtras(d, ev) {
         const n = vals.length, mx = vals.reduce((s, [t]) => s + t, 0) / n, my = vals.reduce((s, [, v]) => s + v, 0) / n;
         const slope = vals.reduce((s, [t, v]) => s + (t - mx) * (v - my), 0) / Math.max(1, vals.reduce((s, [t]) => s + (t - mx) ** 2, 0));
         facts.memoryGrowthMiPerH = slope * 3600;
+        facts.memorySeries = vals.map(([t, v]) => [t, Math.round(v)]);
         extras.metrics.push({ text: `memory over 6 h: ${Math.round(vals[0][1])} → ${Math.round(vals[n - 1][1])} MiB (~${Math.round(facts.memoryGrowthMiPerH)} MiB/h)` });
       }
     } catch { /* metrics optional */ }
@@ -786,6 +787,7 @@ async function buildRCA(d) {
     confidenceScore: conf.score,
     confidenceParts: conf.parts,
     engine,
+    trend: facts.memorySeries ? { memorySeries: facts.memorySeries, growthMiPerH: Math.round(facts.memoryGrowthMiPerH * 10) / 10, lastMi: facts.memorySeries[facts.memorySeries.length - 1][1] } : null,
     hypotheses,
     evidenceItems: items.map(({ id, kind, text }) => ({ id, kind, text })),
     changes: extras.changes || [],
@@ -2354,3 +2356,38 @@ export async function retryMissingAI({ now = Date.now(), limit = 3 } = {}) {
   return out;
 }
 export const aiRetryMax = () => AI_RETRY_MAX;
+
+
+/* ───────────── insights: every incident of a cluster, live and archived ───────────── */
+
+/** All incidents of a cluster (live and archived) — for recurrence and insights. */
+export async function allSessionsOf(cluster, { limit = 1000 } = {}) {
+  await hydrate();
+  const out = new Map();
+  for (const s of [..._sessions.values(), ..._archived.values()]) if (sameCluster(s.cluster, cluster)) out.set(s.id, s);
+  if (await initTable()) {
+    try {
+      const r = await query(`SELECT data FROM incident_sessions WHERE updated_at > NOW() - INTERVAL '90 days' ORDER BY updated_at DESC LIMIT $1`, [limit]);
+      for (const row of r?.rows || []) if (row.data?.id && !out.has(row.data.id) && sameCluster(row.data.cluster, cluster)) out.set(row.data.id, row.data);
+    } catch { /* memory only */ }
+  }
+  return [...out.values()];
+}
+
+/** Remember AI insight text (and a Problem record) on an incident. */
+export async function saveInsights(sessionId, patch) {
+  await hydrate();
+  const s = _sessions.get(sessionId) || _archived.get(sessionId);
+  if (!s) return null;
+  Object.assign(s, patch);
+  await persist(s);
+  return s;
+}
+
+/** The RCA as it stood before the fix (post-fix fields removed). */
+export function beforeFixView(s) {
+  const cut = s.approvedAt ? Date.parse(s.approvedAt) : Infinity;
+  const { applyOutput, verification, afterSnapshot, stability, gitops, resolvedAt, closedAt, ticketClosed, rcaAttachments, terminal, ...rest } = s;
+  return { ...rest, _stage: "before", state: s.approvedAt ? "awaiting_approval" : s.state,
+    history: (s.history || []).filter((h) => Date.parse(h.at) <= cut) };
+}

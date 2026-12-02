@@ -293,7 +293,7 @@ export function renderRCAHtml(s) {
 <body><div class="wrap">
 
 <header>
-  <div class="eyebrow">Root Cause Analysis</div>
+  <div class="eyebrow">${s._stage === "before" ? "Root Cause Analysis — before the fix" : s._stage === "after" ? "Final Root Cause Analysis — after the fix" : "Root Cause Analysis"}</div>
   <h1>${esc(s.title)}</h1>
   <div class="sub">${esc(s.incidentNumber || s.id)}${s.itilPriority ? ` · ${esc(s.itilPriority)}` : ""} ·
     generated ${esc(fmtTs(new Date().toISOString()))} by TCS Agentic AI (autonomous detection)</div>
