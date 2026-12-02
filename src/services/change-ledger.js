@@ -108,7 +108,9 @@ export function computeRevert(remediation, ctx = {}) {
       return {
         revertable: true,
         revertReason: null,
-        revertCommand: `oc set resources ${workloadKind}/${target} -n ${namespace} --containers=${container} --limits=memory=${before}`,
+        // The sized fix may also have raised the request: put both back.
+        revertCommand: `oc set resources ${workloadKind}/${target} -n ${namespace} --containers=${container} --limits=memory=${before}`
+          + (remediation.afterRequest && remediation.beforeRequest ? ` --requests=memory=${remediation.beforeRequest}` : ""),
         beforeValue: { [`containers.${container}.limits.memory`]: before },
         afterValue: { [`containers.${container}.limits.memory`]: after },
         nativeUndo: nativeUndoCmd,

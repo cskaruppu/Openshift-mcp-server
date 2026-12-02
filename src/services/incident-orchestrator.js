@@ -379,7 +379,16 @@ async function planRemediation(d) {
         verify: null,
       };
     }
-    const newMi = Math.min(curMi * 2, 65536); // cap at 64Gi
+    // Sized from measured usage (not doubled), bounded by what can run, then
+    // reviewed by the root cause engine within those bounds.
+    const sizing = await sizeMemory({ ns, wname, container: c.name, limitMi: curMi, requestMi: parseMemToMi(c.resources?.requests?.memory), d });
+    const newMi = sizing.limitMi;
+    const kind = wl.plural.slice(0, -1);
+    if (!sizing.fits) {
+      return { action: "manual", command: null, risk: "high", reversible: false, sizing,
+        rationale: `Container "${c.name}" needs more memory than any node can give it (${sizing.basis.slice(-1)[0]}). Move it to a larger node pool or fix the memory use.`, verify: null };
+    }
+    const req = sizing.requestMi;
     return {
       action: "increase_memory",
       // Captured NOW, while the prior value is still knowable — this is the
@@ -387,11 +396,14 @@ async function planRemediation(d) {
       container: c.name,
       beforeMemory: c.resources.limits.memory,
       afterMemory: `${newMi}Mi`,
-      workloadKind: wl.plural.slice(0, -1),
-      command: `oc set resources ${wl.plural.slice(0, -1)}/${wname} -n ${ns} --containers=${c.name} --limits=memory=${newMi}Mi`,
+      beforeRequest: c.resources?.requests?.memory || null,
+      afterRequest: req ? `${req}Mi` : null,
+      workloadKind: kind,
+      command: `oc set resources ${kind}/${wname} -n ${ns} --containers=${c.name} --limits=memory=${newMi}Mi${req ? ` --requests=memory=${req}Mi` : ""}`,
       risk: "medium",
       reversible: true,
-      rationale: `Container "${c.name}" was OOMKilled at a ${curMi}Mi limit. Doubling to ${newMi}Mi stops the kill; profile the workload if it keeps growing (possible leak).`,
+      sizing,
+      rationale: `Container "${c.name}" was OOMKilled at ${curMi}Mi. ${sizing.ai?.used ? `AI-reviewed size ${newMi}Mi: ${sizing.ai.reasoning}` : `Sized to ${newMi}Mi from measured use: ${sizing.basis[sizing.basis.length > 1 ? 1 : 0]}`}.${sizing.kind === "growth" ? " Memory keeps growing — this buys time; a permanent fix is still needed." : ""}`,
       verify: { kind: wl.plural, namespace: ns, name: wname },
     };
   }
@@ -2350,6 +2362,16 @@ export async function reanalyzeRCA(sessionId, { by = "system" } = {}) {
   const old = s.rca || {};
   const better = rca && (rca.aiAnalysed && !old.aiAnalysed || (rca.aiAnalysed === !!old.aiAnalysed && (rca.confidenceScore || 0) > (old.confidenceScore || 0)));
   if (better) { s.rca = { ...rca, reanalyzedAt: nowIso(), reanalyzedBy: by }; s.rcaLastError = null; }
+  // A memory fix planned before sizing existed (just "double it"): size it from measured use now.
+  if (s.state === S.AWAITING_APPROVAL && s.remediation?.action === "increase_memory" && !s.remediation.sizing) {
+    try {
+      const plan = await _clusterRunner(s.cluster, () => planRemediation(d));
+      if (plan?.action === "increase_memory" && plan.command) {
+        const dry = await _clusterRunner(s.cluster, () => executeFixCommand(plan.command, { dryRun: true }));
+        if (dry?.success) Object.assign(s, { remediation: { ...plan, classification: classifyCommand(plan.command) }, dryRunOutput: dry.stdout || "dry-run OK", dryRunOk: true, dryRunAt: nowIso(), simulation: null });
+      }
+    } catch { /* keep the previous fix */ }
+  }
   else if (rca && !rca.aiAnalysed) s.rcaLastError = rca.aiUnavailableReason || "No AI model answered";
   await persist(s);
   return { updated: !!better, aiAnalysed: !!s.rca?.aiAnalysed, engine: s.rca?.engine?.used || null, score: s.rca?.confidenceScore ?? null, reason: s.rcaLastError || null, attempts: s.rcaAttempts };
@@ -2464,4 +2486,75 @@ export async function setStatusUpdate(sessionId, patch) {
   }
   await persist(s);
   return s.statusUpdate;
+}
+
+
+/* ───────────── memory sizing for OOM kills (measured, then AI-reviewed) ───────────── */
+
+/** Usage, growth and limits for one container, read from the cluster (Prometheus best effort). */
+async function sizingFacts({ ns, wname, container, limitMi, requestMi }) {
+  const f = { limitMi, requestMi, usage: null, growthMiPerH: null, maxNodeMi: null, limitRangeMaxMi: null, quotaLeftMi: null };
+  const sel = `namespace="${ns}",pod=~"${wname}-.*",container="${container}"`;
+  try {
+    const PR = await import("./prometheus.js");
+    const q = async (expr) => { const v = Number((await withSoftTimeout(PR.promQuery(expr), 10_000, null))?.[0]?.value?.[1]); return Number.isFinite(v) ? v : null; };
+    const MiB = 1048576;
+    const peak = await q(`max_over_time(max(container_memory_working_set_bytes{${sel}})[7d:5m])`);
+    if (peak != null) {
+      const p95 = await q(`quantile_over_time(0.95, max(container_memory_working_set_bytes{${sel}})[7d:5m])`);
+      const n = await q(`count_over_time(max(container_memory_working_set_bytes{${sel}})[7d:5m])`);
+      f.usage = { peakMi: peak / MiB, p95Mi: p95 != null ? p95 / MiB : null, samples: n || 0 };
+      const g = await q(`deriv(max(container_memory_working_set_bytes{${sel}})[6h:5m])`);
+      if (g != null) f.growthMiPerH = (g * 3600) / MiB;
+    }
+  } catch { /* no metrics: the OOM bump only */ }
+  try {
+    const nodes = (await ocpGet("/api/v1/nodes"))?.items || [];
+    const mem = nodes.filter((n) => !n.spec?.unschedulable && !(n.spec?.taints || []).some((t) => t.effect === "NoSchedule"))
+      .map((n) => parseMemToMi(n.status?.allocatable?.memory)).filter(Boolean);
+    if (mem.length) f.maxNodeMi = Math.max(...mem);
+  } catch { /* optional */ }
+  try {
+    const lr = (await ocpGet(`/api/v1/namespaces/${ns}/limitranges`))?.items || [];
+    const max = lr.flatMap((x) => x.spec?.limits || []).filter((l) => l.type === "Container" && l.max?.memory).map((l) => parseMemToMi(l.max.memory));
+    if (max.length) f.limitRangeMaxMi = Math.min(...max);
+  } catch { /* optional */ }
+  try {
+    const rq = (await ocpGet(`/api/v1/namespaces/${ns}/resourcequotas`))?.items || [];
+    for (const r of rq) {
+      const h = r.status?.hard?.["requests.memory"], u = r.status?.used?.["requests.memory"];
+      if (h) { const left = parseMemToMi(h) - (parseMemToMi(u) || 0); f.quotaLeftMi = f.quotaLeftMi == null ? left : Math.min(f.quotaLeftMi, left); }
+    }
+  } catch { /* optional */ }
+  return f;
+}
+
+/** Measure, recommend, then let the root cause engine review the number within safe bounds. */
+async function sizeMemory({ ns, wname, container, limitMi, requestMi, d }) {
+  const MS = await import("./memory-sizing.js");
+  const facts = await sizingFacts({ ns, wname, container, limitMi, requestMi });
+  let rec = MS.recommend(facts);
+  rec.measured = { peakMi: facts.usage?.peakMi != null ? Math.round(facts.usage.peakMi) : null, p95Mi: facts.usage?.p95Mi != null ? Math.round(facts.usage.p95Mi) : null, growthMiPerH: facts.growthMiPerH != null ? Math.round(facts.growthMiPerH * 10) / 10 : null, maxNodeMi: facts.maxNodeMi, limitRangeMaxMi: facts.limitRangeMaxMi, quotaLeftMi: facts.quotaLeftMi };
+  if (!rec.fits || !llmEnabled()) return rec;
+  try {
+    const settings = await RCAE.getSettings(d?.cluster || "local");
+    const pl = RCAE.plan(settings, { avail: await RCAE.availability() });
+    for (const eng of pl.order.length ? pl.order : [null]) {
+      const o = eng ? await RCAE.optsFor(eng) : { tier: "deep" };
+      if (!o) continue;
+      const ai = await withSoftTimeout(classifyJSON({
+        system: "You are a Kubernetes capacity engineer sizing a container's memory after an OOM kill. Use only the measurements given. Output JSON only.",
+        prompt: `Container ${container} of ${ns}/${wname} was OOM-killed at a ${limitMi} Mi limit (request ${requestMi ?? "not set"} Mi).
+Measured (7 days, all pods): peak ${rec.measured.peakMi ?? "unknown"} Mi, p95 ${rec.measured.p95Mi ?? "unknown"} Mi, growth ${rec.measured.growthMiPerH ?? "unknown"} Mi/h.
+Largest node: ${facts.maxNodeMi ?? "unknown"} Mi allocatable. LimitRange max: ${facts.limitRangeMaxMi ?? "none"} Mi. Quota left: ${facts.quotaLeftMi ?? "none"} Mi.
+Signal: ${d?.signal || "OOMKilled"}.
+Calculated recommendation: limit ${rec.limitMi} Mi${rec.requestMi ? `, request ${rec.requestMi} Mi` : ""} because: ${rec.basis.join("; ")}.
+The limit must be between ${rec.floorMi} and ${rec.maxMi} Mi. Review it: keep it or change it, and say why in one sentence that cites the measurements.
+JSON: {"limitMi": <number>, "reasoning": "..."}`,
+        maxTokens: 250, ...o,
+      }), 30_000, null);
+      if (ai?.limitMi) { rec = MS.acceptAI(rec, ai); rec.ai = rec.ai ? { ...rec.ai, engine: eng || "default" } : null; break; }
+    }
+  } catch { /* the calculated value stands */ }
+  return rec;
 }

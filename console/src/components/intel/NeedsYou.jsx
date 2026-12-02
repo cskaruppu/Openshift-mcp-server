@@ -116,6 +116,13 @@ function Card({ s, cluster, busy, onAct, onInsights }) {
               {s.dryRunOk ? <span className="ny-ok">✓ dry run passed</span> : <span>dry run not run yet</span>}
               {rem.reversible && <span>undo kept for 7 days</span>}
             </div>
+            {rem.sizing && (
+              <details className="ny-size">
+                <summary>Why {rem.afterMemory}{rem.afterRequest ? ` (request ${rem.afterRequest})` : ""}? <span className="gr-muted">{rem.sizing.ai?.used ? "measured · AI-reviewed" : rem.sizing.measured?.peakMi != null ? "measured use" : "no usage history"} · confidence {rem.sizing.confidence}</span></summary>
+                <ul>{rem.sizing.basis.map((b, i) => <li key={i}>{b}</li>)}</ul>
+                {rem.sizing.ai && <p>{rem.sizing.ai.used ? <><b>AI review:</b> {rem.sizing.ai.reasoning}</> : <><b>AI suggested {rem.sizing.ai.limitMi} Mi</b> — not used: {rem.sizing.ai.why}.</>}</p>}
+              </details>
+            )}
           </> : <p className="ny-big">No safe automatic fix. {s.escalationReason || "A person needs to look at this."}</p>}
         </section>
       </div>

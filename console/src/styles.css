@@ -11285,3 +11285,7 @@ body:not(.light-theme) .pl-cat.ai { color: #a98bf2; }
 .au-ag { border: 1px solid var(--vc-line); border-radius: 12px; padding: 12px; background: var(--vc-surface); text-align: center; display: flex; flex-direction: column; gap: 3px; font-size: .78rem; color: var(--vc-ink-2); }
 .au-ag b { color: var(--vc-ink); font-size: .9rem; } .au-ag small { font-size: .68rem; color: #16884a; }
 .au-ag.off small { color: var(--vc-ink-3); } .au-ag.self { border: 2px solid var(--tcs-blue-dark, #1559b4); background: rgba(47,127,224,.06); }
+.ny-size { margin-top: 8px; font-size: .76rem; }
+.ny-size summary { cursor: pointer; font-weight: 700; color: var(--vc-ink); }
+.ny-size ul { margin: 6px 0 0; padding-left: 18px; color: var(--vc-ink-2); display: flex; flex-direction: column; gap: 3px; }
+.ny-size p { margin: 6px 0 0; color: var(--vc-ink-2); }
