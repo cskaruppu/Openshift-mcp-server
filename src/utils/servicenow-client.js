@@ -334,6 +334,21 @@ export async function getIncidentState(sysId) {
   }
 }
 
+/**
+ * Does this incident exist on the configured instance? true / false, or null
+ * when it cannot be told (network, auth). Used to spot tickets raised in a
+ * previous ServiceNow instance.
+ */
+export async function ticketExists(sysId) {
+  if (!sysId) return false;
+  try {
+    const res = await snowFetch(`/now/table/incident/${sysId}?sysparm_fields=sys_id`, { timeoutMs: 15000 });
+    return !!res?.result?.sys_id;
+  } catch (e) {
+    return /ServiceNow API 404/.test(e.message) ? false : null;
+  }
+}
+
 export async function getRecord(table, sysId) {
   return snowFetch(`/now/table/${table}/${sysId}`);
 }

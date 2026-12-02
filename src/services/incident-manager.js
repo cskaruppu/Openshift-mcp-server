@@ -1,4 +1,8 @@
 import { query as dbQuery, isEnabled as dbEnabled } from "../utils/db.js";
+import { sameCluster, clusterAliases } from "../utils/cluster-id.js";
+
+// The cluster column, with older rows (no value) counted as the hub's own.
+const CLUSTER_SQL = "LOWER(COALESCE(NULLIF(cluster, ''), 'local'))";
 
 const RING_MAX = 200;
 const DEFAULT_RETENTION_DAYS = 90;
@@ -329,7 +333,7 @@ export async function listIncidents(filters = {}) {
     if (assignee) { conditions.push(`assignee = $${idx++}`); params.push(assignee); }
     if (fromDate) { conditions.push(`created_at >= $${idx++}`); params.push(fromDate); }
     if (toDate) { conditions.push(`created_at <= $${idx++}`); params.push(toDate); }
-    if (cluster && cluster !== "all") { conditions.push(`cluster = $${idx++}`); params.push(cluster); }
+    if (cluster && cluster !== "all") { conditions.push(`${CLUSTER_SQL} = ANY($${idx++})`); params.push(clusterAliases(cluster)); }
 
     const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
 
@@ -351,15 +355,16 @@ export async function listIncidents(filters = {}) {
   if (assignee) filtered = filtered.filter((e) => e.assignee === assignee);
   if (fromDate) filtered = filtered.filter((e) => new Date(e.created_at) >= new Date(fromDate));
   if (toDate) filtered = filtered.filter((e) => new Date(e.created_at) <= new Date(toDate));
-  if (cluster && cluster !== "all") filtered = filtered.filter((e) => (e.cluster || "local") === cluster);
+  if (cluster && cluster !== "all") filtered = filtered.filter((e) => sameCluster(e.cluster, cluster));
 
   const total = filtered.length;
   const incidents = filtered.slice().reverse().slice(offset, offset + limit);
   return { incidents, total };
 }
 
-export async function getIncidentStats({ days = 30, cluster } = {}) {
-  const cutoff = new Date(Date.now() - days * 24 * 60 * 60 * 1000);
+export async function getIncidentStats({ days = 30, cluster, since = null } = {}) {
+  // After a Start fresh, figures count from that moment.
+  const cutoff = new Date(Math.max(Date.now() - days * 24 * 60 * 60 * 1000, since ? Date.parse(since) || 0 : 0));
   const weekAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
 
   if (await dbEnabled()) {
@@ -367,11 +372,12 @@ export async function getIncidentStats({ days = 30, cluster } = {}) {
     const cutoffIso = cutoff.toISOString();
     const weekIso = weekAgo.toISOString();
     const cFilter = cluster && cluster !== "all";
-    const cWhere = cFilter ? " AND cluster = $2" : "";
-    const cParams = cFilter ? [cutoffIso, cluster] : [cutoffIso];
-    const cOpenParams = cFilter ? [cluster] : [];
-    const cOpenWhere = cFilter ? " AND cluster = $1" : "";
-    const weekParams = cFilter ? [weekIso, cluster] : [weekIso];
+    const al = cFilter ? clusterAliases(cluster) : null;
+    const cWhere = cFilter ? ` AND ${CLUSTER_SQL} = ANY($2)` : "";
+    const cParams = cFilter ? [cutoffIso, al] : [cutoffIso];
+    const cOpenParams = cFilter ? [al] : [];
+    const cOpenWhere = cFilter ? ` AND ${CLUSTER_SQL} = ANY($1)` : "";
+    const weekParams = cFilter ? [weekIso, al] : [weekIso];
 
     const [totalRes, openRes, bySev, byStat, mttrRes, weekRes] = await Promise.all([
       dbQuery(`SELECT COUNT(*)::int AS count FROM incidents WHERE created_at >= $1${cWhere}`, cParams),
@@ -392,7 +398,8 @@ export async function getIncidentStats({ days = 30, cluster } = {}) {
         // turn "time to resolve" into "age of the backlog", so they are left out.
         `SELECT AVG(EXTRACT(EPOCH FROM (resolved_at - created_at)) / 60.0) AS mttr
          FROM incidents WHERE resolved_at IS NOT NULL AND created_at >= $1${cWhere}
-           AND COALESCE(resolution_note, '') NOT LIKE 'Closed by register clean-up%'`,
+           AND COALESCE(resolution_note, '') NOT LIKE 'Closed by register clean-up%'
+           AND COALESCE(resolution_note, '') NOT LIKE 'Archived by Start fresh%'`,
         cParams
       ),
       dbQuery(`SELECT COUNT(*)::int AS count FROM incidents WHERE created_at >= $1${cWhere}`, weekParams),
@@ -410,7 +417,7 @@ export async function getIncidentStats({ days = 30, cluster } = {}) {
   }
 
   let base = _ring;
-  if (cluster && cluster !== "all") base = base.filter((e) => (e.cluster || "local") === cluster);
+  if (cluster && cluster !== "all") base = base.filter((e) => sameCluster(e.cluster, cluster));
   const recent = base.filter((e) => new Date(e.created_at) >= cutoff);
   const open = base.filter((e) => e.status !== "resolved" && e.status !== "closed");
   const week = base.filter((e) => new Date(e.created_at) >= weekAgo);
@@ -426,7 +433,7 @@ export async function getIncidentStats({ days = 30, cluster } = {}) {
       .sort((a, b) => b.count - a.count);
   };
 
-  const resolved = recent.filter((e) => e.resolved_at && !String(e.resolution_note || "").startsWith("Closed by register clean-up"));
+  const resolved = recent.filter((e) => e.resolved_at && !/^(Closed by register clean-up|Archived by Start fresh)/.test(String(e.resolution_note || "")));
   let avgMTTR = null;
   if (resolved.length > 0) {
     const totalMins = resolved.reduce(
@@ -573,12 +580,12 @@ async function openRows(cluster) {
     const cf = cluster && cluster !== "all";
     const res = await dbQuery(
       `SELECT incident_id, title, severity, status, cluster, created_at, updated_at, timeline->0 AS first
-         FROM incidents WHERE status = ANY($1)${cf ? " AND cluster = $2" : ""}`,
-      cf ? [OPEN_STATUSES, cluster] : [OPEN_STATUSES]
+         FROM incidents WHERE status = ANY($1)${cf ? ` AND ${CLUSTER_SQL} = ANY($2)` : ""}`,
+      cf ? [OPEN_STATUSES, clusterAliases(cluster)] : [OPEN_STATUSES]
     );
     return (res?.rows || []).map((r) => ({ ...r, timeline: r.first ? [typeof r.first === "string" ? JSON.parse(r.first) : r.first] : [] }));
   }
-  return _ring.filter((e) => OPEN_STATUSES.includes(e.status) && (!cluster || cluster === "all" || (e.cluster || "local") === cluster));
+  return _ring.filter((e) => OPEN_STATUSES.includes(e.status) && (!cluster || cluster === "all" || sameCluster(e.cluster, cluster)));
 }
 
 /**
@@ -676,3 +683,67 @@ export async function findOpenIncident({ title, declaredBy, cluster = "local" })
 
 /** For tests: seed the in-memory register. */
 export function _seedIncidentsForTest(rows) { _ring.length = 0; _ring.push(...rows); }
+
+
+/* ───────────── Start fresh: archive the register up to a moment ───────────── */
+
+const ARCHIVE_NOTE = (id) => `Archived by Start fresh (${id})`;
+
+/** Open records of a cluster created up to `before`, for the preview. */
+export async function openRecordsBefore(cluster, before) {
+  const t = Date.parse(before || new Date().toISOString());
+  return (await openRows(cluster)).filter((r) => Date.parse(r.created_at) <= t);
+}
+
+/**
+ * Close every open record of the cluster created up to `before`, with a note
+ * naming the reset. Returns [{ id, status }] so the reset can be undone.
+ */
+export async function archiveOpenRecords({ cluster, before, resetId, actor = "system" }) {
+  const rows = await openRecordsBefore(cluster, before);
+  const now = new Date().toISOString();
+  const event = { ts: now, actor, action: "closed", note: ARCHIVE_NOTE(resetId) };
+  const done = rows.map((r) => ({ id: r.incident_id, status: r.status }));
+  if (await dbEnabled()) {
+    for (let i = 0; i < done.length; i += 500) {
+      const ids = done.slice(i, i + 500).map((d) => d.id);
+      await dbQuery(
+        `UPDATE incidents SET status = 'closed', updated_at = $1, resolution_note = $2, timeline = timeline || $3::jsonb
+          WHERE incident_id = ANY($4) AND status = ANY($5)`,
+        [now, ARCHIVE_NOTE(resetId), JSON.stringify([event]), ids, OPEN_STATUSES]
+      );
+    }
+  } else {
+    for (const d of done) {
+      const e = _ring.find((x) => x.incident_id === d.id);
+      if (!e) continue;
+      Object.assign(e, { status: "closed", updated_at: now, resolution_note: ARCHIVE_NOTE(resetId) });
+      e.timeline = [...(e.timeline || []), event];
+    }
+  }
+  return done;
+}
+
+/** Undo: put the records back in the status they had. */
+export async function restoreArchivedRecords(items = [], { resetId, actor = "system" } = {}) {
+  const now = new Date().toISOString();
+  const event = { ts: now, actor, action: "reopened", note: `Start fresh ${resetId} undone` };
+  let n = 0;
+  for (const it of items) {
+    if (await dbEnabled()) {
+      const r = await dbQuery(
+        `UPDATE incidents SET status = $1, updated_at = $2, resolution_note = NULL, timeline = timeline || $3::jsonb
+          WHERE incident_id = $4 AND resolution_note = $5`,
+        [it.status, now, JSON.stringify([event]), it.id, ARCHIVE_NOTE(resetId)]
+      );
+      n += r?.rowCount || 0;
+    } else {
+      const e = _ring.find((x) => x.incident_id === it.id && x.resolution_note === ARCHIVE_NOTE(resetId));
+      if (!e) continue;
+      Object.assign(e, { status: it.status, updated_at: now, resolution_note: null });
+      e.timeline = [...(e.timeline || []), event];
+      n++;
+    }
+  }
+  return n;
+}

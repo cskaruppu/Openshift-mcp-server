@@ -10,6 +10,7 @@ import { SopRunner } from "../components/SopRunner";
 import { OpsHeader, OpsSide, OPS_SUBS, RegisterCleanup } from "../components/intel/AIOps";
 import AiQuality from "../components/intel/AiQuality";
 import AutoRemediation, { AutoFixed, PolicyNote, RcaEvidence } from "../components/intel/AutoRemediation";
+import { FreshStartDialog, FreshBanner, ArchiveList } from "../components/intel/FreshStart";
 
 const SEV = { critical: "#ef4444", warning: "#f59e0b", info: "#3b82f6" };
 // How long a closed incident keeps its card — and therefore its CLI transcript
@@ -89,6 +90,8 @@ export function IntelligenceView() {
   const detected = useMemo(() => (Array.isArray(detectData?.incidents) ? detectData.incidents : []), [detectData]);
   const dStats = detectData?.stats || {};
   const sessions = useMemo(() => (Array.isArray(sessData?.sessions) ? sessData.sessions : []), [sessData]);
+  const [freshOpen, setFreshOpen] = useState(false);
+  const [archView, setArchView] = useState("since");
   const awaiting = useMemo(() => sessions.filter((s) => s.state === "awaiting_approval"), [sessions]);
   const liveSessions = useMemo(() => sessions.filter((s) => s.state !== "closed"), [sessions]);
   // A closed session still carries the evidence for what was done — the CLI
@@ -621,8 +624,14 @@ export function IntelligenceView() {
           opsTab={opsTab} opsSub={opsSub} onTab={(t) => goOps(t)} onSub={(sb) => goOps(opsTab, sb)}
           onSettings={() => goOps("automation", "policy")}
           onRefresh={() => { handleRefresh(); refetchDetect(); refetchSessions(); }}
+          onFreshStart={() => setFreshOpen(true)}
           onLayout={() => switchLayout("focused")} />
       )}
+      {ops && <FreshBanner fresh={sessData?.freshStart} cluster={cluster} view={archView} onView={setArchView} canAdmin
+        onUndone={() => { setArchView("since"); refetchSessions(); refetchInc(); refetchIncStats(); }} />}
+      {ops && sessData?.freshStart && archView === "archive" && <ArchiveList cluster={cluster} />}
+      {freshOpen && <FreshStartDialog cluster={cluster} onClose={() => setFreshOpen(false)}
+        onDone={() => { setFreshOpen(false); setArchView("since"); refetchSessions(); refetchInc(); refetchIncStats(); refetchDetect(); }} />}
       {!ops && <>
 
       {/* ═══ HERO ═══ */}

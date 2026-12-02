@@ -2417,6 +2417,37 @@ async function startSSE() {
       const { kvStore } = await import("./utils/kv-store.js");
       AR.configureAutoRemediation({ store: kvStore });
     } catch (e) { console.error("[auto-remediation] store not configured:", e.message); }
+    // AI Operations: Start fresh records, live checks per cluster, automatic
+    // expiry of stale incidents, and tickets from a previous ServiceNow instance.
+    try {
+      const ORCH = await import("./services/incident-orchestrator.js");
+      const RS = await import("./services/ai-ops-reset.js");
+      const { kvStore } = await import("./utils/kv-store.js");
+      RS.configureReset({ store: kvStore });
+      ORCH.setClusterRunner((c, fn) => withClusterContext(new URL(`http://hub/?cluster=${encodeURIComponent(c || "local")}`), fn));
+      // The ServiceNow instance last seen: if it changed while the hub was down, mark the old tickets.
+      const cur = ORCH.currentSnowInstance();
+      const last = await kvStore.get("servicenow_instance_last").catch(() => null);
+      if (cur && last?.host && last.host !== cur) {
+        const n = await ORCH.markOtherInstanceTickets(last.host);
+        console.log(`[servicenow] instance changed ${last.host} → ${cur}: ${n} ticket(s) from the previous instance will not be updated`);
+      }
+      if (cur) await kvStore.set("servicenow_instance_last", { host: cur, at: new Date().toISOString() }).catch(() => {});
+      const hours = Math.max(1, Number(process.env.INCIDENT_STALE_HOURS || 24));
+      const keepDays = Math.max(1, Number(process.env.INCIDENT_KEEP_CLOSED_DAYS || 7));
+      const tick = async () => {
+        try {
+          const r = await ORCH.expireStale({ staleHours: hours, keepClosedDays: keepDays });
+          if (r.cleared.length || r.archived) console.log(`[incident-expiry] ${r.cleared.length} closed (no longer on the cluster), ${r.kept.length} still there, ${r.archived} finished incident(s) archived`);
+          await ORCH.purgeArchived({ days: Math.max(7, Number(process.env.INCIDENT_ARCHIVE_DAYS || 90)) });
+        } catch (e) { console.error("[incident-expiry]", e.message); }
+      };
+      if (String(process.env.INCIDENT_EXPIRY || "on").toLowerCase() !== "off") {
+        const t = setInterval(tick, 30 * 60_000); if (t.unref) t.unref();
+        setTimeout(tick, 5 * 60_000).unref?.();
+        console.log(`[incident-expiry] waiting incidents re-checked after ${hours} h without activity; finished ones archived after ${keepDays} d`);
+      }
+    } catch (e) { console.error("[ai-ops-reset] not configured:", e.message); }
     // AI answer accuracy: history and review queue in the hub's store; nightly run.
     if (MCP_MODE !== "spoke") {
       try {
@@ -3785,15 +3816,55 @@ async function startSSE() {
     // ── Autonomous incident sessions (Phase 2) ────────────────────────────
     // Managed lifecycle: promote a detection → RCA → ServiceNow INC → fix →
     // dry-run → AWAITING_APPROVAL → (human click) → apply → verify → close.
+    // ── Start fresh (per cluster): preview · run · undo · archive download ──
+    if (url.pathname === "/api/intelligence/fresh-start" || url.pathname.startsWith("/api/intelligence/fresh-start/")) {
+      const RS = await import("./services/ai-ops-reset.js");
+      const cl = requestedCluster(url);
+      const who = req.user?.name || (getAuthMode() === "none" ? "admin" : "anonymous");
+      try {
+        if (req.method === "GET" && url.pathname === "/api/intelligence/fresh-start") {
+          const pv = await RS.preview(cl);
+          return sendJson(res, 200, { ...pv, sessions: undefined, records: undefined, canManage: checkPermission(req, "manage") });
+        }
+        if (req.method === "GET" && url.pathname === "/api/intelligence/fresh-start/archive.csv") {
+          const { listArchivedSessions } = await import("./services/incident-orchestrator.js");
+          const data = url.searchParams.get("which") === "archived"
+            ? { sessions: (await listArchivedSessions({ cluster: cl, limit: 5000 })).map((s) => ({ ...s, detectedAt: s.detectedAt })), records: [] }
+            : await RS.preview(cl);
+          res.writeHead(200, { "Content-Type": "text/csv; charset=utf-8", "Content-Disposition": `attachment; filename=ai-operations-${cl}-${new Date().toISOString().slice(0, 10)}.csv` });
+          return res.end(RS.toCsv(data));
+        }
+        if (req.method !== "POST") return sendJson(res, 405, { error: "Method not allowed" });
+        if (!checkPermission(req, "manage")) return sendJson(res, 403, { error: "Start fresh needs the Admin role" });
+        if (enforceRateLimit(req, res, { burst: 2, refillPerSec: 0.02 })) return;
+        const b = await readJsonBody(req).catch(() => ({}));
+        if (url.pathname === "/api/intelligence/fresh-start") {
+          const out = await RS.run(cl, { by: who, recheck: b.recheck !== false, keepWaiting: !!b.keepWaiting });
+          logAuditTrailEvent({ type: "action_taken", severity: "warning", title: `AI Operations started fresh on ${cl}: ${out.counts.archivedSessions} incidents and ${out.counts.archivedRecords} register records archived`, details: { id: out.id, counts: out.counts, recheck: out.recheck, servicenow: out.snowInstance }, username: who, source: "ai-operations" }).catch(() => {});
+          return sendJson(res, 200, out);
+        }
+        if (url.pathname === "/api/intelligence/fresh-start/undo") {
+          const out = await RS.undo(cl, { by: who });
+          logAuditTrailEvent({ type: "action_taken", severity: "info", title: `AI Operations fresh start undone on ${cl}: ${out.sessions} incidents and ${out.records} records restored`, details: out, username: who, source: "ai-operations" }).catch(() => {});
+          return sendJson(res, 200, out);
+        }
+        return sendJson(res, 404, { error: "Unknown fresh-start action" });
+      } catch (e) { return sendJson(res, e.status || 500, { error: e.message }); }
+    }
+    if (url.pathname === "/api/intelligence/incident-sessions" && req.method === "GET" && url.searchParams.get("archived") === "1") {
+      const { listArchivedSessions } = await import("./services/incident-orchestrator.js");
+      return sendJson(res, 200, { sessions: await listArchivedSessions({ cluster: requestedCluster(url) }), archived: true });
+    }
     if (url.pathname === "/api/intelligence/incident-sessions" && req.method === "GET") {
       try {
         const { listSessions, ticketBudgetStatus } = await import("./services/incident-orchestrator.js");
+        const freshStart = await (await import("./services/ai-ops-reset.js")).lastReset(requestedCluster(url)).catch(() => null);
         const sessions = await listSessions({
           cluster: requestedCluster(url),
           state: url.searchParams.get("state") || undefined,
         });
         return sendJson(res, 200, {
-          sessions,
+          sessions, freshStart: freshStart ? { ...freshStart, records: undefined } : null,
           awaitingApproval: sessions.filter((s) => s.state === "awaiting_approval").length,
           selfHealed: sessions.filter((s) => s.selfHealed).length,
           autoActEnabled: featureFlags.incidentAutoAct(),
@@ -6687,7 +6758,19 @@ spec:
       return;
     }
     if (url.pathname === "/api/settings/servicenow" && req.method === "POST") {
+      // A new instance: tickets raised in the previous one are never updated again.
+      const ORCHs = await import("./services/incident-orchestrator.js");
+      const prevSnow = ORCHs.currentSnowInstance();
       await handleServiceNowSettingsPost(req, res);
+      const nowSnow = ORCHs.currentSnowInstance();
+      if (prevSnow && nowSnow && prevSnow !== nowSnow) {
+        try {
+          const n = await ORCHs.markOtherInstanceTickets(prevSnow);
+          const { kvStore } = await import("./utils/kv-store.js");
+          await kvStore.set("servicenow_instance_last", { host: nowSnow, at: new Date().toISOString(), previous: prevSnow });
+          logAuditTrailEvent({ type: "config_change", severity: "info", title: `ServiceNow instance changed: ${prevSnow} → ${nowSnow}`, details: { previousInstanceTickets: n }, username: req.user?.name || "admin", source: "servicenow" }).catch(() => {});
+        } catch (e) { console.error("[servicenow] marking previous-instance tickets:", e.message); }
+      }
       return;
     }
     if (url.pathname === "/api/settings/servicenow/test" && req.method === "POST") {
@@ -11384,7 +11467,8 @@ spec:
       try {
         const days = parseInt(url.searchParams.get("days") || "30", 10);
         const incCluster = requestedCluster(url);
-        sendJson(res, 200, await getLifecycleIncidentStats({ days, cluster: incCluster }));
+        const fs = await (await import("./services/ai-ops-reset.js")).lastReset(incCluster).catch(() => null);
+        sendJson(res, 200, { ...(await getLifecycleIncidentStats({ days, cluster: incCluster, since: fs?.at || null })), since: fs?.at || null });
       } catch (err) { sendJson(res, 500, { error: err.message }); }
       return;
     }
@@ -12221,7 +12305,7 @@ spec:
       const result = await detectIncidents();
 
       // 1. Self-heal first, so a condition that cleared never gets re-opened.
-      const healed = await reconcileSelfHealed(result.activeSignatures || []);
+      const healed = await reconcileSelfHealed(result.activeSignatures || [], { cluster: "local" });
       if (healed.length) {
         console.log(`[incident-loop] self-healed & closed: ${healed.map(h => h.incidentNumber || h.id).join(", ")}`);
       }

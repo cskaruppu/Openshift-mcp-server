@@ -22,3 +22,9 @@ export function sameCluster(recordCluster, selected) {
 
 /** The cluster a hub-local request is about: the ?cluster value, else the hub's own. */
 export const requestedCluster = (url) => url.searchParams.get("cluster") || "local";
+
+/** Every lower-case name a cluster's rows may carry (for SQL `= ANY($n)`). */
+export function clusterAliases(c) {
+  const k = clusterKey(c);
+  return k === "local" ? ["local", hubAgent()] : [k];
+}

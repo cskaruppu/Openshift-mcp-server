@@ -39,7 +39,7 @@ export const OPS_SUBS = {
   ],
 };
 
-export function OpsHeader({ cluster, flow, counts, monitoring, autoAct, opsTab, opsSub, onTab, onSub, onSettings, onRefresh, onLayout }) {
+export function OpsHeader({ cluster, flow, counts, monitoring, autoAct, opsTab, opsSub, onTab, onSub, onSettings, onRefresh, onLayout, onFreshStart }) {
   const subs = OPS_SUBS[opsTab] || [];
   return (
     <div className="aio-head">
@@ -53,6 +53,7 @@ export function OpsHeader({ cluster, flow, counts, monitoring, autoAct, opsTab, 
           <span className="aio-pill">Autonomy: <b className={autoAct ? "ok" : ""}>{autoAct ? "Tickets automatic · fixes approved" : "Shadow mode"}</b></span>
           <button className="aio-btn" onClick={onSettings}>Automation settings</button>
           <button className="aio-btn" onClick={onRefresh}>Refresh</button>
+          {onFreshStart && <button className="aio-btn" onClick={onFreshStart} title="Archive this cluster's incidents up to now and count again from now">Start fresh…</button>}
         </div>
       </div>
 

@@ -39,6 +39,7 @@ import {
   createIncident, resolveIncident, updateRecord, findOpenIncidentByCorrelation, getIncidentState,
   findOpenIncidentsByCorrelation, linkDuplicateIncident, closeDuplicateIncident,
   attachFile, SNOW_CORRELATION_MARKER,
+  ticketExists,
 } from "../utils/servicenow-client.js";
 import { isServiceNowEnabled } from "./action-workflow.js";
 import { query, isEnabled as dbEnabled } from "../utils/db.js";
@@ -180,7 +181,7 @@ async function hydrate() {
   if (!(await initTable())) return;
   try {
     const r = await query(
-      `SELECT data FROM incident_sessions WHERE state <> 'closed' ORDER BY updated_at DESC LIMIT 100`
+      `SELECT data FROM incident_sessions WHERE state <> 'closed' AND NOT (data ? 'archived') ORDER BY updated_at DESC LIMIT 100`
     );
     for (const row of r?.rows || []) {
       const s = row.data;
@@ -1170,6 +1171,7 @@ export async function promoteDetection(detection, { cluster = "local", actor = "
           await transition(session, S.INC_RAISED, {
             incidentNumber: reused.number || null,
             incidentSysId: reused.sys_id,
+            snowInstance: currentSnowInstance(),
             incidentRaisedAt: nowIso(),
             reusedExistingTicket: true,
             itilPriority: (ITIL_MATRIX[session.severity] || {}).label || null,
@@ -1198,6 +1200,7 @@ export async function promoteDetection(detection, { cluster = "local", actor = "
           await transition(session, S.INC_RAISED, {
             incidentNumber: rec?.number || null,
             incidentSysId: rec?.sys_id || null,
+            snowInstance: currentSnowInstance(),
             incidentRaisedAt: nowIso(),
             itilPriority: m.label,
           });
@@ -1519,7 +1522,7 @@ async function runRemediationChain(session) {
     session.duplicateGroup = dupes;
 
     // Close the ticket with the full RCA as close notes.
-    if (session.incidentSysId && isServiceNowEnabled()) {
+    if (ticketLive(session)) {
       try {
         await resolveIncident(session.incidentSysId, {
           closeNotes: renderRCADocument(session),
@@ -1548,7 +1551,7 @@ async function runRemediationChain(session) {
 }
 
 async function noteOnTicket(session, text) {
-  if (!session.incidentSysId || !isServiceNowEnabled()) return;
+  if (!ticketLive(session)) return;
   try { await updateRecord("incident", session.incidentSysId, { work_notes: text }); } catch { /* best effort */ }
 }
 
@@ -1561,7 +1564,7 @@ async function noteOnTicket(session, text) {
  */
 async function attachRCAReports(session) {
   const out = { html: false, pdf: false };
-  if (!session.incidentSysId || !isServiceNowEnabled()) return out;
+  if (!ticketLive(session)) return out;
   if (process.env.INCIDENT_ATTACH_RCA === "false") return out;
   const base = `RCA_${session.incidentNumber || session.id}`;
   try {
@@ -1595,7 +1598,7 @@ async function attachRCAReports(session) {
  */
 async function handleDuplicateGroup(session, { autoClose } = {}) {
   const result = { primary: session.incidentNumber || null, linked: [], closed: [], humanOwned: [] };
-  if (!session.incidentSysId || !isServiceNowEnabled()) return result;
+  if (!ticketLive(session)) return result;
   let group = [];
   try { group = await findOpenIncidentsByCorrelation(session.signature); } catch { return result; }
   const others = group.filter((g) => g.sys_id !== session.incidentSysId);
@@ -1723,11 +1726,14 @@ const PRE_ACTION = new Set([S.DETECTED, S.TRIAGED, S.INC_RAISED, S.FIX_PROPOSED,
  * whose signature has been absent for SELF_HEAL_CONFIRM_SCANS consecutive scans.
  * @returns {Promise<Array>} sessions that were auto-closed
  */
-export async function reconcileSelfHealed(activeSignatures = []) {
+export async function reconcileSelfHealed(activeSignatures = [], { cluster = "local" } = {}) {
   await hydrate();
   const active = new Set(activeSignatures);
   const healed = [];
   for (const session of _sessions.values()) {
+    // Only the scanned cluster's incidents: another cluster's signal is not
+    // "cleared" just because this cluster does not show it.
+    if (!sameCluster(session.cluster, cluster)) continue;
     if (!PRE_ACTION.has(session.state)) { _clearedStreak.delete(session.id); continue; }
     if (active.has(session.signature)) { _clearedStreak.delete(session.id); continue; }
     const streak = (_clearedStreak.get(session.id) || 0) + 1;
@@ -1738,7 +1744,7 @@ export async function reconcileSelfHealed(activeSignatures = []) {
     try {
       const verification = { ok: true, summary: `Condition cleared on its own — "${session.signal}" no longer detected across ${streak} consecutive scans. No remediation was applied.`, attempts: streak, selfHealed: true };
       await transition(session, S.RESOLVED, { verification, resolvedAt: nowIso(), selfHealed: true });
-      if (session.incidentSysId && isServiceNowEnabled()) {
+      if (ticketLive(session)) {
         session.rcaAttachments = await attachRCAReports(session);
         session.duplicateGroup = await handleDuplicateGroup(session, { autoClose: autoCloseDuplicates() });
         try {
@@ -1781,7 +1787,14 @@ export async function reconcileExternalClosures() {
     if (TERMINAL.has(session.state)) continue;
     // Only pre-action states: never abandon a session mid-apply/verify.
     if (!PRE_ACTION.has(session.state)) continue;
-    if (!session.incidentSysId) continue;
+    if (!ticketLive(session)) continue;
+    if (!session.snowInstance) {
+      // Raised before tickets recorded their instance: if the current instance
+      // does not have it, it belongs to a previous one — never touch it again.
+      const exists = await ticketExists(session.incidentSysId);
+      if (exists === false) { session.previousInstance = true; await persist(session); continue; }
+      if (exists === true) { session.snowInstance = currentSnowInstance(); await persist(session); }
+    }
     let st = null;
     try { st = await getIncidentState(session.incidentSysId); } catch { continue; }
     if (!st || !st.terminal) continue;
@@ -1811,7 +1824,7 @@ export async function reconcileExternalClosures() {
 export async function autoPromoteDetections(detections = [], { cluster = "local" } = {}) {
   if (!flags.incidentAutoAct()) return { enabled: false, promoted: [], skipped: detections.length };
   await hydrate();
-  const managed = new Set([..._sessions.values()].filter((s) => !TERMINAL.has(s.state)).map((s) => s.signature));
+  const managed = new Set([..._sessions.values()].filter((s) => !TERMINAL.has(s.state) && sameCluster(s.cluster, cluster)).map((s) => s.signature));
   const promoted = [];
   const skipped = [];
   for (const d of detections) {
@@ -1967,7 +1980,7 @@ export async function revertChange(changeId, { dryRun = false, actor = "operator
   // Keep the incident record honest — the ticket may already be closed.
   if (change.incidentNumber) {
     const sess = [..._sessions.values()].find((x) => x.id === change.sessionId);
-    if (sess?.incidentSysId && isServiceNowEnabled()) {
+    if (ticketLive(sess)) {
       try {
         await updateRecord("incident", sess.incidentSysId, {
           work_notes: `Remediation REVERTED by ${actor}.\nCommand: ${command}\nVerification: ${verification.summary}\n` +
@@ -1998,7 +2011,7 @@ export async function listSessions({ cluster, state } = {}) {
 
 export async function getIncidentSession(sessionId) {
   await hydrate();
-  return _sessions.get(sessionId) || null;
+  return _sessions.get(sessionId) || _archived.get(sessionId) || null;
 }
 
 /** RCA document for a session, for download/attachment. */
@@ -2026,3 +2039,168 @@ export async function getSessionRCA(sessionId) {
   const s = await getIncidentSession(sessionId);
   return s ? renderRCADocument(s) : null;
 }
+
+/* ─────────────── ServiceNow instance, Start fresh, expiry ─────────────── */
+
+/** The configured ServiceNow instance as a bare host (from Integration settings or env). */
+export function currentSnowInstance() {
+  const v = String(process.env.SERVICENOW_INSTANCE || "").trim();
+  if (!v) return null;
+  try { return new URL(/^https?:\/\//i.test(v) ? v : `https://${v}`).host.toLowerCase(); } catch { return v.toLowerCase(); }
+}
+const hostOf = (v) => { try { return new URL(/^https?:\/\//i.test(v) ? v : `https://${v}`).host.toLowerCase(); } catch { return String(v || "").toLowerCase(); } };
+
+/** May the automation still read or update this session's ticket? */
+export function ticketLive(session) {
+  if (!session?.incidentSysId || !isServiceNowEnabled()) return false;
+  if (session.previousInstance || session.archived) return false;
+  return !session.snowInstance || session.snowInstance === currentSnowInstance();
+}
+
+/**
+ * After the ServiceNow instance changed: every ticket raised before the change
+ * belongs to the previous instance and is never updated again. Returns the count.
+ */
+export async function markOtherInstanceTickets(previousInstance) {
+  await hydrate();
+  const cur = currentSnowInstance(), prev = previousInstance ? hostOf(previousInstance) : null;
+  let n = 0;
+  for (const s of [..._sessions.values(), ..._archived.values()]) {
+    if (!s.incidentSysId || s.previousInstance) continue;
+    if ((s.snowInstance && s.snowInstance !== cur) || (!s.snowInstance && prev && prev !== cur)) {
+      s.previousInstance = true; s.snowInstance = s.snowInstance || prev; await persist(s); n++;
+    }
+  }
+  return n;
+}
+
+// Archived sessions: kept (and persisted) but out of every loop and view.
+const _archived = new Map();
+let _clusterRunner = (cluster, fn) => fn();
+/** index.js provides how to run code against a given cluster (direct access / agent). */
+export function setClusterRunner(fn) { _clusterRunner = fn; }
+
+/**
+ * Is the problem behind this session still on the cluster? Runs in that cluster's context.
+ * → { verdict: "present" | "gone" | "cleared" | "unknown", detail }
+ */
+export async function checkStillPresent(session) {
+  const run = async () => {
+    if (session.kind === "node" || (!session.namespace && session.node)) {
+      const name = session.node || session.target;
+      try {
+        const n = await ocpGet(`/api/v1/nodes/${encodeURIComponent(name)}`);
+        const ready = (n?.status?.conditions || []).find((c) => c.type === "Ready")?.status === "True";
+        return ready ? { verdict: "cleared", detail: `node ${name} is Ready` } : { verdict: "present", detail: `node ${name} is not Ready` };
+      } catch (e) { return /404|not found/i.test(e.message) ? { verdict: "gone", detail: `node ${name} no longer exists` } : { verdict: "unknown", detail: e.message }; }
+    }
+    if (!session.namespace) return { verdict: "unknown", detail: "no namespace recorded" };
+    try { await ocpGet(`/api/v1/namespaces/${encodeURIComponent(session.namespace)}`); }
+    catch (e) { return /404|not found/i.test(e.message) ? { verdict: "gone", detail: `namespace ${session.namespace} no longer exists` } : { verdict: "unknown", detail: e.message }; }
+    if (session.target) {
+      const wl = await findWorkload(session.namespace, session.target).catch(() => null);
+      const snap = await captureWorkloadSnapshot(session.namespace, session.target, { excludeTerminating: true });
+      if (!wl && !(snap?.rows || []).length) return { verdict: "gone", detail: `${session.namespace}/${session.target} no longer exists` };
+      const rows = snap?.rows || [];
+      if (!rows.length) return { verdict: "cleared", detail: "no pods left for the workload" };
+      const bad = rows.filter((r) => !r.healthy);
+      return bad.length ? { verdict: "present", detail: `${bad.length} of ${rows.length} pods not healthy (${bad[0].status})` } : { verdict: "cleared", detail: `all ${rows.length} pods healthy` };
+    }
+    return { verdict: "unknown", detail: "no workload recorded" };
+  };
+  try { return (await _clusterRunner(session.cluster, run)) || { verdict: "unknown", detail: "cluster not reachable" }; }
+  catch (e) { return { verdict: "unknown", detail: e.message }; }
+}
+
+/** Sessions of a cluster that Start fresh would archive (not already archived). */
+export async function sessionsOfCluster(cluster, { before = null } = {}) {
+  await hydrate();
+  return [..._sessions.values()].filter((s) => sameCluster(s.cluster, cluster) && (!before || Date.parse(s.detectedAt || s.updatedAt || 0) <= Date.parse(before)));
+}
+
+/** Move sessions to the archive. meta = { resetId, by, reason, verdicts: {id: verdict} } */
+export async function archiveSessions(ids, { resetId, by = "operator", reason = "Start fresh", verdicts = {} } = {}) {
+  await hydrate();
+  let n = 0;
+  for (const id of ids) {
+    const s = _sessions.get(id);
+    if (!s) continue;
+    s.archived = { at: nowIso(), by, resetId, reason, check: verdicts[id] || null };
+    _sessions.delete(id); _archived.set(id, s); _clearedStreak.delete(id);
+    await persist(s); n++;
+  }
+  return n;
+}
+
+/** Undo a Start fresh: bring its sessions back. */
+export async function restoreArchived(resetId) {
+  let n = 0;
+  if (await initTable()) {
+    try {
+      const r = await query(`SELECT data FROM incident_sessions WHERE data->'archived'->>'resetId' = $1`, [resetId]);
+      for (const row of r?.rows || []) if (row.data?.id && !_archived.has(row.data.id)) _archived.set(row.data.id, row.data);
+    } catch { /* memory only */ }
+  }
+  for (const [id, s] of [..._archived]) {
+    if (s.archived?.resetId !== resetId) continue;
+    delete s.archived; _archived.delete(id); _sessions.set(id, s); await persist(s); n++;
+  }
+  return n;
+}
+
+/** Archived sessions of a cluster (the "Everything (archive)" view). */
+export async function listArchivedSessions({ cluster, limit = 200 } = {}) {
+  const out = new Map([..._archived].filter(([, s]) => sameCluster(s.cluster, cluster)));
+  if (await initTable()) {
+    try {
+      const r = await query(`SELECT data FROM incident_sessions WHERE data ? 'archived' ORDER BY updated_at DESC LIMIT $1`, [Math.min(1000, limit * 3)]);
+      for (const row of r?.rows || []) if (row.data?.id && sameCluster(row.data.cluster, cluster)) out.set(row.data.id, row.data);
+    } catch { /* memory only */ }
+  }
+  return [...out.values()].sort((a, b) => Date.parse(b.updatedAt || 0) - Date.parse(a.updatedAt || 0)).slice(0, limit);
+}
+
+/** Remove archived sessions older than the retention (default 90 days). */
+export async function purgeArchived({ days = 90 } = {}) {
+  const cut = Date.now() - days * 86400000;
+  let n = 0;
+  for (const [id, s] of [..._archived]) if (Date.parse(s.archived?.at || 0) < cut) { _archived.delete(id); n++; }
+  if (await initTable()) {
+    try { const r = await query(`DELETE FROM incident_sessions WHERE data ? 'archived' AND (data->'archived'->>'at')::timestamptz < $1`, [new Date(cut).toISOString()]); n = Math.max(n, r?.rowCount || 0); } catch { /* ignore */ }
+  }
+  return n;
+}
+
+/**
+ * Automatic expiry, so the page does not fill up with old records again:
+ *  - waiting incidents not updated for `staleHours` are checked on their cluster:
+ *    gone or cleared → closed as cleared; still there → kept (checked again later)
+ *  - finished (closed) incidents older than `keepClosedDays` move to the archive
+ */
+export async function expireStale({ staleHours = 24, keepClosedDays = 7, now = Date.now(), check = checkStillPresent } = {}) {
+  await hydrate();
+  const out = { cleared: [], kept: [], archived: 0 };
+  for (const s of [..._sessions.values()]) {
+    const last = Date.parse(s.lastCheckedAt || s.updatedAt || s.detectedAt || 0);
+    if (PRE_ACTION.has(s.state) && now - last > staleHours * 3600000) {
+      const r = await check(s);
+      s.lastCheckedAt = new Date(now).toISOString();
+      if (r.verdict === "gone" || r.verdict === "cleared") {
+        try {
+          await transition(s, S.RESOLVED, { resolvedAt: nowIso(), selfHealed: true, expired: true,
+            verification: { ok: true, summary: `No longer on the cluster (${r.detail}) — closed automatically after ${staleHours} h without activity. No remediation was applied.`, attempts: 0 } });
+          await noteOnTicket(s, `Closed by TCS Agentic AI: ${r.detail}. No remediation was applied.`);
+          await transition(s, S.CLOSED, { closedAt: nowIso(), ticketClosed: false });
+          out.cleared.push(s.id);
+        } catch { await persist(s); }
+      } else { await persist(s); out.kept.push(s.id); }
+    }
+    if (TERMINAL.has(s.state) && now - Date.parse(s.closedAt || s.updatedAt || 0) > keepClosedDays * 86400000) {
+      out.archived += await archiveSessions([s.id], { resetId: "auto-expiry", by: "system", reason: `Closed more than ${keepClosedDays} days ago` });
+    }
+  }
+  return out;
+}
+
+/** Test hook: put sessions in memory without a database. */
+export function _seedSessionsForTest(list = []) { _hydrated = true; _sessions.clear(); _archived.clear(); for (const s of list) _sessions.set(s.id, { history: [], ...s }); }
