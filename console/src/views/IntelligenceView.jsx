@@ -773,6 +773,9 @@ export function IntelligenceView() {
       )}
 
       {/* ═══ 1. INSIGHTS & ALERTS ═══ */}
+      {(activeTab === "insights" || activeTab === "predictions") && intelData?.unavailable && (
+        <div className="aio-note" role="status">{intelData.notice}</div>
+      )}
       {activeTab === "insights" && (
         <div className="intel-section">
           <div className="intel-tabs" style={{ marginBottom: 12 }}>
@@ -2181,7 +2184,7 @@ export function IntelligenceView() {
 
       {/* ═══ 7. TEAM PLAYBOOK ═══ */}
       {activeTab === "quality" && <AiQuality />}
-      {activeTab === "autoremediation" && <AutoRemediation />}
+      {activeTab === "autoremediation" && <AutoRemediation cluster={cluster} />}
       {activeTab === "autofixed" && <AutoFixed sessions={sessions} cluster={cluster} canWrite />}
 
       {activeTab === "playbook" && (

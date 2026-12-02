@@ -18,6 +18,7 @@
  * is immediate and needs no approval.
  */
 import yaml from "js-yaml";
+import { sameCluster } from "../utils/cluster-id.js";
 
 export const FIX_TYPES = {
   restart: { label: "Restart a stuck workload", action: "rollout_restart", risk: "low", reversible: true, about: "CrashLoopBackOff · not ready · replicas missing" },
@@ -328,11 +329,12 @@ export async function recentCounts({ cluster, namespace, target, now = Date.now(
 }
 
 /** Numbers for the page: this month. */
-export async function stats({ days = 30, now = Date.now() } = {}) {
+export async function stats({ days = 30, now = Date.now(), cluster = null } = {}) {
   const st = await state();
   const since = now - days * 86400000;
-  const acts = st.actions.filter((a) => Date.parse(a.at) >= since);
-  const outs = st.outcomes.filter((o) => Date.parse(o.at) >= since);
+  const inCl = (x) => !cluster || sameCluster(x.cluster, cluster);
+  const acts = st.actions.filter((a) => Date.parse(a.at) >= since && inCl(a));
+  const outs = st.outcomes.filter((o) => Date.parse(o.at) >= since && inCl(o));
   const auto = outs.filter((o) => o.auto);
   return {
     autoFixed: auto.filter((o) => o.result === "verified").length,

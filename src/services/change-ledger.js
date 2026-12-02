@@ -17,6 +17,7 @@
  */
 
 import { query, isEnabled as dbEnabled } from "../utils/db.js";
+import { sameCluster } from "../utils/cluster-id.js";
 
 const RETENTION_DAYS = parseInt(process.env.CHANGE_LEDGER_RETENTION_DAYS || "90", 10);
 
@@ -236,7 +237,7 @@ export async function listChanges({ cluster, limit = 100, sessionId } = {}) {
     } catch { /* ignore */ }
   }
   let out = rows;
-  if (cluster) out = out.filter((c) => c.cluster === cluster);
+  if (cluster) out = out.filter((c) => sameCluster(c.cluster, cluster));
   if (sessionId) out = out.filter((c) => c.sessionId === sessionId);
   return out.slice(0, limit);
 }

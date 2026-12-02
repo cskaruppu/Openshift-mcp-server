@@ -46,6 +46,7 @@ import { flags } from "./feature-flags.js";
 import { AUTO_REMEDIABLE_RULES } from "./incident-detector.js";
 import * as RE from "./rca-evidence.js";
 import * as AR from "./auto-remediation.js";
+import { sameCluster } from "../utils/cluster-id.js";
 
 export const INCIDENT_STATES = {
   DETECTED: "detected",
@@ -1990,7 +1991,7 @@ export async function revertChange(changeId, { dryRun = false, actor = "operator
 export async function listSessions({ cluster, state } = {}) {
   await hydrate();
   let out = [..._sessions.values()];
-  if (cluster) out = out.filter((s) => s.cluster === cluster);
+  if (cluster) out = out.filter((s) => sameCluster(s.cluster, cluster));
   if (state) out = out.filter((s) => s.state === state);
   return out.sort((a, b) => new Date(b.updatedAt) - new Date(a.updatedAt));
 }
@@ -2013,10 +2014,10 @@ export async function recordRcaFeedback(sessionId, { correct, actualCause = null
 }
 
 /** Share of RCAs confirmed right by the people who resolved the incidents. */
-export async function rcaAccuracy({ days = 30 } = {}) {
+export async function rcaAccuracy({ days = 30, cluster = null } = {}) {
   await hydrate();
   const since = Date.now() - days * 86400000;
-  const rated = [..._sessions.values()].filter((s) => s.rcaFeedback && Date.parse(s.rcaFeedback.at) >= since);
+  const rated = [..._sessions.values()].filter((s) => s.rcaFeedback && Date.parse(s.rcaFeedback.at) >= since && (!cluster || sameCluster(s.cluster, cluster)));
   const right = rated.filter((s) => s.rcaFeedback.correct).length;
   return { rated: rated.length, right, accuracy: rated.length ? Math.round((right / rated.length) * 1000) / 10 : null, days };
 }

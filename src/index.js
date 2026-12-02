@@ -380,6 +380,7 @@ export { invokeAgentTool, hasActiveChannel } from "./services/agent-bridge.js";
 
 // Hub/Spoke federation — proxy API calls to spoke MCP servers for identical results
 import { registerSpoke, unregisterSpoke, hasSpoke, getSpokeUrl, proxyToSpoke, proxyChatToSpoke, getSpokeStatus, updateSpokeHeartbeat, getAllSpokes, startSpokeMode, fedFetch } from "./services/spoke-proxy.js";
+import { sameCluster, requestedCluster } from "./utils/cluster-id.js";
 export { hasSpoke, getSpokeStatus, proxyChatToSpoke };
 
 const MCP_MODE = (process.env.MCP_MODE || "hub").toLowerCase(); // hub | spoke | control | standalone
@@ -389,6 +390,11 @@ const MCP_MODE = (process.env.MCP_MODE || "hub").toLowerCase(); // hub | spoke |
 // "local-cluster" pattern). Requests with ?cluster=local are routed to it
 // through the same spoke pipeline as every other cluster when registered.
 const HUB_AGENT_CLUSTER = process.env.HUB_AGENT_CLUSTER || "hub-cluster";
+// AI Intelligence views worked out live by each cluster's own agent (its
+// proactive monitor and predictions). These go to that cluster, never the hub's list.
+const LIVE_INTEL_RE = /^\/api\/intelligence\/(insights|predictions|dashboard)(\/|$)/;
+/** True when this process watches the cluster the request is about. */
+const servesOwnCluster = (c) => MCP_MODE === "spoke" || !c || c === "local" || String(c).toLowerCase() === HUB_AGENT_CLUSTER.toLowerCase();
 
 // ── Fleet knowledge graph helpers (hub) ──
 // The clusters whose graph the hub keeps: every registered agent, or this
@@ -3026,7 +3032,9 @@ async function startSSE() {
         p.startsWith("/api/incidents") ||
         p.startsWith("/api/change-timeline") ||
         p.startsWith("/api/actions") ||
-        p.startsWith("/api/intelligence") ||
+        // AI Intelligence records live on the hub — except the live views each
+        // cluster's own agent works out (insights, predictions, their summary).
+        (p.startsWith("/api/intelligence") && !LIVE_INTEL_RE.test(p)) ||
         p.startsWith("/api/agent") ||
         p.startsWith("/api/spoke") ||
         p.startsWith("/api/hub") ||
@@ -3544,6 +3552,14 @@ async function startSSE() {
     // -----------------------------------------------------------------------
 
     // Proactive AI insights
+    // Another cluster's insights come from its own agent (proxied above). If we
+    // got here for one, its agent is not reachable: show nothing rather than ours.
+    if (LIVE_INTEL_RE.test(url.pathname) && !servesOwnCluster(_reqCluster)) {
+      const summary = { critical: 0, warning: 0, info: 0, total: 0, lastScan: null };
+      const empty = { insights: [], summary, proactive: summary, monitoring: false, predictions: [], trends: [], knowledgeBase: kbGetStats(), automationRules: listRules().length, unavailable: true,
+        notice: `Insights and predictions for ${_reqCluster} come from its agent, which is not reachable from the hub.` };
+      return sendJson(res, 200, req.method === "GET" ? empty : { error: empty.notice });
+    }
     if (url.pathname === "/api/intelligence/insights" && req.method === "GET") {
       return sendJson(res, 200, { insights: getInsights(), summary: getInsightsSummary(), monitoring: isMonitorRunning() });
     }
@@ -3690,7 +3706,7 @@ async function startSSE() {
     if (url.pathname === "/api/intelligence/changes" && req.method === "GET") {
       try {
         const { listChanges, changeStats } = await import("./services/change-ledger.js");
-        const cluster = url.searchParams.get("cluster") || undefined;
+        const cluster = requestedCluster(url);
         const [changes, stats] = await Promise.all([
           listChanges({ cluster, limit: parseInt(url.searchParams.get("limit") || "60", 10) }),
           changeStats({ cluster }),
@@ -3773,7 +3789,7 @@ async function startSSE() {
       try {
         const { listSessions, ticketBudgetStatus } = await import("./services/incident-orchestrator.js");
         const sessions = await listSessions({
-          cluster: url.searchParams.get("cluster") || undefined,
+          cluster: requestedCluster(url),
           state: url.searchParams.get("state") || undefined,
         });
         return sendJson(res, 200, {
@@ -5076,12 +5092,15 @@ async function startSSE() {
       try {
         if (req.method === "GET" && url.pathname === "/api/intelligence/auto-remediation") {
           const st = await AR.getState();
+          // The policy is fleet-wide; decisions and figures are the selected cluster's.
+          const arCluster = requestedCluster(url);
+          const mine = (x) => sameCluster(x.cluster, arCluster);
           let git = [];
           try { git = (await import("./services/remediation/git-providers.js")).gitStatus(); } catch { /* none */ }
           return sendJson(res, 200, {
             policy: st.policy, fixTypes: AR.FIX_TYPES, trust: AR.trustStatus(st.policy, st.outcomes),
-            stats: await AR.stats(), versions: st.versions.slice(0, 15).map(({ policy, ...v }) => v),
-            proposals: st.proposals.slice(0, 15), recent: st.actions.slice(0, 30), outcomes: st.outcomes.slice(0, 30),
+            stats: await AR.stats({ cluster: arCluster === "all" ? null : arCluster }), versions: st.versions.slice(0, 15).map(({ policy, ...v }) => v),
+            proposals: st.proposals.slice(0, 15), recent: st.actions.filter(mine).slice(0, 30), outcomes: st.outcomes.filter(mine).slice(0, 30), cluster: arCluster,
             gitConfigured: git.some((g) => g.configured), policyRepo: process.env.AUTO_REMEDIATION_POLICY_REPO || null, singleApprover: AR.singleApprover(),
             you: { name: who, canManage, canPause: checkPermission(req, "write") },
           });
@@ -5157,7 +5176,7 @@ async function startSSE() {
     }
     if (url.pathname === "/api/intelligence/rca-accuracy" && req.method === "GET") {
       const { rcaAccuracy } = await import("./services/incident-orchestrator.js");
-      return sendJson(res, 200, await rcaAccuracy({ days: Number(url.searchParams.get("days")) || 30 }));
+      return sendJson(res, 200, await rcaAccuracy({ days: Number(url.searchParams.get("days")) || 30, cluster: requestedCluster(url) }));
     }
     const rcaMatch = url.pathname.match(/^\/api\/intelligence\/incident-sessions\/([\w-]+)\/rca$/);
     if (rcaMatch && req.method === "GET") {
@@ -11331,7 +11350,7 @@ spec:
           status: url.searchParams.get("status") || undefined,
           severity: url.searchParams.get("severity") || undefined,
           assignee: url.searchParams.get("assignee") || undefined,
-          cluster: url.searchParams.get("cluster") || undefined,
+          cluster: requestedCluster(url),
           limit: parseInt(url.searchParams.get("limit") || "50", 10),
           offset: parseInt(url.searchParams.get("offset") || "0", 10),
         };
@@ -11348,7 +11367,7 @@ spec:
         const IM = await import("./services/incident-manager.js");
         const days = Math.max(1, Math.min(365, parseInt(url.searchParams.get("olderThanDays") || "7", 10) || 7));
         const dup = url.searchParams.get("duplicates") !== "false";
-        const cl = url.searchParams.get("cluster") || null;
+        const cl = requestedCluster(url);
         if (req.method === "GET") return sendJson(res, 200, await IM.previewCleanup({ olderThanDays: days, duplicates: dup, cluster: cl }));
         if (req.method !== "POST") return sendJson(res, 405, { error: "Method not allowed" });
         if (!checkPermission(req, "manage")) return sendJson(res, 403, { error: "Cleaning up the incident register needs the Admin role" });
@@ -11364,7 +11383,7 @@ spec:
     if (req.method === "GET" && url.pathname === "/api/incidents/stats") {
       try {
         const days = parseInt(url.searchParams.get("days") || "30", 10);
-        const incCluster = url.searchParams.get("cluster") || undefined;
+        const incCluster = requestedCluster(url);
         sendJson(res, 200, await getLifecycleIncidentStats({ days, cluster: incCluster }));
       } catch (err) { sendJson(res, 500, { error: err.message }); }
       return;

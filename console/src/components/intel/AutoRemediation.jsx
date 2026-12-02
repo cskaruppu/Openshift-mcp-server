@@ -42,15 +42,15 @@ const GATES = [
 ];
 const clone = (o) => JSON.parse(JSON.stringify(o));
 
-export default function AutoRemediation() {
+export default function AutoRemediation({ cluster = "local" }) {
   const [d, setD] = useState(null);
   const [err, setErr] = useState(null);
   const [busy, setBusy] = useState(false);
   const [yaml, setYaml] = useState(null);
   const [note, setNote] = useState("");
   const [openDiff, setOpenDiff] = useState(null);
-  const load = () => call(BASE).then((j) => { setD(j); setErr(null); }).catch((e) => setErr(e.message));
-  useEffect(() => { load(); const t = setInterval(load, 30_000); return () => clearInterval(t); }, []);
+  const load = () => call(clusterUrl(BASE, cluster)).then((j) => { setD(j); setErr(null); }).catch((e) => setErr(e.message));
+  useEffect(() => { load(); const t = setInterval(load, 30_000); return () => clearInterval(t); }, [cluster]);
 
   if (err) return <div className="intel-section"><div className="vgf-empty">Auto-remediation not available: {err}</div></div>;
   if (!d) return <div className="intel-section"><div className="vgf-empty">Reading the auto-remediation policy…</div></div>;
@@ -94,7 +94,7 @@ export default function AutoRemediation() {
     <div className="intel-section arx">
       <div className="arx-head">
         <div>
-          <div className="aq-title">Auto-remediation policy <span className="kg-tag b">v{P.version}</span></div>
+          <div className="aq-title">Auto-remediation policy <span className="kg-tag b">v{P.version}</span> <span className="kg-tag v" title="The policy applies to every cluster; the figures and decisions below are this cluster's">policy: all clusters</span></div>
           <div className="kg-note">Which incident fixes may run without a person, where, and when. {single ? "Admins change it directly (single approver)" : "Every change is proposed and approved by a second person"}; every change is versioned and exported as YAML{d.policyRepo && !single ? ` (and opened as a pull request on ${d.policyRepo})` : ""}.</div>
         </div>
         <div className="kg-form">
@@ -220,7 +220,7 @@ export default function AutoRemediation() {
 
       <div className="arx-grid">
         <div className="vc-card">
-          <div className="vgf-label">Recent decisions</div>
+          <div className="vgf-label">Recent decisions · {cluster === "local" ? "this cluster" : cluster}</div>
           {(d.recent || []).length ? <table className="kg-t2"><thead><tr><th>Incident</th><th>Decision</th><th>Why</th><th>When</th></tr></thead><tbody>
             {d.recent.slice(0, 15).map((a, i) => <tr key={i}><td>{a.title || a.target}<div className="gr-muted">{a.cluster} · {a.namespace}</div></td>
               <td><span className={"kg-tag " + (a.decision === "auto" ? "g" : a.decision === "hold" ? "a" : a.decision === "shadow" ? "v" : "b")}>{a.decision === "shadow" && a.wouldAuto ? "would run" : a.decision}</span></td>
