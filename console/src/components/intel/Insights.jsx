@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { clusterUrl } from "../../api/client";
 import { showToast } from "../../store/toastStore";
 import { WarRoom } from "./Autonomy";
+import { ColumnGraph } from "../graph/GraphView";
 
 // Incident insights (opened from a Needs you card or a recurring problem):
 // what happened when · has it happened before · permanent fix · what depends
@@ -134,7 +135,8 @@ export default function IncidentInsights({ id, cluster, onClose }) {
               </> : <p className="kg-note">First time on this cluster in 90 days.</p>}
             </section>
           </div>
-          <div className="ins-grid three">
+          <DependsOn dep={dep} graph={d.graph} />
+          <div className="ins-grid two">
             <section className="vc-card"><div className="ny-k">Permanent fix <span>so it stops coming back</span></div>
               {aiBusy && !pf ? <p className="gr-muted">AI is working out a permanent fix…</p> : pf ? <>
                 <p className="ny-big"><b>{pf.title}</b></p><p className="ny-big">{pf.detail}</p>
@@ -142,23 +144,6 @@ export default function IncidentInsights({ id, cluster, onClose }) {
                 <div className="gr-muted">{ENGINE[ai.engine] || "AI"} · from the trend, the history and the evidence</div>
               </> : <p className="gr-muted">{ai?.error ? `AI did not answer: ${ai.error}` : "No permanent fix suggested."}</p>}
               <div className="kg-form" style={{ marginTop: 8 }}>{pf && <button className="vc-btn primary sm" onClick={adopt} title="Learn this fix: it watches the problem in Shadow, then a person can make it active">Adopt as automation</button>}<button className="vc-btn ghost sm" disabled={aiBusy} onClick={refreshAI}>{aiBusy ? "Analysing…" : "Ask AI again"}</button></div>
-            </section>
-            <section className="vc-card"><div className="ny-k">What depends on it <span>knowledge graph</span></div>
-              {dep && !dep.error ? <>
-                <div className="ins-chain">
-                  {dep.internet && <span className="ins-node">internet</span>}
-                  {(dep.routes || []).slice(0, 2).map((r) => <span key={r.name} className="ins-node w">{r.kind === "Route" ? "route" : r.kind.toLowerCase()} {r.name}</span>)}
-                  {(dep.services || []).slice(0, 2).map((r) => <span key={r.name} className="ins-node">svc {r.name}</span>)}
-                  <span className="ins-node bad">{dep.workload?.name}</span>
-                  {(dep.storage || []).slice(0, 2).map((r) => <span key={r.name} className="ins-node">pvc {r.name}</span>)}
-                </div>
-                <div className="gr-muted" style={{ marginTop: 6 }}>
-                  {dep.app ? `App ${dep.app.name}${dep.app.owner ? ` · owner ${dep.app.owner}` : ""}` : ""}
-                  {dep.business?.length ? ` · business: ${dep.business.map((b) => `${b.name}${b.tier ? ` (Tier ${b.tier})` : ""}`).join(", ")}` : ""}
-                  {dep.siblings?.length ? ` · same app: ${dep.siblings.slice(0, 4).join(", ")}` : ""}
-                  {dep.models?.length ? ` · calls models: ${dep.models.join(", ")}` : ""}
-                </div>
-              </> : <p className="gr-muted">{dep?.error || "Not in the knowledge graph yet."}</p>}
             </section>
             <section className="vc-card"><div className="ny-k">What's next <span>prediction</span></div>
               {d.prediction ? <div className="ins-pred">{d.prediction.text}</div> : <p className="gr-muted">Not enough history or trend to predict.</p>}
@@ -211,5 +196,46 @@ export function RecurringProblems({ cluster, onOpen }) {
         </tbody></table> : <p className="kg-note">No problem came back more than once in the last {days} days.</p>}
       </div>
     </div>
+  );
+}
+
+/** What depends on the workload, drawn from the knowledge graph: who uses it → way in → service → workload → what it uses. */
+function DependsOn({ dep, graph }) {
+  if (!dep) return null;
+  if (dep.error) return <section className="vc-card"><div className="ny-k">What depends on it <span>knowledge graph</span></div><p className="gr-muted">{dep.error}</p></section>;
+  const it = (id, kind, name, sub, level = "n") => ({ id, kind, kindLabel: kind, name, sub, level });
+  const users = [
+    ...(dep.internet ? [it("internet", "Internet", "Internet", "users reach it from outside")] : []),
+    ...(dep.business || []).map((b) => it(`biz:${b.name}`, "Business service", b.name, b.tier ? `Tier ${b.tier}` : "business service", b.tier === 1 ? "a" : "n")),
+    ...(dep.app?.owner ? [it("owner", "Owner", dep.app.owner, "owner of the app")] : []),
+  ];
+  const ins = (dep.routes || []).map((r) => it(`r:${r.name}`, r.kind, r.name, r.kind === "Route" ? "route" : r.kind.toLowerCase(), "a"));
+  const svcs = (dep.services || []).map((r) => it(`s:${r.name}`, "Service", r.name, "service", "a"));
+  const wl = it("wl", "Workload", dep.workload?.name, `failing · ${dep.workload?.pods ?? 0} pod${dep.workload?.pods === 1 ? "" : "s"}${dep.app ? ` · app ${dep.app.name}` : ""}`, "r");
+  const same = (dep.siblings || []).slice(0, 3).map((n) => it(`sib:${n}`, "Workload", n, "same app"));
+  const uses = [...(dep.storage || []).map((r) => it(`v:${r.name}`, "Claim", r.name, "storage")), ...(dep.models || []).map((m) => it(`m:${m}`, "Model", m, "calls this model"))];
+  const columns = [
+    users.length && { title: "WHO USES IT", items: users },
+    ins.length && { title: "WAY IN", items: ins },
+    svcs.length && { title: "SERVICE", items: svcs },
+    { title: "WORKLOAD", items: [wl, ...same] },
+    uses.length && { title: "USES", items: uses },
+  ].filter(Boolean);
+  const ids = (col) => (col ? col.items.map((x) => x.id) : []);
+  const order = columns.map(ids);
+  const links = [];
+  for (let c = 0; c < order.length - 1; c++) {
+    const from = c === order.length - 2 && columns[c + 1].title === "USES" ? ["wl"] : order[c];
+    const to = columns[c + 1].title === "WORKLOAD" ? ["wl"] : order[c + 1];
+    for (const f of from) for (const t of to) links.push({ from: f, to: t });
+  }
+  const none = !users.length && !ins.length && !svcs.length && !uses.length;
+  return (
+    <section className="vc-card">
+      <div className="ny-k">What depends on it <span>{graph?.label || "knowledge graph"}</span></div>
+      {none ? <p className="gr-muted">Nothing in the knowledge graph points at {dep.workload?.name} — no route, service, storage or business label found.</p>
+        : <ColumnGraph columns={columns} links={links} width={Math.max(700, columns.length * 230)} ariaLabel={`What depends on ${dep.workload?.name}`} />}
+      {!dep.business?.length && <p className="gr-muted" style={{ marginTop: 6 }}>Tip: label the namespace with <code>tcs.com/business</code>, <code>tcs.com/tier</code> and <code>tcs.com/owner</code> to show the business service and owner here.</p>}
+    </section>
   );
 }

@@ -4139,6 +4139,7 @@ async function startSSE() {
             warroom: s.warroom || [], warroomSummary: s.warroomSummary || null, statusUpdate: s.statusUpdate || null,
             timeline: INS.timeline(s), recurrence: rec, prediction: INS.predict(s, rec),
             narrative: ai, depends: deps, problem: probs[pkey] || null,
+            graph: { label: `knowledge graph · ${clusterKeyOf(s.cluster) === "local" ? "this cluster" : s.cluster}${deps?.at ? ` · built ${new Date(deps.at).toLocaleTimeString()}` : ""}${process.env.NEO4J_URL ? " · synced to Neo4j" : ""}` },
             rca: { before: true, after: !!(s.verification || s.resolvedAt) },
           });
         } catch (e) { return sendJson(res, e.status || 500, { error: e.message }); }

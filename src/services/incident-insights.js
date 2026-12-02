@@ -37,8 +37,7 @@ const applied = (s) => !!(s.approvedAt || s.autoApproved) && !!s.remediation?.ac
 export function recurrence(all = [], session, { now = Date.now(), days = 90, sameCluster = (a, b) => a === b } = {}) {
   const p = problemOf(session.signature);
   if (!p) return { occurrences: [session].map(occ), count: 1, verdict: null };
-  const list = all.filter((s) => problemOf(s.signature) === p && sameCluster(s.cluster, session.cluster) && now - t(s.detectedAt) <= days * DAY)
-    .sort((a, b) => t(a.detectedAt) - t(b.detectedAt));
+  const list = episodes(all.filter((s) => problemOf(s.signature) === p && sameCluster(s.cluster, session.cluster) && now - t(s.detectedAt) <= days * DAY), session);
   if (!list.find((s) => s.id === session.id)) list.push(session);
   const occs = list.map(occ);
   for (let i = 0; i < occs.length - 1; i++) {
@@ -47,6 +46,26 @@ export function recurrence(all = [], session, { now = Date.now(), days = 90, sam
   }
   const last30 = occs.filter((o) => now - t(o.at) <= 30 * DAY).length;
   return { occurrences: occs, count: occs.length, last30, verdict: verdict(occs) };
+}
+/**
+ * One entry per episode: archived duplicates are dropped, and incidents opened
+ * while an earlier one was still open (or within 30 min of it closing) are the
+ * same episode — not "it came back".
+ */
+export function episodes(list, keep = null) {
+  const sorted = list.filter((s) => s.archived?.resetId !== "duplicate" || s.id === keep?.id).sort((a, b) => t(a.detectedAt) - t(b.detectedAt));
+  const out = [];
+  for (const s of sorted) {
+    const prev = out[out.length - 1];
+    const prevEnd = prev ? (t(prev.resolvedAt || prev.closedAt) || Infinity) : -Infinity;
+    if (prev && t(s.detectedAt) <= prevEnd + 30 * 60000) {
+      // Same episode: keep the one that matters (this incident, else the one with a fix applied, else the later one).
+      if (s.id === keep?.id || (!(prev.id === keep?.id) && (applied(s) || !applied(prev)))) out[out.length - 1] = s;
+      continue;
+    }
+    out.push(s);
+  }
+  return out;
 }
 function occ(s) {
   return { id: s.id, at: s.detectedAt, resolvedAt: s.resolvedAt || null, incidentNumber: s.incidentNumber || null, state: s.state,
@@ -140,9 +159,9 @@ export function recurringProblems(all = [], { cluster, now = Date.now(), days = 
     (groups.get(p) || groups.set(p, []).get(p)).push(s);
   }
   const out = [];
-  for (const [key, list] of groups) {
+  for (const [key, raw] of groups) {
+    const list = episodes(raw);
     if (list.length < min) continue;
-    list.sort((a, b) => t(a.detectedAt) - t(b.detectedAt));
     const last = list[list.length - 1];
     const lostMin = list.reduce((m, s) => m + Math.max(0, ((t(s.resolvedAt || s.closedAt) || now) - t(s.detectedAt)) / 60000), 0);
     const fixes = {};

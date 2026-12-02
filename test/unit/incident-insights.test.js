@@ -48,3 +48,21 @@ describe("incident insights", () => {
     assert.equal(tl.memory.length, 2);
   });
 });
+
+describe("one entry per episode", () => {
+  it("drops archived duplicates and folds incidents opened while one was still open", () => {
+    const mk = (id, h, o = {}) => ({ id, cluster: "Cluster01", signature: "wl:mlflow:mlflow-server", detectedAt: new Date(now - h * 3600000).toISOString(), ...o });
+    const cur = mk("cur", 0, { remediation: { action: "increase_memory", beforeMemory: "389Mi", afterMemory: "778Mi" } });
+    const all = [
+      mk("a", 30, { resolvedAt: new Date(now - 29 * 3600000).toISOString() }),
+      mk("a2", 29.8, { archived: { resetId: "duplicate" } }),
+      mk("b", 10), mk("b2", 9.5), mk("b3", 9), // opened while b was still open
+      cur,
+    ];
+    const r = I.recurrence(all, cur, { now });
+    // a (resolved), then b…b3 and the current one are one ongoing episode (b never closed): the current one stands for it.
+    assert.deepEqual(r.occurrences.map((o) => o.id), ["a", "cur"]);
+    const closed = [mk("x", 10, { resolvedAt: new Date(now - 9.9 * 3600000).toISOString() }), mk("y", 9.8, { closedAt: new Date(now - 9.7 * 3600000).toISOString() }), mk("z", 5, { resolvedAt: new Date(now - 4 * 3600000).toISOString() })];
+    assert.deepEqual(I.episodes(closed).map((o) => o.id), ["y", "z"], "reopened within 30 min of closing is the same episode");
+  });
+});
