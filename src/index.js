@@ -2425,6 +2425,21 @@ async function startSSE() {
       const RS = await import("./services/ai-ops-reset.js");
       const { kvStore } = await import("./utils/kv-store.js");
       RS.configureReset({ store: kvStore });
+      // Root cause engine: settings per cluster; how to reach Azure OpenAI and the private models.
+      const RCAE = await import("./services/rca-engine.js");
+      RCAE.configureRcaEngine({ store: kvStore });
+      RCAE.setProviders({
+        azure: async () => {
+          const { deepTier } = await import("./services/llm.js");
+          const d = deepTier();
+          if (d && (String(d.provider || "").toLowerCase() === "azure" || d.azureDeployment)) return { ...d, provider: "azure" };
+          const { loadStoredLLMSettings } = await import("./services/dashboard-api.js");
+          const cfg = (await loadStoredLLMSettings())?.providers?.azure;
+          if (!cfg?.apiKey || /^\*{2,}/.test(cfg.apiKey) || cfg.apiKey === "configured") return null;
+          return { provider: "azure", apiUrl: cfg.apiUrl, apiKey: cfg.apiKey, model: cfg.model, azureDeployment: cfg.deployment, azureApiVersion: cfg.apiVersion };
+        },
+        privateModels: async () => (await import("./services/private-ai/router.js")).models(),
+      });
       ORCH.setClusterRunner((c, fn) => withClusterContext(new URL(`http://hub/?cluster=${encodeURIComponent(c || "local")}`), fn));
       // The ServiceNow instance last seen: if it changed while the hub was down, mark the old tickets.
       const cur = ORCH.currentSnowInstance();
@@ -3822,6 +3837,40 @@ async function startSSE() {
     // ── Autonomous incident sessions (Phase 2) ────────────────────────────
     // Managed lifecycle: promote a detection → RCA → ServiceNow INC → fix →
     // dry-run → AWAITING_APPROVAL → (human click) → apply → verify → close.
+    // ── Root cause engine (per cluster): Auto / Azure OpenAI / Private AI Factory ──
+    if (url.pathname === "/api/intelligence/rca-engine" || url.pathname === "/api/intelligence/rca-engine/test") {
+      const RCAE = await import("./services/rca-engine.js");
+      const rc = requestedCluster(url);
+      try {
+        if (req.method === "GET" && url.pathname === "/api/intelligence/rca-engine") {
+          const { rcaAccuracy } = await import("./services/incident-orchestrator.js");
+          return sendJson(res, 200, { settings: await RCAE.getSettings(rc), availability: await RCAE.availability(), accuracy: await rcaAccuracy({ days: 30, cluster: rc }), canManage: checkPermission(req, "manage"), cluster: rc });
+        }
+        if (!checkPermission(req, "manage")) return sendJson(res, 403, { error: "Admins only" });
+        if (req.method === "PUT" && url.pathname === "/api/intelligence/rca-engine") {
+          const b = await readJsonBody(req).catch(() => ({}));
+          const out = await RCAE.saveSettings(rc, b);
+          logAuditTrailEvent({ type: "config_change", severity: "info", title: `Root cause engine for ${rc}: ${out.engine}`, details: out, username: req.user?.name || "admin", source: "ai-operations" }).catch(() => {});
+          return sendJson(res, 200, { settings: out });
+        }
+        if (req.method === "POST" && url.pathname === "/api/intelligence/rca-engine/test") {
+          if (enforceRateLimit(req, res, { burst: 3, refillPerSec: 0.05 })) return;
+          const { classifyJSON } = await import("./services/llm.js");
+          const out = {};
+          for (const eng of ["azure", "private"]) {
+            const o = await RCAE.optsFor(eng);
+            if (!o) { out[eng] = { ok: false, error: "not configured" }; continue; }
+            const t = Date.now();
+            try {
+              const r = await Promise.race([classifyJSON({ prompt: 'Reply with {"ok": true}', maxTokens: 20, ...o }), new Promise((_, j) => setTimeout(() => j(new Error("timed out after 30 s")), 30_000))]);
+              out[eng] = { ok: !!r, ms: Date.now() - t, ...(r ? {} : { error: "no answer" }) };
+            } catch (e) { out[eng] = { ok: false, ms: Date.now() - t, error: e.message }; }
+          }
+          return sendJson(res, 200, out);
+        }
+        return sendJson(res, 405, { error: "Method not allowed" });
+      } catch (e) { return sendJson(res, e.status || 500, { error: e.message }); }
+    }
     // ── Start fresh (per cluster): preview · run · undo · archive download ──
     if (url.pathname === "/api/intelligence/fresh-start" || url.pathname.startsWith("/api/intelligence/fresh-start/")) {
       const RS = await import("./services/ai-ops-reset.js");

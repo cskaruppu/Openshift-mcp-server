@@ -52,3 +52,30 @@ This runs every 30 minutes on each process that holds incidents.
 | Closed incidents move to the archive after this long. | `INCIDENT_KEEP_CLOSED_DAYS` (7) |
 | The archive is purged after this long. The Audit trail is never purged. | `INCIDENT_ARCHIVE_DAYS` (90) |
 | Turn the whole job off. | `INCIDENT_EXPIRY=off` |
+
+## Needs you (live problems only)
+
+**AI Intelligence → Needs you** lists only incidents that are waiting for a decision **and** that the detector still sees in its current scan, i.e. happening now. Each card has three columns:
+
+- **What's happening:** impact, pods not ready, restarts, tier and business.
+- **Root cause:** one sentence, a confidence ring, evidence ids, causes ruled out, which model found it, and whether a second model agrees.
+- **Fix:** the command, risk, whether it's reversible, and whether the dry run passed.
+
+Actions: **Approve fix / Dry run / Reject / Evidence**, plus the reason it isn't automatic. Waiting incidents the detector no longer sees are counted and closed by the automatic expiry. A summary line shows how many cleared on their own or were fixed automatically in the last 24 h.
+
+## Root cause engine (per cluster)
+
+**AI Intelligence → Automation → Root cause engine.** The default is **Auto**.
+
+| Engine | What it does |
+|---|---|
+| Auto | Private AI Factory first. Azure OpenAI when the private model is unavailable, fails, or its RCA scores below 80. The better-scoring answer is used. |
+| Azure OpenAI | The deep deployment (`CHAT_DEEP_*`) when it is Azure, otherwise the Azure OpenAI configured in Settings. Before anything is sent, the evidence has secrets, tokens and IP addresses masked. |
+| Private AI Factory | The models on your GPUs; nothing leaves the network. |
+
+Options:
+- PCI / restricted namespaces (`tcs.com/data-class`) always use Private AI Factory.
+- **Second opinion:** when both engines answered and disagree, the card says so and the confidence drops by 10.
+- SEV-1 can ask Azure OpenAI first.
+
+Every engine gets the same numbered evidence and the same claim check. Each RCA records which engine was used. "Was this RCA right?" feeds an accuracy figure per engine (`GET /api/intelligence/rca-engine`).

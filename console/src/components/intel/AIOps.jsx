@@ -32,6 +32,7 @@ export const OPS_SUBS = {
   automation: [
     { key: "policy", label: "Policy & thresholds", tab: "autodetect", sub: "policy" },
     { key: "autorem", label: "Auto-remediation", tab: "autoremediation" },
+    { key: "rcaengine", label: "Root cause engine", tab: "rcaengine" },
     { key: "rules", label: "Automation rules", tab: "rules" },
     { key: "playbook", label: "Playbooks", tab: "playbook" },
     { key: "kb", label: "Knowledge base", tab: "kb" },

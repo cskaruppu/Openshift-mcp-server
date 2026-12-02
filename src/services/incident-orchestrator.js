@@ -47,6 +47,7 @@ import { flags } from "./feature-flags.js";
 import { AUTO_REMEDIABLE_RULES } from "./incident-detector.js";
 import * as RE from "./rca-evidence.js";
 import * as AR from "./auto-remediation.js";
+import * as RCAE from "./rca-engine.js";
 import { sameCluster, clusterKey } from "../utils/cluster-id.js";
 
 export const INCIDENT_STATES = {
@@ -595,7 +596,7 @@ async function gatherExtras(d, ev) {
 }
 
 /** Ask the LLM for a deep, grounded diagnosis. Returns null when unavailable. */
-async function aiDiagnose(d, ev, deterministic, numbered = null) {
+async function aiDiagnose(d, ev, deterministic, numbered = null, llmOpts = null, { mask = false } = {}) {
   if (!llmEnabled()) return null;
   const logExcerpt = ev.logLines.length ? ev.logLines.slice(0, 12).join("\n") : "(no error lines found in logs)";
   const eventText = ev.events.length ? ev.events.map((e) => `${e.reason}: ${e.message}`).join("\n") : "(no warning events)";
@@ -648,12 +649,14 @@ Respond with EXACTLY this JSON shape:
 }`;
 
   try {
+    const { redactString } = await import("./redaction.js");
     const r = await classifyJSON({
-      prompt,
+      // Leaving the network (Azure OpenAI): secrets, tokens and IPs masked.
+      prompt: mask ? RCAE.maskForExternal(prompt, redactString) : prompt,
       system: "You are a senior OpenShift/Kubernetes SRE writing a blameless root-cause analysis. Be specific and cite evidence ids like [E1] — never invent log lines, metrics, changes or names that were not provided. If the evidence is thin, say so and set confidence low. Output JSON only.",
       maxTokens: 1100,
-      // The deep model when one is configured (CHAT_DEEP_*): RCA is a hard question.
-      tier: "deep",
+      // The root cause engine's choice; otherwise the deep model (CHAT_DEEP_*).
+      ...(llmOpts || { tier: "deep" }),
     });
     if (!r || !r.rootCause) return null;
     return r;
@@ -718,13 +721,54 @@ async function buildRCA(d) {
   //    when the first answer is empty or not JSON. The RCA is complete without it.
   const aiTimeout = Math.max(10_000, Number(process.env.RCA_AI_TIMEOUT_MS) || 60_000);
   const t0 = Date.now();
-  let aiRaw = await withSoftTimeout(aiDiagnose(d, evidenceBundle, base, { items, hypotheses }), aiTimeout, null);
-  if (!aiRaw && llmEnabled() && Date.now() - t0 < aiTimeout / 2) aiRaw = await withSoftTimeout(aiDiagnose(d, evidenceBundle, base, { items, hypotheses }), aiTimeout, null);
+  const changeOnPath = !!(facts.changes || []).find((c) => c.onPath && c.minutesBefore != null && c.minutesBefore >= 0 && c.minutesBefore <= 360);
   // Every claim checked against the numbered evidence; unsupported ones removed.
-  const checked = RE.checkRcaClaims(aiRaw, items);
+  const score = (raw) => {
+    const chk = RE.checkRcaClaims(raw, items);
+    return { raw, checked: chk, conf: RE.computeConfidence({ hypotheses, changeOnPath, pastMatch, claims: raw ? chk.claims : null, aiAnalysed: !!raw }) };
+  };
+  // Root cause engine (per cluster): Auto = Private AI Factory first, Azure
+  // OpenAI when it is unavailable or scores below the threshold.
+  const restricted = /pci|restricted/i.test(String(facts.dataClass || ""));
+  const settings = await RCAE.getSettings(d.cluster || "local");
+  const avail = await RCAE.availability();
+  const pl = RCAE.plan(settings, { restricted, severity: d.severity, avail });
+  const tried = [];
+  let best = null, second = null;
+  const attempt = async (eng) => {
+    const llmOpts = eng ? await RCAE.optsFor(eng) : null;
+    if (eng && !llmOpts) { tried.push({ engine: eng, ok: false, why: "not available" }); return null; }
+    const tStart = Date.now();
+    let raw = await withSoftTimeout(aiDiagnose(d, evidenceBundle, base, { items, hypotheses }, llmOpts, { mask: eng === "azure" }), aiTimeout, null);
+    if (!raw && llmEnabled() && Date.now() - tStart < aiTimeout / 2) raw = await withSoftTimeout(aiDiagnose(d, evidenceBundle, base, { items, hypotheses }, llmOpts, { mask: eng === "azure" }), aiTimeout, null);
+    const r = raw ? { ...score(raw), engine: eng || "default", model: eng ? (avail[eng]?.model || null) : null, ms: Date.now() - tStart } : null;
+    tried.push({ engine: eng || "default", ok: !!r, score: r?.conf.score ?? null, ms: Date.now() - tStart });
+    return r;
+  };
+  if (!pl.order.length) {
+    best = llmEnabled() ? await attempt(null) : null; // no engine reachable: the platform default model
+  } else {
+    for (const eng of pl.order) {
+      const r = await attempt(eng);
+      if (!r) continue;
+      if (!best) best = r;
+      else { second = r.conf.score > best.conf.score ? best : r; best = r.conf.score > best.conf.score ? r : best; }
+      if (!pl.auto || best.conf.score >= pl.threshold) break; // good enough
+    }
+  }
+  const aiRaw = best?.raw || null;
+  const checked = best?.checked || RE.checkRcaClaims(null, items);
   const ai = aiRaw && !checked.rootCauseUnsupported ? checked.ai : (aiRaw ? { ...checked.ai, rootCause: null } : null);
   const confirmedTop = hypotheses.find((h) => h.status === "confirmed" && h.evidence.length);
-  const conf = RE.computeConfidence({ hypotheses, changeOnPath: !!(facts.changes || []).find((c) => c.onPath && c.minutesBefore != null && c.minutesBefore >= 0 && c.minutesBefore <= 360), pastMatch, claims: aiRaw ? checked.claims : null, aiAnalysed: !!aiRaw });
+  const conf = best?.conf || score(null).conf;
+  // Second opinion: when both engines answered and disagree, say so and lower the confidence.
+  let secondOpinion = null;
+  if (pl.secondOpinion && best && second?.raw) {
+    const same = RCAE.agree(best.raw, second.raw);
+    secondOpinion = { engine: second.engine, rootCause: second.checked?.ai?.rootCause || second.raw.rootCause, agrees: same, score: second.conf.score };
+    if (!same) { conf.score = Math.max(5, conf.score - 10); conf.level = conf.score >= 80 ? "high" : conf.score >= 55 ? "medium" : "low"; conf.parts = [...conf.parts, { label: `${second.engine === "azure" ? "Azure OpenAI" : "Private AI Factory"} sees it differently`, points: -10 }]; }
+  }
+  const engine = { setting: settings.engine, used: best?.engine || null, model: best?.model || null, restricted: pl.restricted, tried, secondOpinion };
 
   return {
     ...base,
@@ -741,6 +785,7 @@ async function buildRCA(d) {
     confidence: conf.level,
     confidenceScore: conf.score,
     confidenceParts: conf.parts,
+    engine,
     hypotheses,
     evidenceItems: items.map(({ id, kind, text }) => ({ id, kind, text })),
     changes: extras.changes || [],
@@ -1153,7 +1198,7 @@ export async function promoteDetection(detection, { cluster = "local", actor = "
 
   try {
     // 1. Triage — generate the RCA.
-    const rca = await buildRCA(detection);
+    const rca = await buildRCA({ ...detection, cluster, severity: session.severity });
     await transition(session, S.TRIAGED, { rca });
 
     // 2. Raise the ServiceNow incident with proper ITIL classification.
@@ -2041,7 +2086,10 @@ export async function rcaAccuracy({ days = 30, cluster = null } = {}) {
   const since = Date.now() - days * 86400000;
   const rated = [..._sessions.values()].filter((s) => s.rcaFeedback && Date.parse(s.rcaFeedback.at) >= since && (!cluster || sameCluster(s.cluster, cluster)));
   const right = rated.filter((s) => s.rcaFeedback.correct).length;
-  return { rated: rated.length, right, accuracy: rated.length ? Math.round((right / rated.length) * 1000) / 10 : null, days };
+  const byEngine = {};
+  for (const s of rated) { const e = s.rca?.engine?.used || "default"; (byEngine[e] ||= { rated: 0, right: 0 }); byEngine[e].rated++; if (s.rcaFeedback.correct) byEngine[e].right++; }
+  for (const e of Object.values(byEngine)) e.accuracy = Math.round((e.right / e.rated) * 1000) / 10;
+  return { rated: rated.length, right, accuracy: rated.length ? Math.round((right / rated.length) * 1000) / 10 : null, byEngine, days };
 }
 
 export async function getSessionRCA(sessionId) {

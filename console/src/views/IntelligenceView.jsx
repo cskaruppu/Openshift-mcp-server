@@ -12,6 +12,7 @@ import AiQuality from "../components/intel/AiQuality";
 import AutoRemediation, { AutoFixed, PolicyNote, RcaEvidence } from "../components/intel/AutoRemediation";
 import { FreshStartDialog, FreshBanner, ArchiveList } from "../components/intel/FreshStart";
 import { mergeProblems } from "../utils/alertDedupe";
+import NeedsYou, { RcaEngineSettings, problemOf as needsProblemOf } from "../components/intel/NeedsYou";
 
 const SEV = { critical: "#ef4444", warning: "#f59e0b", info: "#3b82f6" };
 // How long a closed incident keeps its card — and therefore its CLI transcript
@@ -70,7 +71,7 @@ export function IntelligenceView() {
     useClusterQuery("/api/intelligence/correlations", { refetchInterval: 30_000 });
   // Autonomous incident detection (shadow mode) — threshold breaches that WOULD
   // have opened an incident. Read-only; no tickets are raised.
-  const { data: detectData, refetch: refetchDetect, isLoading: detectLoading } =
+  const { data: detectData, refetch: refetchDetect, isLoading: detectLoading, dataUpdatedAt: detectAt } =
     useClusterQuery("/api/intelligence/detected-incidents", { refetchInterval: 60_000 });
   // Managed incident sessions (Phase 2) — the approval queue. Polled faster
   // because remediation/verification progresses in the background.
@@ -1201,7 +1202,14 @@ export function IntelligenceView() {
             </div>
           )}
 
-          {ops && autoSub === "needs" && !escalations.length && !inboxSessions.length && (
+          {/* ── NEEDS YOU — only live problems: what's happening, root cause, fix ── */}
+          {ops && autoSub === "needs" && (
+            <NeedsYou sessions={sessions} detected={detected} detectAt={detectAt} cluster={cluster} busy={busySession}
+              onAct={callSession} onAllIncidents={() => goOps("incidents")} onEngine={() => goOps("automation", "rcaengine")}
+              recurring={escalations.filter((e) => !managedSigs.has(e.signature) && !sessions.some((x) => x.state !== "closed" && needsProblemOf(x.signature) && needsProblemOf(x.signature) === needsProblemOf(e.signature)))}
+              onOpenRecurring={(e) => promoteDetection(e)} />
+          )}
+          {false && (
             <div className="aio-calm">
               <b>Nothing needs you right now.</b>
               <span>{workingCount ? `The agent is working on ${workingCount} incident${workingCount > 1 ? "s" : ""}; ` : ""}fixes that are ready to apply, and faults that keep coming back, appear here first.</span>
@@ -1209,7 +1217,7 @@ export function IntelligenceView() {
           )}
 
           {/* ── ESCALATIONS — repeat offenders demand attention now ── */}
-          {showSub("live", "needs") && escalations.length > 0 && (
+          {showSub("live", "needs") && !(ops && autoSub === "needs") && escalations.length > 0 && (
             <div style={{
               border: "1px solid rgba(220,38,38,.5)", borderRadius: 12, padding: 14, marginBottom: 16,
               background: "rgba(220,38,38,.08)",
@@ -1249,7 +1257,7 @@ export function IntelligenceView() {
           )}
 
           {/* ── APPROVAL INBOX — the single human gate ── */}
-          {showSub("live", "needs") && inboxSessions.length > 0 && (
+          {showSub("live", "needs") && !(ops && autoSub === "needs") && inboxSessions.length > 0 && (
             <div style={{ marginBottom: 20 }}>
               <div className="intel-section-title" style={{ marginBottom: 10 }}>
                 <div>
@@ -2199,6 +2207,7 @@ export function IntelligenceView() {
       {/* ═══ 7. TEAM PLAYBOOK ═══ */}
       {activeTab === "quality" && <AiQuality cluster={cluster} />}
       {activeTab === "autoremediation" && <AutoRemediation cluster={cluster} />}
+      {activeTab === "rcaengine" && <RcaEngineSettings cluster={cluster} />}
       {activeTab === "autofixed" && <AutoFixed sessions={sessions} cluster={cluster} canWrite />}
 
       {activeTab === "playbook" && (
