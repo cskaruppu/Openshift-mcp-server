@@ -52,6 +52,7 @@ export async function clusterGraph(cluster = "local", { fresh = false } = {}) {
     rolebindings: "/apis/rbac.authorization.k8s.io/v1/rolebindings", clusterrolebindings: "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings",
     groups: "/apis/user.openshift.io/v1/groups", networkpolicies: "/apis/networking.k8s.io/v1/networkpolicies",
     isvcs: "/apis/serving.kserve.io/v1beta1/inferenceservices",
+    configmaps: "/api/v1/configmaps?limit=5000",
   };
   const keys = Object.keys(paths);
   const got = await Promise.all(keys.map((k) => list(paths[k])));
@@ -79,6 +80,7 @@ export async function ask(cluster, question, params = {}) {
     case "hidden-admins": return { cluster, users: A.hiddenAdmins(g), serviceAccounts: A.powerfulServiceAccounts(g), at: g.meta.at };
     case "blast": return { cluster, ...A.blastRadius(g, params), at: g.meta.at };
     case "depends": return { cluster, ...A.dependsOn(g, params), at: g.meta.at };
+    case "image-usage": return { cluster, usage: A.imageUsage(g, params), at: g.meta.at };
     case "attack-paths": {
       let kev = null;
       try { kev = await _deps.kev(); } catch { kev = null; }

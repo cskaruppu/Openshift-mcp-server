@@ -2637,3 +2637,29 @@ export async function escalateForSlo(sessionId, svc) {
   await persist(s);
   return s;
 }
+
+
+/** Use a memory limit proven elsewhere (the same image healthy on another cluster), within the safe bounds. */
+export async function useMemoryFrom(sessionId, { limit, from, by = "operator" }) {
+  await hydrate();
+  const s = _sessions.get(sessionId);
+  if (!s) throw Object.assign(new Error("Incident not found"), { status: 404 });
+  if (s.state !== S.AWAITING_APPROVAL || s.remediation?.action !== "increase_memory") throw Object.assign(new Error("Only a waiting memory fix can take another value"), { status: 409 });
+  const mi = parseMemToMi(limit);
+  if (!mi) throw Object.assign(new Error("A memory value like 1Gi or 768Mi is required"), { status: 400 });
+  const r = s.remediation;
+  const max = r.sizing?.maxMi || 65536, floor = r.sizing?.floorMi || parseMemToMi(r.beforeMemory) || 0;
+  if (mi > max) throw Object.assign(new Error(`${limit} is above what can run here (${max} Mi)`), { status: 409 });
+  if (mi < floor) throw Object.assign(new Error(`${limit} is below the ${floor} Mi minimum after an OOM kill`), { status: 409 });
+  const req = r.afterRequest && parseMemToMi(r.afterRequest) > mi ? null : r.afterRequest;
+  const command = `oc set resources ${r.workloadKind}/${s.target} -n ${s.namespace} --containers=${r.container} --limits=memory=${mi}Mi${req ? ` --requests=memory=${req}` : ""}`;
+  const dry = await _clusterRunner(s.cluster, () => executeFixCommand(command, { dryRun: true }));
+  if (!dry?.success) throw Object.assign(new Error(`Dry run failed: ${(dry?.stderr || "unknown").slice(0, 200)}`), { status: 409 });
+  s.remediation = { ...r, afterMemory: `${mi}Mi`, afterRequest: req || null, command, classification: classifyCommand(command),
+    sizing: { ...(r.sizing || {}), limitMi: mi, basis: [...(r.sizing?.basis || []), `Set to ${mi} Mi by ${by}: the same image runs without OOM at this limit on ${from}`] },
+    rationale: `${r.rationale || ""} Limit set to ${mi}Mi, proven on ${from}.`.trim() };
+  Object.assign(s, { dryRunOutput: dry.stdout || "dry-run OK", dryRunOk: true, dryRunAt: nowIso(), simulation: null });
+  await noteOnTicket(s, `Fix changed by ${by}: memory limit ${mi}Mi, as the same image runs without OOM on ${from}.`);
+  await persist(s);
+  return s.remediation;
+}

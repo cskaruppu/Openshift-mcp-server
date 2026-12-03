@@ -458,7 +458,28 @@ export function dependsOn(g, { ns, name } = {}) {
   // Other workloads of the same app (they fail together with it, or call it).
   const siblings = appKey ? g.in(appKey, "PART_OF").map((e) => g.get(e.from)).filter((x) => x && x.id !== wKey).map((x) => x.name) : [];
   const nm = (k) => { const n = g.get(k); return n ? { kind: n.kind, name: n.name, ns: n.ns } : null; };
+  const podView = (k) => { const n = g.get(k); const wl = g.out(k, "PART_OF")[0]; return n && { name: n.name, ready: !!n.props.ready, restarts: n.props.restarts ?? 0, waiting: n.props.waiting || null, phase: n.props.phase || null, node: n.props.node || null, workload: wl ? g.get(wl.to)?.name : null, mine: wl?.to === wKey }; };
+  // Pods behind each service (all of them, not only this workload's).
+  const behind = [...services].map((sk) => ({ service: g.get(sk).name, pods: g.out(sk, "SELECTS").map((e) => podView(e.to)).filter(Boolean) }));
+  // Who calls it: workloads whose configuration names one of its services.
+  const callers = [];
+  for (const sk of services) for (const e of g.in(sk, "CALLS")) { const cw = g.get(e.from); if (cw && cw.id !== wKey) callers.push({ name: cw.name, ns: cw.ns, service: g.get(sk).name, how: e.props?.via || "config", key: e.props?.key || null, source: e.props?.source || null }); }
+  // What it calls, and where those keep their data.
+  const calls = g.out(wKey, "CALLS").map((e) => {
+    const t = g.get(e.to);
+    if (!t) return null;
+    if (t.kind === "External") return { kind: "External", name: t.name, how: e.props?.via || "config", key: e.props?.key || null, source: e.props?.source || null };
+    const tPods = g.out(e.to, "SELECTS").map((x) => x.to);
+    const ready = tPods.filter((pk) => g.get(pk)?.props.ready).length;
+    const stores = [...new Set(tPods.flatMap((pk) => g.out(pk, "CLAIMS").map((c) => g.get(c.to)?.name)).filter(Boolean))];
+    const wl = tPods.length ? g.get(g.out(tPods[0], "PART_OF")[0]?.to)?.name : null;
+    return { kind: "Service", name: t.name, ns: t.ns, workload: wl, pods: tPods.length, ready, stores, how: e.props?.via || "config", key: e.props?.key || null, source: e.props?.source || null };
+  }).filter(Boolean);
+  const myPods = pods.map(podView).filter(Boolean);
   return {
+    capacity: { ready: myPods.filter((x) => x.ready).length, total: myPods.length },
+    pods: myPods, behind, callers, calls,
+    image: w.props.image || null, memLimit: w.props.memLimit || null,
     workload: { name, ns, kind: w.props.workloadKind || null, replicas: w.props.replicas ?? null, pods: pods.length },
     internet,
     routes: [...routes].map(nm).filter(Boolean),
@@ -467,4 +488,29 @@ export function dependsOn(g, { ns, name } = {}) {
     business, models, siblings: siblings.slice(0, 10),
     storage: [...claims].map(nm).filter(Boolean),
   };
+}
+
+
+/**
+ * Where an image runs on this cluster (same repository, any tag): workloads,
+ * their tag, memory limit and pod health. repo = "registry/path/name" without tag.
+ */
+export function imageUsage(g, { repo } = {}) {
+  const want = String(repo || "").split("@")[0].replace(/:[^/]+$/, "");
+  const out = [];
+  for (const img of g.ofKind("Image")) {
+    if (img.name.split("@")[0].replace(/:[^/]+$/, "") !== want) continue;
+    const byWl = new Map();
+    for (const e of g.in(img.id, "RUNS_IMAGE")) {
+      const pod = g.get(e.from);
+      const wk = g.out(e.from, "PART_OF")[0]?.to;
+      const w = wk ? g.get(wk) : null;
+      if (!w) continue;
+      const cur = byWl.get(w.id) || { workload: w.name, ns: w.ns, image: img.name, tag: (img.name.split("@")[0].match(/:([^/]+)$/) || [])[1] || "latest", memLimit: w.props.memLimit || null, pods: 0, ready: 0, restarts: 0 };
+      cur.pods++; if (pod.props.ready) cur.ready++; cur.restarts += pod.props.restarts || 0;
+      byWl.set(w.id, cur);
+    }
+    out.push(...byWl.values());
+  }
+  return out;
 }

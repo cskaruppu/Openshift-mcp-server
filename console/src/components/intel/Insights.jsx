@@ -135,7 +135,7 @@ export default function IncidentInsights({ id, cluster, onClose }) {
               </> : <p className="kg-note">First time on this cluster in 90 days.</p>}
             </section>
           </div>
-          <DependsOn dep={dep} graph={d.graph} />
+          <Dependencies dep={dep} graph={d.graph} id={id} cluster={cluster} />
           <div className="ins-grid two">
             <section className="vc-card"><div className="ny-k">Permanent fix <span>so it stops coming back</span></div>
               {aiBusy && !pf ? <p className="gr-muted">AI is working out a permanent fix…</p> : pf ? <>
@@ -237,5 +237,142 @@ function DependsOn({ dep, graph }) {
         : <ColumnGraph columns={columns} links={links} width={Math.max(700, columns.length * 230)} ariaLabel={`What depends on ${dep.workload?.name}`} />}
       {!dep.business?.length && <p className="gr-muted" style={{ marginTop: 6 }}>Tip: label the namespace with <code>tcs.com/business</code>, <code>tcs.com/tier</code> and <code>tcs.com/owner</code> to show the business service and owner here.</p>}
     </section>
+  );
+}
+
+/* ───────── Dependencies: map · where else the image runs · what's inside the image ───────── */
+function Dependencies({ dep, graph, id, cluster }) {
+  const [tab, setTab] = useState("map");
+  return (
+    <section className="vc-card">
+      <div className="ny-k">Dependencies <span>{graph?.label || "knowledge graph"}</span></div>
+      <div className="dp-tabs" role="tablist">{[["map", "Dependency map"], ["image", "Where else this image runs"], ["inside", "What's inside the image"]].map(([k, l]) => <button key={k} role="tab" aria-selected={tab === k} className={tab === k ? "on" : ""} onClick={() => setTab(k)}>{l}</button>)}</div>
+      {tab === "map" && <DepMap dep={dep} />}
+      {tab === "image" && <ImageFleet id={id} cluster={cluster} />}
+      {tab === "inside" && <ImageInside id={id} cluster={cluster} />}
+    </section>
+  );
+}
+
+function DepMap({ dep }) {
+  if (!dep) return <p className="gr-muted">Reading the knowledge graph…</p>;
+  if (dep.error) return <p className="gr-muted">{dep.error}</p>;
+  const it = (id, kind, name, sub, level = "n") => ({ id, kind, kindLabel: kind, name, sub, level });
+  const callers = [
+    ...(dep.internet ? [it("internet", "Internet", "Internet", "users reach it from outside")] : []),
+    ...(dep.callers || []).map((c) => it(`c:${c.ns}/${c.name}`, "Workload", c.name, `${c.ns} · calls it (${c.key || "config"})`)),
+    ...(dep.business || []).map((b) => it(`biz:${b.name}`, "Business service", b.name, b.tier ? `Tier ${b.tier}` : "business service", b.tier === 1 ? "a" : "n")),
+  ];
+  const ins = (dep.routes || []).map((r) => it(`r:${r.name}`, r.kind, r.name, r.kind === "Route" ? "route" : r.kind.toLowerCase(), "a"));
+  const svcs = (dep.services || []).map((r) => it(`s:${r.name}`, "Service", r.name, "service", "a"));
+  const pods = (dep.pods || []).map((p) => it(`p:${p.name}`, "Pod", p.name.replace(/^(.{10}).*(-[a-z0-9]{5})$/, "$1…$2"), p.ready ? `Running · ${p.restarts} restarts` : `${p.waiting || p.phase || "not ready"} · ${p.restarts} restarts`, p.ready ? "g" : "r"));
+  const calls = (dep.calls || []).map((c) => it(`k:${c.name}`, c.kind, c.kind === "External" ? c.name : `${c.name}`, c.kind === "External" ? "outside the cluster" : `${c.ready}/${c.pods} ready${c.workload && c.workload !== c.name ? ` · ${c.workload}` : ""}`, c.kind === "External" ? "n" : c.ready < c.pods ? "r" : "n"));
+  const stores = [...new Set([...(dep.storage || []).map((x) => x.name), ...(dep.calls || []).flatMap((c) => c.stores || [])])].map((n) => it(`v:${n}`, "Claim", n, "volume"));
+  const columns = [
+    callers.length && { key: "callers", title: "WHO CALLS IT", items: callers },
+    ins.length && { key: "ins", title: "WAY IN", items: ins },
+    svcs.length && { key: "svcs", title: "SERVICE", items: svcs },
+    { key: "pods", title: `PODS · ${dep.capacity?.ready ?? 0}/${dep.capacity?.total ?? 0} READY`, items: pods.length ? pods : [it("wl", "Workload", dep.workload?.name, "no pods running", "r")] },
+    calls.length && { key: "calls", title: "WHAT IT CALLS", items: calls },
+    stores.length && { key: "stores", title: "STORES DATA IN", items: stores },
+  ].filter(Boolean);
+  const col = (k) => columns.find((c) => c.key === k)?.items.map((x) => x.id) || [];
+  const links = [];
+  const add = (from, to) => { for (const f of from) for (const t of to) links.push({ from: f, to: t }); };
+  add(col("callers").filter((x) => x === "internet"), col("ins").length ? col("ins") : col("svcs"));
+  add(col("callers").filter((x) => x !== "internet" && !x.startsWith("biz:")), col("svcs").length ? col("svcs") : col("pods"));
+  add(col("ins"), col("svcs"));
+  add(col("svcs"), col("pods"));
+  const firstPod = col("pods").slice(0, 1);
+  add(firstPod, col("calls"));
+  for (const c of dep.calls || []) for (const v of c.stores || []) links.push({ from: `k:${c.name}`, to: `v:${v}` });
+  for (const v of dep.storage || []) links.push({ from: firstPod[0], to: `v:${v.name}` });
+  const how = [
+    ...(dep.callers || []).map((c) => [`${c.name} → ${c.service}`, "config", `${c.source || "env"} ${c.key || ""}`]),
+    ...(dep.calls || []).map((c) => [`${dep.workload?.name} → ${c.name}`, "config", `${c.source || "env"} ${c.key || ""}`]),
+    ...(ins.length || svcs.length ? [["route → service → pods", "Kubernetes", "route target, service selector"]] : []),
+  ];
+  const cap = dep.capacity || {};
+  const downCallees = (dep.calls || []).filter((c) => c.kind === "Service" && c.ready < c.pods);
+  return (
+    <>
+      <ColumnGraph columns={columns} links={links} width={Math.max(760, columns.length * 210)} ariaLabel={`Dependencies of ${dep.workload?.name}`} />
+      <div className="ins-grid two" style={{ marginTop: 10 }}>
+        <div><div className="ny-k">How each link was found</div>
+          {how.length ? <table className="kg-t2"><tbody>{how.map(([a, k, d], i) => <tr key={i}><td>{a}</td><td><span className={"dp-src " + (k === "config" ? "cfg" : "k8s")}>{k}</span> <span className="gr-muted">{d}</span></td></tr>)}</tbody></table> : <p className="gr-muted">Only Kubernetes links found.</p>}
+          <p className="gr-muted" style={{ marginTop: 6 }}>Calls are read from env vars and ConfigMaps that name a service. Calls made only in code are not seen.</p></div>
+        <div><div className="ny-k">Impact of this incident <span>from the map</span></div>
+          <ul className="dp-imp">
+            <li>{cap.total ? (cap.ready === 0 ? <><b>Down</b>: none of {cap.total} pods ready</> : cap.ready < cap.total ? <>At <b>{Math.round((cap.ready / cap.total) * 100)}% capacity</b> ({cap.ready} of {cap.total} pods ready)</> : <>All {cap.total} pods ready</>) : "No pods running"}</li>
+            {(dep.callers || []).length > 0 && <li>{(dep.callers || []).map((c) => c.name).join(", ")} {cap.ready === 0 ? "cannot reach it" : "may see errors or slow answers"}</li>}
+            {(dep.calls || []).filter((c) => c.kind === "Service").length > 0 && <li>{downCallees.length ? <>{downCallees.map((c) => c.name).join(", ")} {downCallees.length === 1 ? "is" : "are"} also unhealthy — check them first</> : <>{(dep.calls || []).filter((c) => c.kind === "Service").map((c) => c.name).join(", ")} healthy — not the cause</>}</li>}
+          </ul></div>
+      </div>
+      {!dep.business?.length && <p className="gr-muted">Tip: label the namespace with <code>tcs.com/business</code>, <code>tcs.com/tier</code> and <code>tcs.com/owner</code> to show the business service and owner.</p>}
+    </>
+  );
+}
+
+function ImageFleet({ id, cluster }) {
+  const [d, setD] = useState(null);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => { call(clusterUrl(`/api/intelligence/incident-sessions/${id}/image-usage`, cluster)).then(setD).catch((e) => setD({ error: e.message })); }, [id, cluster]);
+  const use = async () => { setBusy(true); try { await call(clusterUrl(`/api/intelligence/incident-sessions/${id}/use-memory`, cluster), { method: "POST", body: { limit: d.insight.limit, from: d.insight.from } }); showToast(`Fix now sets ${d.insight.limit} (dry run passed)`, "ok"); } catch (e) { showToast(e.message, "err"); } setBusy(false); };
+  if (!d) return <p className="gr-muted">Looking across the fleet…</p>;
+  if (d.error || !d.image) return <p className="gr-muted">{d.error || d.note}</p>;
+  return (
+    <>
+      <p className="ny-big"><b>{d.image}</b> <span className="gr-muted">· every cluster's knowledge graph</span></p>
+      <table className="kg-t2"><thead><tr><th>Cluster</th><th>Namespace / workload</th><th>Tag</th><th>Pods</th><th>Memory limit</th><th>Peak (7 d)</th><th>Health</th></tr></thead><tbody>
+        {d.rows.map((r, i) => <tr key={i} className={r.current ? "dp-cur" : ""}><td><b>{r.cluster}</b>{r.current ? " (this one)" : ""}</td><td>{r.ns} / {r.workload}</td><td>{r.tag}</td><td>{r.ready}/{r.pods}</td><td>{r.memLimit || "none"}</td><td>{r.peakMi != null ? `${r.peakMi} Mi` : "—"}</td>
+          <td>{r.oom30d ? <span className="kg-tag r">OOMKilled ×{r.oom30d} / 30 d</span> : r.ready < r.pods ? <span className="kg-tag a">{r.restarts} restarts</span> : <span className="kg-tag g">healthy</span>}</td></tr>)}
+      </tbody></table>
+      {d.rows.length <= 1 && <p className="gr-muted">This image runs only here.</p>}
+      {d.insight && <div className="dp-ins"><b>Insight:</b> {d.insight.text} <button className="vc-btn primary sm" disabled={busy} onClick={use}>Use {d.insight.limit} like {d.insight.from.split(" ")[0]}</button></div>}
+    </>
+  );
+}
+
+function ImageInside({ id, cluster }) {
+  const [d, setD] = useState(null);
+  const [all, setAll] = useState(false);
+  const [q, setQ] = useState({ name: "", version: "" });
+  const [res, setRes] = useState(null);
+  useEffect(() => { call(clusterUrl(`/api/intelligence/incident-sessions/${id}/image-inside`, cluster)).then(setD).catch((e) => setD({ found: false, note: e.message })); }, [id, cluster]);
+  const search = async (e) => { e.preventDefault(); if (!q.name) return; setRes({ busy: true }); try { setRes(await call(clusterUrl(`/api/intelligence/package-usage?name=${encodeURIComponent(q.name)}&version=${encodeURIComponent(q.version)}`, cluster))); } catch (er) { setRes({ error: er.message }); } };
+  if (!d) return <p className="gr-muted">Reading the Trivy SBOM…</p>;
+  const fleet = d.fleet?.totals || {};
+  return (
+    <>
+      {!d.found ? <p className="gr-muted">{d.note}</p> : <>
+        <div className="ins-grid two">
+          <div><div className="ny-k">Built from <span>image labels</span></div>
+            <table className="kg-t2"><tbody>
+              <tr><td>Image</td><td><code>{d.image}</code></td></tr>
+              <tr><td>Source</td><td>{d.labels?.source || <span className="gr-muted">not labelled — add org.opencontainers.image.source in the build</span>}</td></tr>
+              <tr><td>Commit</td><td>{d.labels?.revision ? <><code>{String(d.labels.revision).slice(0, 12)}</code>{d.labels.message ? ` · “${d.labels.message}”` : ""}</> : <span className="gr-muted">not labelled (org.opencontainers.image.revision)</span>}</td></tr>
+              {d.labels?.base && <tr><td>Base image</td><td>{d.labels.base}</td></tr>}
+              {d.previous && <tr><td>Since {d.previous.tag}</td><td>{d.previous.counts.changed} changed · {d.previous.counts.added} added · {d.previous.counts.removed} removed</td></tr>}
+            </tbody></table></div>
+          <div><div className="ny-k">Key packages <span>SBOM · {d.total} packages · {Object.entries(d.byType || {}).map(([k, v]) => `${v} ${k}`).join(", ")}</span></div>
+            {d.key?.length ? <table className="kg-t2"><thead><tr><th>Package</th><th>Version</th><th>Note</th></tr></thead><tbody>
+              {d.key.map((p) => { const f = fleet[`${p.name}@${p.version}`]; return <tr key={p.name + p.version}><td>{p.name}<div className="gr-muted">{p.type}</div></td><td>{p.version}</td>
+                <td>{p.changed && <span className="kg-tag a">changed {p.changed.from} →</span>} {p.added && <span className="kg-tag a">new in this image</span>} {p.cves.slice(0, 2).map((c) => <span key={c.id} className="kg-tag r">{c.id} · {c.severity}</span>)} {f && f.images > 1 && <span className="kg-tag b">also in {f.images - 1} image{f.images - 1 === 1 ? "" : "s"} in the fleet</span>}</td></tr>; })}
+            </tbody></table> : <p className="gr-muted">No package changed since the previous image and none has a high or critical CVE.</p>}
+            <button className="aio-link" onClick={() => setAll((x) => !x)}>{all ? "Hide" : `Show all ${d.total} packages`}</button>
+            {all && <div className="dp-all">{(d.packages || []).map((p) => <span key={p.type + p.name}>{p.name} <b>{p.version}</b></span>)}</div>}
+          </div>
+        </div>
+      </>}
+      <form className="dp-ask" onSubmit={search}>
+        <b>Ask the fleet:</b> which images contain
+        <input className="aq-in" placeholder="package, e.g. pyarrow" value={q.name} onChange={(e) => setQ({ ...q, name: e.target.value })} aria-label="Package" />
+        <input className="aq-in" style={{ width: 110 }} placeholder="version" value={q.version} onChange={(e) => setQ({ ...q, version: e.target.value })} aria-label="Version" />
+        <button className="vc-btn sm">Search</button>
+        {res && !res.busy && !res.error && Object.values(res.totals || {})[0] && <span><b>{Object.values(res.totals)[0].images} images · {Object.values(res.totals)[0].workloads} workloads · {res.clusters.length} clusters</b></span>}
+        {res?.busy && <span className="gr-muted">searching…</span>}{res?.error && <span className="ins-bad">{res.error}</span>}
+      </form>
+      {res && Object.values(res.totals || {})[0]?.list?.length > 0 && <div className="dp-all">{Object.values(res.totals)[0].list.map((x, i) => <span key={i}><b>{x.cluster}</b> {x.image}</span>)}</div>}
+    </>
   );
 }

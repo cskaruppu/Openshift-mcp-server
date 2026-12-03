@@ -422,6 +422,8 @@ async function graphAsk(cluster, pathAndQuery) {
   const KG = await import("./services/knowledge-graph/index.js");
   const u = new URL(pathAndQuery, "http://x");
   if (u.pathname === "/api/graph/export") return (await KG.clusterGraph("local")).toJSON();
+  if (u.pathname === "/api/graph/image-inside") return (await import("./services/image-sbom.js")).imageInside(u.searchParams.get("image"), { ns: u.searchParams.get("ns"), workload: u.searchParams.get("workload") });
+  if (u.pathname === "/api/graph/packages") return (await import("./services/image-sbom.js")).packageUsage(String(u.searchParams.get("names") || "").split(",").filter(Boolean));
   const p = Object.fromEntries(u.searchParams);
   return KG.ask("local", u.pathname.replace("/api/graph/", ""), { ...p, verb: p.verb || "*", resource: p.resource || "*" });
 }
@@ -504,6 +506,53 @@ async function weekStats(cluster) {
   const mt = list.filter((x) => x.resolvedAt).map((x) => (Date.parse(x.resolvedAt) - Date.parse(x.detectedAt)) / 60000).sort((a, b) => a - b);
   return { incidents: list.length, autoFixed: list.filter((x) => x.autoApproved && x.verification?.ok).length, cleared: list.filter((x) => x.selfHealed).length, mttrMin: mt.length ? Math.round(mt[Math.floor(mt.length / 2)]) : null };
 }
+/* ── Image across the fleet, package search ── */
+async function fleetPackageUsage(names) {
+  const out = { clusters: [], totals: {} };
+  for (const n of names) out.totals[n] = { images: new Set(), workloads: 0 };
+  for (const c of graphClusters()) {
+    try {
+      const r = await graphAsk(c.name, `/api/graph/packages?names=${encodeURIComponent(names.join(","))}`);
+      if (!r?.available) continue;
+      out.clusters.push(c.name);
+      for (const [k, v] of Object.entries(r.hits || {})) { for (const i of v.images) out.totals[k].images.add(`${c.name}|${i}`); out.totals[k].workloads += v.workloads.length; }
+    } catch { /* that cluster's agent is not reachable */ }
+  }
+  for (const k of Object.keys(out.totals)) out.totals[k] = { images: out.totals[k].images.size, workloads: out.totals[k].workloads, list: [...out.totals[k].images].slice(0, 30).map((x) => { const [cl, ...r] = x.split("|"); return { cluster: cl, image: r.join("|") }; }) };
+  return out;
+}
+async function imageAcrossFleet(s, image) {
+  if (!image) return { image: null, rows: [], note: "The workload's image is not in the knowledge graph yet" };
+  const ORCH = await import("./services/incident-orchestrator.js");
+  const repo = image.split("@")[0].replace(/:[^/]+$/, "");
+  const rows = [];
+  for (const c of graphClusters()) {
+    try {
+      const r = await graphAsk(c.name, `/api/graph/image-usage?repo=${encodeURIComponent(repo)}`);
+      const oom = (await ORCH.allSessionsOf(c.name)).filter((x) => x.rule === "oomKilled" && Date.now() - Date.parse(x.detectedAt) < 30 * 86400000 && !x.archived);
+      for (const u of r?.usage || []) {
+        const n = oom.filter((x) => x.namespace === u.ns && x.target === u.workload).length;
+        let peakMi = null;
+        try {
+          const PR = await import("./services/prometheus.js");
+          const v = await inCluster(c.name, () => PR.promQuery(`max_over_time(max(container_memory_working_set_bytes{namespace="${u.ns}",pod=~"${u.workload}-.*",container!="",container!="POD"})[7d:5m])`));
+          const x = Number(v?.[0]?.value?.[1]); if (Number.isFinite(x)) peakMi = Math.round(x / 1048576);
+        } catch { /* no metrics */ }
+        rows.push({ ...u, cluster: c.name, oom30d: n, peakMi, current: sameCluster(c.name, s.cluster) && u.ns === s.namespace && u.workload === s.target });
+      }
+    } catch { /* agent not reachable */ }
+  }
+  // The insight: the same image healthy elsewhere with a higher limit.
+  const parse = (v) => { const m = String(v || "").match(/^(\d+(?:\.\d+)?)(Mi|Gi|M|G)?$/); return m ? Math.round(Number(m[1]) * (/G/.test(m[2] || "") ? 1024 : 1)) : null; };
+  const cur = rows.find((r) => r.current);
+  const good = rows.filter((r) => !r.current && r.oom30d === 0 && r.ready === r.pods && parse(r.memLimit) && (!cur || parse(r.memLimit) > (parse(cur.memLimit) || 0)))
+    .sort((a, b) => (a.tag === cur?.tag ? -1 : 0) - (b.tag === cur?.tag ? -1 : 0) || parse(a.memLimit) - parse(b.memLimit))[0];
+  const insight = cur && good && s.rule === "oomKilled"
+    ? { text: `The same image${good.tag === cur.tag ? "" : ` (tag ${good.tag})`} runs without OOM on ${good.cluster} (${good.ns}/${good.workload}) with a ${good.memLimit} limit${good.peakMi ? ` (peak ${good.peakMi} Mi)` : ""}. Here it runs at ${cur.memLimit || "no limit"} and keeps being killed — the limit, not the code, is the problem.`, limit: good.memLimit, from: `${good.cluster} ${good.ns}/${good.workload}` }
+    : null;
+  return { image, repo, rows: rows.sort((a, b) => Number(b.current) - Number(a.current)), insight };
+}
+
 /* ── Autonomy helpers ── */
 const inCluster = (c, fn) => withClusterContext(new URL(`http://hub/?cluster=${encodeURIComponent(c || "local")}`), fn);
 
@@ -4248,6 +4297,39 @@ async function startSSE() {
         if (!q("namespace") || !q("workload")) return sendJson(res, 400, { error: "namespace and workload are required" });
         return sendJson(res, 200, await sizingCheck({ cluster: requestedCluster(url), namespace: q("namespace"), workload: q("workload"), container: q("container") || null }));
       } catch (e) { return sendJson(res, e.status || 500, { error: e.message }); }
+    }
+    // ── Incident dependencies: where else the image runs · what's inside it · package search · use another cluster's value ──
+    {
+      const dm = url.pathname.match(/^\/api\/intelligence\/incident-sessions\/([\w-]+)\/(image-usage|image-inside|use-memory)$/);
+      if (dm || url.pathname === "/api/intelligence/package-usage") {
+        try {
+          if (url.pathname === "/api/intelligence/package-usage") {
+            const name = (url.searchParams.get("name") || "").trim(), version = (url.searchParams.get("version") || "").trim();
+            if (!name) return sendJson(res, 400, { error: "name required" });
+            return sendJson(res, 200, await fleetPackageUsage([version ? `${name}@${version}` : name]));
+          }
+          const ORCH = await import("./services/incident-orchestrator.js");
+          const s = await ORCH.getIncidentSession(dm[1]);
+          if (!s) return sendJson(res, 404, { error: "Incident not found" });
+          const kc = (c) => (sameCluster(c, "local") ? "local" : c);
+          const dep = await graphAsk(kc(s.cluster), `/api/graph/depends?ns=${encodeURIComponent(s.namespace)}&name=${encodeURIComponent(s.target)}`).catch(() => null);
+          const image = dep?.image || null;
+          if (dm[2] === "image-usage") return sendJson(res, 200, await imageAcrossFleet(s, image));
+          if (dm[2] === "image-inside") {
+            if (!image) return sendJson(res, 200, { found: false, note: "The workload's image is not in the knowledge graph yet" });
+            const inside = await graphAsk(kc(s.cluster), `/api/graph/image-inside?image=${encodeURIComponent(image)}&ns=${encodeURIComponent(s.namespace)}&workload=${encodeURIComponent(s.target)}`);
+            if (inside?.found) {
+              const names = [...new Set([...(inside.key || []).map((p) => `${p.name}@${p.version}`)])].slice(0, 8);
+              inside.fleet = names.length ? await fleetPackageUsage(names) : null;
+            }
+            return sendJson(res, 200, inside);
+          }
+          if (req.method !== "POST") return sendJson(res, 405, { error: "Method not allowed" });
+          if (!checkPermission(req, "write")) return sendJson(res, 403, { error: "Operators only" });
+          const b = await readJsonBody(req).catch(() => ({}));
+          return sendJson(res, 200, await ORCH.useMemoryFrom(s.id, { limit: String(b.limit || ""), from: String(b.from || "").slice(0, 120), by: req.user?.name || "operator" }));
+        } catch (e) { return sendJson(res, e.status || 500, { error: e.message }); }
+      }
     }
     // ── Root cause engine (per cluster): Auto / Azure OpenAI / Private AI Factory ──
     if (url.pathname === "/api/intelligence/rca-engine" || url.pathname === "/api/intelligence/rca-engine/test") {
@@ -10988,6 +11070,9 @@ spec:
         if (url.pathname === "/api/graph/hidden-admins") return sendJson(res, 200, await KG.ask(kgCluster, "hidden-admins", { fresh }));
         if (url.pathname === "/api/graph/blast") return sendJson(res, 200, await KG.ask(kgCluster, "blast", { node: q("node"), includeSystem: url.searchParams.get("system") === "true", fresh }));
         if (url.pathname === "/api/graph/depends") return sendJson(res, 200, await KG.ask(kgCluster, "depends", { ns: q("ns"), name: q("name"), fresh }));
+        if (url.pathname === "/api/graph/image-usage") return sendJson(res, 200, await KG.ask(kgCluster, "image-usage", { repo: q("repo", 512), fresh }));
+        if (url.pathname === "/api/graph/image-inside") return sendJson(res, 200, await (await import("./services/image-sbom.js")).imageInside(q("image", 512), { ns: q("ns"), workload: q("workload") }));
+        if (url.pathname === "/api/graph/packages") return sendJson(res, 200, await (await import("./services/image-sbom.js")).packageUsage(String(url.searchParams.get("names") || "").split(",").map((x) => x.trim()).filter(Boolean).slice(0, 20)));
         if (url.pathname === "/api/graph/attack-paths") return sendJson(res, 200, await KG.ask(kgCluster, "attack-paths", { includeSystem: url.searchParams.get("system") === "true", fresh }));
         if (url.pathname === "/api/graph/ai-bom") return sendJson(res, 200, await KG.ask(kgCluster, "ai-bom", { model: q("model"), fresh }));
         return sendJson(res, 404, { error: "Unknown graph question" });

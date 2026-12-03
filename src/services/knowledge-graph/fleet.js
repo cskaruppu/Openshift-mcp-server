@@ -299,7 +299,7 @@ RETURN p LIMIT 25` },
 
 export const SCHEMA = `Neo4j graph of a fleet of OpenShift clusters.
 Every node has label :Thing and properties: uid, kind, name, ns (namespace, may be ""), cluster.
-kind is one of: Internet, Node, Namespace, Pod, Workload, App, BusinessService, Service, Route, PVC, PV, ServiceAccount, Secret, Role, Binding, User, Group, Image, CVE, InferenceService, Model, DataSource.
+kind is one of: Internet, External, Node, Namespace, Pod, Workload, App, BusinessService, Service, Route, PVC, PV, ServiceAccount, Secret, Role, Binding, User, Group, Image, CVE, InferenceService, Model, DataSource.
 Extra properties: Node.gpus (int), Node.ready (bool); BusinessService.tier (1 = most critical); Namespace.dataClass and Secret.dataClass ("pci","pii","customer" or null);
 Pod.privileged (bool); Workload.workloadKind ("Deployment","StatefulSet","DaemonSet"); Binding.scope ("*" = cluster-wide, else a namespace); CVE.severity ("critical","high"), CVE.cvss (number); InferenceService.ready (bool).
 Every relationship is [:LINK {rel, cluster}]. rel values and direction:
@@ -307,7 +307,9 @@ Every relationship is [:LINK {rel, cluster}]. rel values and direction:
 (Service)-SELECTS->(Pod), (Route)-TO->(Service), (Internet)-REACHES->(Route|Service), (Pod)-RUNS_AS->(ServiceAccount), (Pod)-MOUNTS->(Secret),
 (Pod)-CLAIMS->(PVC), (PVC)-BOUND_TO->(PV), (PV)-PINNED_TO->(Node), (User|Group|ServiceAccount)-BOUND_TO->(Binding), (Binding)-GRANTS->(Role),
 (Group)-HAS_MEMBER->(User), (Pod)-RUNS_IMAGE->(Image), (Image)-HAS_CVE->(CVE), (Pod)-SERVES_FOR->(InferenceService), (InferenceService)-SERVES->(Model),
-(Model)-USES_DATA->(DataSource), (App)-CALLS_MODEL->(InferenceService).
+(Model)-USES_DATA->(DataSource), (App)-CALLS_MODEL->(InferenceService),
+(Workload)-CALLS->(Service|External) (found in env / ConfigMaps; link props via, key, source).
+Workload.memLimit, Workload.image; Pod.ready (bool), Pod.restarts (int), Pod.node.
 The role "cluster-admin" means full control.`;
 
 export function askPrompt(question) {

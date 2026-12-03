@@ -442,6 +442,10 @@ $(if [ "$PLATFORM" = "openshift" ]; then cat <<OSEOF
   - apiGroups: [image.openshift.io]
     resources: [imagestreams, imagestreamtags]
     verbs: [get, list, watch]
+  # Trivy Operator reports: vulnerabilities and SBOMs (what's inside each image)
+  - apiGroups: [aquasecurity.github.io]
+    resources: [vulnerabilityreports, sbomreports, configauditreports]
+    verbs: [get, list]
   - apiGroups: [build.openshift.io]
     resources: [builds, buildconfigs]
     verbs: [get, list, watch]

@@ -127,14 +127,20 @@ export function buildGraph(raw = {}, { cluster = "local", at = new Date().toISOS
       for (const e of c.envFrom || []) if (e.secretRef?.name) secrets.add(e.secretRef.name);
     }
     const privileged = (p.spec?.containers || []).some((c) => c.securityContext?.privileged) || !!p.spec?.hostNetwork || !!p.spec?.hostPID;
-    const podKey = g.add("Pod", m.name, { ns, phase, labels, privileged, sa: p.spec?.serviceAccountName || "default" });
-    pods.push({ p, key: podKey, labels, ns });
+    const cs = p.status?.containerStatuses || [];
+    const podKey = g.add("Pod", m.name, { ns, phase, labels, privileged, sa: p.spec?.serviceAccountName || "default",
+      ready: cs.length > 0 && cs.every((c) => c.ready), restarts: cs.reduce((a, c) => a + (c.restartCount || 0), 0),
+      waiting: cs.find((c) => c.state?.waiting?.reason)?.state.waiting.reason || null, node: p.spec?.nodeName || null });
+    pods.push({ p, key: podKey, labels, ns, wl: null });
 
     if (p.spec?.nodeName) { g.add("Node", p.spec.nodeName, {}); g.link(podKey, "RUNS_ON", id("Node", p.spec.nodeName)); }
     g.link(podKey, "IN", id("Namespace", ns));
 
-    const wKey = g.add("Workload", wl.name, { ns, workloadKind: wl.kind, replicas: wlInfo?.replicas ?? null, system: SYSTEM_NS.test(ns) });
+    const c0 = (p.spec?.containers || [])[0] || {};
+    const wKey = g.add("Workload", wl.name, { ns, workloadKind: wl.kind, replicas: wlInfo?.replicas ?? null, system: SYSTEM_NS.test(ns),
+      memLimit: c0.resources?.limits?.memory || null, memRequest: c0.resources?.requests?.memory || null, image: c0.image ? normImage(c0.image) : null });
     g.link(podKey, "PART_OF", wKey);
+    pods[pods.length - 1].wl = wKey;
     const appName = appFor(ns, labels);
     const business = labels[LABELS.business] || nsl[LABELS.business] || null;
     const tier = tierOf(labels[LABELS.tier] ?? nsl[LABELS.tier]);
@@ -192,6 +198,10 @@ export function buildGraph(raw = {}, { cluster = "local", at = new Date().toISOS
     for (const rule of ing.spec?.rules || []) for (const p of rule.http?.paths || []) if (p.backend?.service?.name) g.link(iKey, "TO", id("Service", p.backend.service.name, ns));
     g.link(internet, "REACHES", iKey);
   }
+
+  // Who calls whom, from configuration: env values and ConfigMap entries that
+  // name a service (host, host:port, URL, name.ns[.svc]). One link per workload.
+  callsFromConfig(g, pods, L("configmaps"));
 
   const pvByName = new Map(L("pvs").map((pv) => [meta(pv).name, pv]));
   for (const c of L("pvcs")) {
@@ -287,4 +297,71 @@ export function buildGraph(raw = {}, { cluster = "local", at = new Date().toISOS
   }
 
   return g;
+}
+
+
+/* ───────────── call links from configuration ───────────── */
+
+const HOST_RE = /(?:[a-z][a-z0-9+.-]*:\/\/(?:[^@/\s]+@)?)?([a-z0-9][a-z0-9-]*(?:\.[a-z0-9][a-z0-9-]*)*)(?::(\d{2,5}))?/gi;
+
+/** Service names a configuration value points at. svcIndex: Map("ns/name" → key). */
+export function serviceRefs(value, ns, svcIndex) {
+  const v = String(value || "").trim();
+  if (!v || v.length > 2000) return [];
+  const out = new Set();
+  const isUrl = /^[a-z][a-z0-9+.-]*:\/\//i.test(v);
+  for (const m of v.matchAll(HOST_RE)) {
+    const host = m[1].toLowerCase(), port = m[2];
+    const parts = host.split(".");
+    let key = null;
+    if (parts.length >= 2 && (parts[2] === "svc" || parts.length === 2)) key = svcIndex.get(`${parts[1]}/${parts[0]}`); // name.ns[.svc…]
+    // A bare name counts only when it is clearly a host: the whole value, host:port, or a URL host.
+    if (!key && parts.length === 1 && (v.toLowerCase() === host || port || isUrl)) key = svcIndex.get(`${ns}/${host}`);
+    if (key) out.add(key);
+  }
+  return [...out];
+}
+
+/** External hosts a value calls (URLs outside the cluster). */
+export function externalHosts(value) {
+  const v = String(value || "");
+  const out = new Set();
+  for (const m of v.matchAll(/\b(?:https?|grpcs?|postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqps?|kafka|s3):\/\/(?:[^@/\s]+@)?([a-z0-9.-]+\.[a-z]{2,})(?::\d+)?/gi)) {
+    const h = m[1].toLowerCase();
+    if (!/\.svc(\.|$)|\.cluster\.local$|^localhost$/.test(h)) out.add(h);
+  }
+  return [...out];
+}
+
+function callsFromConfig(g, pods, configmaps) {
+  const svcIndex = new Map(g.ofKind("Service").map((n) => [`${n.ns}/${n.name}`, n.id]));
+  const cmData = new Map(configmaps.map((c) => [`${c.metadata?.namespace}/${c.metadata?.name}`, c.data || {}]));
+  const done = new Set();
+  for (const pp of pods) {
+    if (!pp.wl || done.has(pp.wl) || /^(openshift|kube-)/.test(pp.ns)) continue;
+    done.add(pp.wl);
+    const own = new Set(g.in(pp.key, "SELECTS").map((e) => e.from));
+    const seen = new Map(), ext = new Map();
+    const note = (val, key, source) => {
+      for (const s of serviceRefs(val, pp.ns, svcIndex)) if (!own.has(s) && !seen.has(s)) seen.set(s, { key, source });
+      for (const h of externalHosts(val)) if (!ext.has(h)) ext.set(h, { key, source });
+    };
+    for (const c of [...(pp.p.spec?.containers || []), ...(pp.p.spec?.initContainers || [])]) {
+      for (const e of c.env || []) {
+        if (e.value != null) note(e.value, e.name, "env");
+        const r = e.valueFrom?.configMapKeyRef;
+        if (r) note(cmData.get(`${pp.ns}/${r.name}`)?.[r.key], e.name, `ConfigMap ${r.name}`);
+      }
+      for (const ef of c.envFrom || []) {
+        const d = ef.configMapRef?.name ? cmData.get(`${pp.ns}/${ef.configMapRef.name}`) : null;
+        for (const [k, v] of Object.entries(d || {})) note(v, k, `ConfigMap ${ef.configMapRef.name}`);
+      }
+    }
+    for (const v of pp.p.spec?.volumes || []) {
+      const d = v.configMap?.name ? cmData.get(`${pp.ns}/${v.configMap.name}`) : null;
+      for (const [k, val] of Object.entries(d || {})) if (String(val).length < 4000) note(val, k, `ConfigMap ${v.configMap.name} (file)`);
+    }
+    for (const [s, w] of seen) g.link(pp.wl, "CALLS", s, { via: "config", key: w.key, source: w.source });
+    for (const [h, w] of [...ext].slice(0, 8)) { const x = g.add("External", h, {}); g.link(pp.wl, "CALLS", x, { via: "config", key: w.key, source: w.source }); }
+  }
 }
