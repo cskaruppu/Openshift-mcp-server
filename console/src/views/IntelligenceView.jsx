@@ -252,12 +252,11 @@ export function IntelligenceView() {
   // four destinations, existing sections underneath. A new storage key so
   // everyone starts on it; the earlier layouts stay one click away.
   // One layout only: the four tabs (Needs you · Incidents · Prevent · Automation).
-  const [layout, setLayout] = useState("ops");
+  const layout = "ops";
   const ops = layout === "ops";
   const focused = layout === "focused" || ops;
   // Sub-view within Autonomous (focused layout only).
   const [autoSub, setAutoSub] = useState(() => (ops ? "needs" : "live"));
-  const [moreOpen, setMoreOpen] = useState(false);
   // Section visibility: classic shows everything stacked (original behaviour);
   // focused assigns each section to one sub-view; AI Operations splits Live
   // into "Needs you" (approvals, escalations) and "Active" (detections).
@@ -285,12 +284,6 @@ export function IntelligenceView() {
     ["intel", "session", "view"].forEach((k) => q.delete(k));
     try { window.history.replaceState(null, "", `${window.location.pathname}${q.toString() ? `?${q}` : ""}${window.location.hash}`); } catch { /* ignore */ }
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
-  const switchLayout = useCallback((next) => {
-    setLayout(next);
-    try { localStorage.setItem("intelLayoutV3", next); } catch { /* private mode */ }
-    if (next === "ops") goOps("needs");
-    else { setActiveTab("insights"); setAutoSub("live"); }
-  }, [goOps]);
   const [sevFilter, setSevFilter] = useState("all");
   const [search, setSearch] = useState("");
   const [nsFilter, setNsFilter] = useState("all");
@@ -634,147 +627,6 @@ export function IntelligenceView() {
       {ops && sessData?.freshStart && archView === "archive" && <ArchiveList cluster={cluster} />}
       {freshOpen && <FreshStartDialog cluster={cluster} onClose={() => setFreshOpen(false)}
         onDone={() => { setFreshOpen(false); setArchView("since"); refetchSessions(); refetchInc(); refetchIncStats(); refetchDetect(); }} />}
-      {!ops && <>
-
-      {/* ═══ HERO ═══ */}
-      <div className="intel-hero">
-        <div className="intel-hero-glow" />
-        <div className="intel-hero-inner">
-          <div className="intel-hero-top">
-            <div className="intel-hero-title">
-              <div className="intel-pulse"><span className="intel-pulse-dot" /></div>
-              <div>
-                <h2>AI Intelligence Command Center</h2>
-                <p>Real-time alerts, proactive monitoring, incident management &amp; automation
-                  {cluster !== "local" && <span className="intel-cluster-badge">{cluster}</span>}
-                </p>
-              </div>
-            </div>
-            <div className="intel-hero-actions">
-              <button className="intel-hero-btn" onClick={handleRefresh}>Refresh</button>
-            </div>
-          </div>
-
-          {/* Outcome metrics in the focused layout — the original counts merely
-              restated the tab badges, and "Monitoring" was shown twice. */}
-          <div className="intel-hero-stats">
-            {(focused ? [
-              { v: iStats.avgMTTR != null ? `${Math.round(iStats.avgMTTR)}m` : "—", l: "Median MTTR", c: "#22c55e" },
-              { v: awaiting.length, l: "Awaiting You", c: awaiting.length > 0 ? "#f59e0b" : "#64748b" },
-              { v: sessions.filter((x) => x.state === "closed").length, l: "Auto-Resolved", c: "#06b6d4" },
-              { v: dStats.correlationSavings ?? 0, l: "Tickets Avoided", c: "#22c55e" },
-              { v: dStats.escalated ?? 0, l: "Escalated", c: (dStats.escalated ?? 0) > 0 ? "#ef4444" : "#64748b" },
-              { v: sevCounts.critical, l: "Critical Alerts", c: "#ef4444" },
-            ] : [
-              { v: sevCounts.critical, l: "Critical", c: "#ef4444" },
-              { v: sevCounts.warning, l: "Warning", c: "#f59e0b" },
-              { v: predictions.length, l: "Predicted", c: "#8b5cf6" },
-              { v: iStats.open || 0, l: "Open Incidents", c: "#22c55e" },
-              { v: rules.length, l: "Auto Rules", c: "#06b6d4" },
-              { v: monitoring ? "ON" : "OFF", l: "Monitoring", c: monitoring ? "#22c55e" : "#64748b" },
-            ]).map((k) => (
-              <div key={k.l} className="intel-stat-box" style={{ "--stat-color": k.c }}>
-                <div className="intel-stat-val">{k.v}</div>
-                <div className="intel-stat-label">{k.l}</div>
-              </div>
-            ))}
-          </div>
-
-        </div>
-      </div>
-
-      {/* ═══ MONITORING BANNER ═══ */}
-      <div className={"intel-monitor-banner " + (monitoring ? "active" : "inactive")}>
-        <div className="intel-monitor-info">
-          <span className={"intel-monitor-dot " + (monitoring ? "on" : "off")} />
-          <div>
-            <div className="intel-monitor-title">Proactive Monitoring: {monitoring ? "ON" : "OFF"}</div>
-            <div className="intel-monitor-sub">
-              {proactive.status || (monitoring ? "Background scanning every 60s" : "Enable monitoring for proactive alerts")}
-            </div>
-          </div>
-        </div>
-        {silences.length > 0 && (
-          <span className="intel-silence-count">{silences.length} silenced alert{silences.length > 1 ? "s" : ""}</span>
-        )}
-      </div>
-
-      {/* ═══ TABS ═══ */}
-      {/* Focused layout promotes the two sections people actually use and files
-          the rest under "More", so the nav advertises what is live instead of a
-          row of zeroes. Classic keeps the original flat list. */}
-      <div className="intel-tabs">
-        {(focused ? [
-          { key: "insights", label: "Overview", count: totalActive },
-          { key: "autodetect", label: awaiting.length > 0 ? `Autonomous · ${awaiting.length} to approve` : "Autonomous", count: detected.length },
-          { key: "predictions", label: "Predictions", count: predictions.length },
-        ] : [
-          { key: "insights", label: "Insights & Alerts", count: totalActive },
-          { key: "autodetect", label: awaiting.length > 0 ? `Auto-Detect · ${awaiting.length} to approve` : "Auto-Detect", count: detected.length },
-          { key: "incidents", label: "Incidents", count: incidents.length },
-          { key: "timeline", label: "Change Timeline", count: tlEvents.length },
-          { key: "predictions", label: "Predictions", count: predictions.length },
-          { key: "rules", label: "Automation Rules", count: rules.length },
-          { key: "kb", label: "Knowledge Base", count: kbEntries.length },
-          { key: "playbook", label: "Team Playbook" },
-          { key: "correlation", label: "Seen on other clusters", count: corrData?.correlationCount || 0 },
-        ]).map((t) => (
-          <button key={t.key} className={"intel-tab" + (activeTab === t.key ? " active" : "")} onClick={() => setActiveTab(t.key)}>
-            {t.label}
-            {t.count != null && <span className="intel-tab-count">{t.count}</span>}
-          </button>
-        ))}
-
-        {/* "More" collects the sections that are usually empty, so they stay
-            reachable without occupying prime navigation. */}
-        {focused && (
-          <div style={{ position: "relative" }}>
-            <button className={"intel-tab" + (["incidents", "timeline", "rules", "kb", "playbook", "correlation"].includes(activeTab) ? " active" : "")}
-              onClick={() => setMoreOpen((o) => !o)}>
-              More ▾
-            </button>
-            {moreOpen && (
-              <div style={{
-                position: "absolute", top: "calc(100% + 6px)", left: 0, zIndex: 40, minWidth: 210,
-                background: "var(--card)", border: "1px solid var(--border)", borderRadius: 10,
-                boxShadow: "0 10px 30px rgba(0,0,0,.35)", padding: 6,
-              }}>
-                {[
-                  { key: "incidents", label: "Incidents", count: incidents.length },
-                  { key: "timeline", label: "Cluster Drift (changes seen)", count: tlEvents.length },
-                  { key: "rules", label: "Automation Rules", count: rules.length },
-                  { key: "kb", label: "Knowledge Base", count: kbEntries.length },
-                  { key: "playbook", label: "Team Playbook · SOP Runner" },
-                  { key: "correlation", label: "Seen on other clusters", count: corrData?.correlationCount || 0 },
-                ].map((m) => (
-                  <button key={m.key}
-                    onClick={() => { setActiveTab(m.key); setMoreOpen(false); }}
-                    style={{
-                      display: "flex", width: "100%", alignItems: "center", justifyContent: "space-between",
-                      gap: 10, padding: "7px 10px", borderRadius: 7, border: "none", cursor: "pointer",
-                      background: activeTab === m.key ? "color-mix(in srgb, var(--text2) 14%, transparent)" : "transparent",
-                      color: "var(--text)", font: "inherit", fontSize: 12.5, textAlign: "left",
-                    }}>
-                    <span>{m.label}</span>
-                    {m.count != null && <span style={{ opacity: .6, fontSize: 11 }}>{m.count}</span>}
-                  </button>
-                ))}
-              </div>
-            )}
-          </div>
-        )}
-
-        {/* Instant escape hatch — no rebuild, no redeploy. */}
-        <button className="intel-tab" style={{ marginLeft: "auto", opacity: .75, fontSize: 11 }}
-          title={focused ? "Switch back to the original flat 8-tab layout" : "Switch to the grouped layout"}
-          onClick={() => switchLayout(focused ? "classic" : "focused")}>
-          {focused ? "↩ Classic layout" : "✦ New layout"}
-        </button>
-        <button className="intel-tab" style={{ opacity: .9, fontSize: 11 }} title="One path from signal to resolution" onClick={() => switchLayout("ops")}>
-          ✦ AI Operations layout
-        </button>
-      </div>
-      </>}
 
       <div className={ops && opsTab !== "needs" ? "ai2-body" : undefined}>
       {ops && <OpsRail opsTab={opsTab} opsSub={opsSub} counts={railCounts} onSub={(sb) => goOps(opsTab, sb)} />}
