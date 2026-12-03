@@ -6,6 +6,7 @@ import { create } from "zustand";
  * context, and switching clusters never changes the view.
  */
 export const useViewStore = create((set) => ({
-  activeView: "dashboard",
+  // Links from Teams / Slack / ServiceNow (?intel=incident&session=… or ?intel=prevent) open AI Intelligence.
+  activeView: (() => { try { return new URLSearchParams(window.location.search).get("intel") ? "intelligence" : "dashboard"; } catch { return "dashboard"; } })(),
   setActiveView: (view) => set({ activeView: view }),
 }));

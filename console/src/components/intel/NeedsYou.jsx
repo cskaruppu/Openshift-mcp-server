@@ -4,7 +4,7 @@ import { showToast } from "../../store/toastStore";
 import { RcaEvidence } from "./AutoRemediation";
 import { RcaButtons } from "./Insights";
 import { SafeToApply } from "./Autonomy";
-import { FixingCards, ResolvedList } from "./IncidentStatus";
+import { FixingCards } from "./IncidentStatus";
 
 // AI Intelligence → Needs you: only problems happening right now on this
 // cluster, each with what's happening, the root cause (and which model found
@@ -43,6 +43,7 @@ export function selectNeeds(sessions = [], detected = [], now = Date.now(), burn
     clearing: waiting.filter((s) => !isLive(s)).length,
     fixing: sessions.filter((s) => ["approved", "remediating", "verifying"].includes(s.state)),
     clearedToday: sessions.filter((s) => s.selfHealed && Date.parse(s.resolvedAt || s.updatedAt || 0) >= day).length,
+    resolvedToday: sessions.filter((s) => s.resolvedAt && !s.expired && Date.parse(s.resolvedAt) >= day).length,
     autoFixedToday: sessions.filter((s) => s.autoApproved && s.verification?.ok && Date.parse(s.resolvedAt || s.updatedAt || 0) >= day).length,
   };
 }
@@ -152,7 +153,7 @@ function Card({ s, cluster, busy, onAct, onInsights }) {
   );
 }
 
-export default function NeedsYou({ sessions, detected, detectAt, cluster, busy, onAct, onAllIncidents, onEngine, recurring = [], onOpenRecurring, onInsights }) {
+export default function NeedsYou({ sessions, detected, detectAt, cluster, busy, onAct, onAllIncidents, onPrevent, predicted = 0, onEngine, recurring = [], onOpenRecurring, onInsights }) {
   const [eng, setEng] = useState(null);
   const [burn, setBurn] = useState({});
   useEffect(() => { call(clusterUrl("/api/intelligence/slo", cluster)).then((j) => setBurn(Object.fromEntries((j.services || []).map((x) => [x.namespace, x.burn])))).catch(() => {}); }, [cluster]);
@@ -174,7 +175,7 @@ export default function NeedsYou({ sessions, detected, detectAt, cluster, busy, 
         <span className="ny-sp" />
         {engineLine && <button className="ny-eng" onClick={onEngine} title="Change the root cause engine">{engineLine}</button>}
       </div>
-      <p className="ny-sub">Only problems happening right now on this cluster. Each has its root cause worked out from evidence and a fix that passed a dry run. Anything that clears on its own leaves this list.</p>
+      <p className="ny-sub">Only what needs a decision right now on this cluster.</p>
 
       <FixingCards fixing={n.fixing} onInsights={onInsights} />
 
@@ -190,13 +191,11 @@ export default function NeedsYou({ sessions, detected, detectAt, cluster, busy, 
         </div>
       )}
 
-      <ResolvedList cluster={cluster} refreshKey={sessions.map((s) => `${s.id}:${s.state}`).join(",")} onInsights={onInsights} />
-
-      <div className="ny-sum">
-        Last 24 h: cleared on their own {n.clearedToday} · fixed automatically {n.autoFixedToday}
-        {n.clearing > 0 && <> · {n.clearing} waiting fix{n.clearing === 1 ? "" : "es"} no longer detected (closing automatically)</>}
-        {" · "}<button className="aio-link" onClick={onAllIncidents}>All incidents</button>
-      </div>
+      {/* Needs you holds decisions only; history and predictions have their own tabs. */}
+      <nav className="ny-links" aria-label="Elsewhere">
+        <span>✓ {n.resolvedToday} resolved today → <button className="aio-link" onClick={onAllIncidents}>Incidents</button></span>
+        <span>⏱ {predicted} predicted in the next 24 h → <button className="aio-link" onClick={onPrevent}>Prevent</button></span>
+      </nav>
     </div>
   );
 }

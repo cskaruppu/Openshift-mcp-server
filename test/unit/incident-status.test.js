@@ -42,7 +42,8 @@ describe("incident status", () => {
   });
   it("filters All incidents and counts each status", () => {
     const all = listIncidents(ALL, { now: NOW });
-    assert.deepEqual(all.counts, { all: 8, open: 1, fixing: 1, resolved: 4, escalated: 1, archived: 1 });
+    assert.deepEqual(all.counts, { all: 8, open: 1, fixing: 1, resolved: 4, auto: 1, escalated: 1, archived: 1 });
+    assert.deepEqual(listIncidents(ALL, { status: "auto", now: NOW }).rows.map((r) => r.id), ["d"]);
     assert.equal(listIncidents(ALL, { status: "resolved", now: NOW }).rows.length, 4);
     assert.deepEqual(listIncidents(ALL, { severity: "SEV-1", now: NOW }).rows.map((r) => r.id), ["a", "h"]);
     assert.equal(listIncidents(ALL, { days: 7, now: NOW }).counts.all, 7);

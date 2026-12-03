@@ -10,85 +10,112 @@ import { clusterUrl } from "../../api/client";
 const num = (n) => (n == null ? "—" : Number(n).toLocaleString());
 
 export const OPS_TABS = [
-  { key: "needs", label: "Needs you" },
-  { key: "incidents", label: "Incidents" },
-  { key: "prevent", label: "Prevent" },
-  { key: "automation", label: "Automation" },
+  { key: "needs", label: "Needs you", hint: "now", title: "What needs a decision right now" },
+  { key: "incidents", label: "Incidents", hint: "past", title: "What happened, why, and how it was fixed" },
+  { key: "prevent", label: "Prevent", hint: "future", title: "What is likely to go wrong before it happens" },
+  { key: "automation", label: "Automation", hint: "rules", title: "What the AI may do on its own, and how well it is doing" },
 ];
 
-// Each destination's views, mapped onto the existing sections.
+// Each tab's pages (the list on the left) and, where a page groups related
+// views, its inner tabs. Every view lives in exactly one place.
 export const OPS_SUBS = {
   needs: [],
   incidents: [
-    { key: "all", label: "All incidents", tab: "allincidents" },
-    { key: "active", label: "Active", tab: "autodetect", sub: "active" },
-    { key: "register", label: "Incident register", tab: "incidents" },
-    { key: "signals", label: "Alerts & AI insights", tab: "insights" },
-    { key: "changes", label: "Cluster changes", tab: "timeline" },
-    { key: "cross", label: "Seen on other clusters", tab: "correlation" },
-    { key: "history", label: "Fix history", tab: "autodetect", sub: "history" },
-    { key: "autofixed", label: "Auto-fixed", tab: "autofixed" },
+    { key: "all", label: "All incidents", inner: [
+      { key: "list", label: "Incidents", tab: "allincidents" },
+      { key: "fixes", label: "Fixes applied", tab: "autodetect", sub: "history" },
+      { key: "register", label: "ServiceNow register", tab: "incidents" },
+    ] },
     { key: "recurring", label: "Recurring problems", tab: "recurring" },
+    { key: "signals", label: "Signals", inner: [
+      { key: "alerts", label: "Alerts & AI insights", tab: "insights" },
+      { key: "active", label: "Detected now", tab: "autodetect", sub: "active" },
+      { key: "changes", label: "Cluster changes", tab: "timeline" },
+      { key: "cross", label: "Seen on other clusters", tab: "correlation" },
+    ] },
   ],
   prevent: [
-    { key: "predictions", label: "Predictions", tab: "predictions" },
+    { key: "comingup", label: "Coming up", tab: "comingup" },
     { key: "changerisk", label: "Change risk", tab: "changerisk" },
     { key: "slo", label: "Service levels", tab: "slo" },
   ],
   automation: [
-    { key: "policy", label: "Policy & thresholds", tab: "autodetect", sub: "policy" },
-    { key: "autorem", label: "Auto-remediation", tab: "autoremediation" },
+    { key: "autorem", label: "Auto-remediation", inner: [
+      { key: "policy", label: "Policy", tab: "autoremediation" },
+      { key: "detection", label: "Detection & tickets", tab: "autodetect", sub: "policy" },
+      { key: "learning", label: "Learning loop", tab: "learning" },
+    ] },
     { key: "rcaengine", label: "Root cause engine", tab: "rcaengine" },
-    { key: "learning", label: "Learning loop", tab: "learning" },
-    { key: "agents", label: "Agent network", tab: "agents" },
-    { key: "rules", label: "Automation rules", tab: "rules" },
-    { key: "playbook", label: "Playbooks", tab: "playbook" },
-    { key: "kb", label: "Knowledge base", tab: "kb" },
-    { key: "quality", label: "AI accuracy", tab: "quality" },
+    { key: "rules", label: "Playbooks & rules", inner: [
+      { key: "rules", label: "Automation rules", tab: "rules" },
+      { key: "playbook", label: "Playbooks", tab: "playbook" },
+      { key: "kb", label: "Knowledge base", tab: "kb" },
+    ] },
+    { key: "performance", label: "Performance", inner: [
+      { key: "overview", label: "Overview", tab: "performance" },
+      { key: "quality", label: "AI accuracy", tab: "quality" },
+      { key: "agents", label: "Agent network", tab: "agents" },
+    ] },
   ],
 };
 
-export function OpsHeader({ cluster, flow, counts, monitoring, autoAct, opsTab, opsSub, onTab, onSub, onSettings, onRefresh, onLayout, onFreshStart }) {
-  const subs = OPS_SUBS[opsTab] || [];
+/** The page and inner tab a (tab, sub, inner) choice resolves to. */
+export function resolveOps(tab, sub, inner) {
+  const subs = OPS_SUBS[tab] || [];
+  const s = subs.find((x) => x.key === sub) || subs[0] || null;
+  const i = s?.inner ? (s.inner.find((x) => x.key === inner) || s.inner[0]) : null;
+  const target = i || s;
+  return { sub: s?.key || null, inner: i?.key || null, tab: target?.tab || "autodetect", autoSub: tab === "needs" || !target ? "needs" : target.sub || null };
+}
+
+/** AI Intelligence header: title, cluster, status and the 4 tabs. */
+export function OpsHeader({ cluster, counts, monitoring, autoAct, opsTab, onTab, onRefresh, onFreshStart }) {
   return (
-    <div className="aio-head">
-      <div className="aio-top">
-        <div>
-          <h2>AI Operations{cluster !== "local" && <span className="aio-cl">{cluster}</span>}</h2>
-          <p>Detect → diagnose → decide → fix → verify. The agent does the work; you approve what changes the cluster.</p>
-        </div>
-        <div className="aio-top-r">
-          <span className="aio-pill"><span className={"aio-dot " + (monitoring ? "on" : "off")} />{monitoring ? "Watching · every 60 s" : "Monitoring off"}</span>
-          <span className="aio-pill">Autonomy: <b className={autoAct ? "ok" : ""}>{autoAct ? "Tickets automatic · fixes approved" : "Shadow mode"}</b></span>
-          <button className="aio-btn" onClick={onSettings}>Automation settings</button>
-          <button className="aio-btn" onClick={onRefresh}>Refresh</button>
-          {onFreshStart && <button className="aio-btn" onClick={onFreshStart} title="Archive this cluster's incidents up to now and count again from now">Start fresh…</button>}
-        </div>
+    <div className="ai2-head">
+      <div className="ai2-top">
+        <h2>AI Intelligence</h2>
+        <span className="ai2-cl">{cluster === "local" ? "This cluster" : cluster}</span>
+        <span className="ai2-sp" />
+        <span className="ai2-st"><span className={"aio-dot " + (monitoring ? "on" : "off")} />{monitoring ? "Watching · every 60 s" : "Monitoring off"}</span>
+        <span className="ai2-st">{autoAct ? "Tickets automatic · fixes need approval" : "Shadow mode"}</span>
+        <button className="vc-btn ghost sm" onClick={onRefresh}>Refresh</button>
+        {onFreshStart && <button className="vc-btn ghost sm" onClick={onFreshStart} title="Archive this cluster's incidents up to now and count again from now">Start fresh…</button>}
       </div>
-
-      <div className="aio-flow" role="list" aria-label="From signal to resolution">
-        {flow.map((s) => (
-          <button key={s.key} role="listitem" className={"aio-st" + (s.tone ? ` ${s.tone}` : "")} onClick={s.go} title={s.hint || ""}>
-            <small>{s.label}</small>
-            <b>{num(s.value)}</b>
-            <span>{s.sub}</span>
-          </button>
-        ))}
-      </div>
-
-      <div className="aio-nav" role="tablist">
+      <div className="ai2-tabs" role="tablist" aria-label="AI Intelligence">
         {OPS_TABS.map((t) => (
-          <button key={t.key} role="tab" aria-selected={opsTab === t.key} className={opsTab === t.key ? "on" : ""} onClick={() => onTab(t.key)}>
-            {t.label}{counts[t.key] != null && <span className={"aio-cnt" + (t.key === "needs" && counts.needs ? " w" : "")}>{num(counts[t.key])}</span>}
+          <button key={t.key} role="tab" aria-selected={opsTab === t.key} className={opsTab === t.key ? "on" : ""} onClick={() => onTab(t.key)} title={t.title}>
+            {t.label}
+            {counts[t.key] ? <span className={"ai2-cnt " + t.key}>{num(counts[t.key])}</span> : null}
+            <span className="ai2-hint">· {t.hint}</span>
           </button>
         ))}
-        <button className="aio-layout" onClick={onLayout} title="The previous layouts stay available">Previous layout</button>
       </div>
-      {subs.length > 1 && (
-        <div className="aio-sub" role="tablist">
-          {subs.map((s) => <button key={s.key} role="tab" aria-selected={opsSub === s.key} className={opsSub === s.key ? "on" : ""} onClick={() => onSub(s.key)}>{s.label}{counts[`sub:${s.key}`] != null && <span className="aio-cnt">{num(counts[`sub:${s.key}`])}</span>}</button>)}
-        </div>
-      )}
+    </div>
+  );
+}
+
+/** The pages of a tab, on the left. */
+export function OpsRail({ opsTab, opsSub, counts = {}, onSub }) {
+  const subs = OPS_SUBS[opsTab] || [];
+  if (!subs.length) return null;
+  return (
+    <nav className="ai2-rail" aria-label="Pages">
+      {subs.map((s) => (
+        <button key={s.key} className={opsSub === s.key ? "on" : ""} aria-current={opsSub === s.key ? "page" : undefined} onClick={() => onSub(s.key)}>
+          <span>{s.label}</span>{counts[s.key] != null && <small>{counts[s.key]}</small>}
+        </button>
+      ))}
+    </nav>
+  );
+}
+
+/** Inner tabs of a page that groups related views. */
+export function OpsInner({ opsTab, opsSub, opsInner, onInner }) {
+  const s = (OPS_SUBS[opsTab] || []).find((x) => x.key === opsSub);
+  if (!s?.inner) return null;
+  return (
+    <div className="ai2-inner" role="tablist" aria-label={s.label}>
+      {s.inner.map((i) => <button key={i.key} role="tab" aria-selected={opsInner === i.key} className={opsInner === i.key ? "on" : ""} onClick={() => onInner(i.key)}>{i.label}</button>)}
     </div>
   );
 }

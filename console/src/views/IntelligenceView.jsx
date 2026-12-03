@@ -1,4 +1,4 @@
-import { useState, useCallback, useMemo } from "react";
+import { useState, useCallback, useMemo, useEffect } from "react";
 import { useClusterQuery } from "../hooks/useClusterQuery";
 import { useActiveCluster } from "../store/clusterStore";
 import { useChatStore } from "../store/chatStore";
@@ -7,7 +7,9 @@ import { showToast } from "../store/toastStore";
 import { clusterUrl } from "../api/client";
 import { formatTimestamp } from "../utils/format";
 import { SopRunner } from "../components/SopRunner";
-import { OpsHeader, OpsSide, OPS_SUBS, RegisterCleanup } from "../components/intel/AIOps";
+import { OpsHeader, OpsRail, OpsInner, resolveOps, RegisterCleanup } from "../components/intel/AIOps";
+import ComingUp from "../components/intel/ComingUp";
+import Performance from "../components/intel/Performance";
 import AiQuality from "../components/intel/AiQuality";
 import AutoRemediation, { AutoFixed, PolicyNote, RcaEvidence } from "../components/intel/AutoRemediation";
 import { FreshStartDialog, FreshBanner, ArchiveList } from "../components/intel/FreshStart";
@@ -60,6 +62,13 @@ export function IntelligenceView() {
     useClusterQuery("/api/incidents?limit=50", { refetchInterval: 30_000 });
   const { data: incStats, refetch: refetchIncStats } =
     useClusterQuery("/api/incidents/stats?days=30", { refetchInterval: 60_000 });
+  // Prevent → Coming up (predictions) and Incidents → Recurring problems, for the tab counts.
+  const { data: forecastData, refetch: refetchForecast } =
+    useClusterQuery("/api/intelligence/forecast?summary=1", { refetchInterval: 120_000 });
+  const { data: recurringData } =
+    useClusterQuery("/api/intelligence/recurring", { refetchInterval: 300_000 });
+  const forecastN = forecastData?.counts?.soon ?? 0;
+  const recurringN = recurringData?.problems?.length ?? 0;
   const { data: rulesData, refetch: refetchRules } =
     useClusterQuery("/api/intelligence/rules", { refetchInterval: 60_000 });
   const { data: kbData, refetch: refetchKB } =
@@ -242,9 +251,8 @@ export function IntelligenceView() {
   // "ops" (AI Operations) is the default: one path from signal to resolution,
   // four destinations, existing sections underneath. A new storage key so
   // everyone starts on it; the earlier layouts stay one click away.
-  const [layout, setLayout] = useState(() => {
-    try { return localStorage.getItem("intelLayoutV3") || "ops"; } catch { return "ops"; }
-  });
+  // One layout only: the four tabs (Needs you · Incidents · Prevent · Automation).
+  const [layout, setLayout] = useState("ops");
   const ops = layout === "ops";
   const focused = layout === "focused" || ops;
   // Sub-view within Autonomous (focused layout only).
@@ -258,15 +266,25 @@ export function IntelligenceView() {
   const [activeTab, setActiveTab] = useState(() => (ops ? "autodetect" : "insights"));
   const [opsTab, setOpsTab] = useState("needs");
   const [opsSub, setOpsSub] = useState(null);
-  const goOps = useCallback((tab, sub) => {
-    const subs = OPS_SUBS[tab] || [];
-    const s = subs.find((x) => x.key === sub) || subs[0];
-    setOpsTab(tab); setOpsSub(s?.key || null);
-    if (tab === "needs" || !s) { setActiveTab("autodetect"); setAutoSub("needs"); return; }
-    setActiveTab(s.tab);
-    if (s.sub) setAutoSub(s.sub);
-    if (s.sub === "policy") openIncSettings();
+  const [opsInner, setOpsInner] = useState(null);
+  const goOps = useCallback((tab, sub, inner) => {
+    const r = resolveOps(tab, sub, inner);
+    setOpsTab(tab); setOpsSub(r.sub); setOpsInner(r.inner);
+    setActiveTab(r.tab);
+    if (r.autoSub) setAutoSub(r.autoSub);
+    if (r.autoSub === "policy") openIncSettings();
   }, [openIncSettings]);
+  // Deep links: ?intel=incident&session=<id> opens the incident; ?intel=prevent opens Prevent → Coming up.
+  useEffect(() => {
+    let q; try { q = new URLSearchParams(window.location.search); } catch { return; }
+    const where = q.get("intel");
+    if (!where) return;
+    if (where === "prevent") goOps("prevent", "comingup");
+    else if (where === "incident" && q.get("session")) { goOps("incidents", "all"); setInsightsId(q.get("session")); }
+    else if (where === "needs") goOps("needs");
+    ["intel", "session", "view"].forEach((k) => q.delete(k));
+    try { window.history.replaceState(null, "", `${window.location.pathname}${q.toString() ? `?${q}` : ""}${window.location.hash}`); } catch { /* ignore */ }
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
   const switchLayout = useCallback((next) => {
     setLayout(next);
     try { localStorage.setItem("intelLayoutV3", next); } catch { /* private mode */ }
@@ -571,36 +589,13 @@ export function IntelligenceView() {
     { key: "needs", label: "Needs you", value: needsCount, tone: needsCount ? "need" : "", sub: awaiting.length ? `${awaiting.length} fix${awaiting.length > 1 ? "es" : ""} ready to approve${escalations.length ? ` · ${escalations.length} escalated` : ""}` : escalations.length ? `${escalations.length} repeat fault${escalations.length > 1 ? "s" : ""} escalated` : "nothing waiting", go: () => goOps("needs") },
     { key: "resolved", label: "Resolved by the agent", value: selfHealedN + fixedN, tone: "ok", sub: `${selfHealedN} healed on their own · ${fixedN} fixed after approval${iStats.avgMTTR != null ? ` · MTTR ${Math.round(iStats.avgMTTR)} min` : ""}`, go: () => goOps("incidents", "history") },
   ];
+  const railCounts = { recurring: recurringN || null, signals: allItems.length, comingup: forecastN };
   const opsCounts = {
-    needs: needsCount, incidents: detected.length, prevent: predictions.length,
+    needs: needsCount, incidents: null, prevent: forecastN,
     "sub:active": detected.length, "sub:register": iStats.open ?? incidents.length, "sub:signals": allItems.length, "sub:changes": tlEvents.length,
     "sub:cross": corrData?.correlationCount || 0, "sub:history": changeData?.changes?.length ?? 0, "sub:rules": rules.length, "sub:kb": kbEntries.length,
   };
-  const opsSide = ops && opsTab === "needs" ? (
-    <OpsSide
-      funnel={[{ label: "Signals", value: allItems.length }, { label: "Incidents", value: detectedCount }, { label: "Needed a person", value: needsCount }]}
-      levels={[
-        { label: "Mean time to resolve", value: iStats.avgMTTR != null ? `${Math.round(iStats.avgMTTR)} min` : "—" },
-        { label: "Incidents this week", value: iStats.incidentsThisWeek ?? "—" },
-        { label: "Healed without a person", value: selfHealedN },
-        { label: "Fixed after approval", value: fixedN },
-        { label: "Duplicate tickets avoided", value: dStats.correlationSavings ?? 0 },
-        { label: "Repeat faults escalated", value: dStats.escalated ?? 0 },
-      ]}
-      predictions={[...predictions].sort((a, b) => (b.score ?? b.riskScore ?? 0) - (a.score ?? a.riskScore ?? 0)).map((p) => ({
-        title: p.target || p.resource || p.title || "Prediction",
-        sub: [p.reason || p.message || p.prediction, p.hoursRemaining != null ? `in about ${p.hoursRemaining} h` : null].filter(Boolean).join(" · "),
-        tone: sevBucket(p.severity || p.risk) === "info" ? "i" : "w",
-      }))}
-      autonomy={[
-        { label: "Raise ServiceNow incidents", level: sessData?.autoActEnabled ? "auto" : "off" },
-        { label: "Close incidents that resolved themselves", level: sessData?.autoActEnabled ? "auto" : "off" },
-        { label: "Close duplicate tickets", level: incSettings?.autoCloseDuplicates ? "auto" : "off" },
-        { label: "Apply a fix to the cluster", level: "approve" },
-      ]}
-      onPrevent={() => goOps("prevent")} onAutomation={() => goOps("automation", "policy")}
-    />
-  ) : null;
+  const opsSide = null;
 
   if (intelLoading) {
     return (
@@ -629,11 +624,10 @@ export function IntelligenceView() {
     <div className={"intel" + (ops ? " aio" : "")}>
       {ops && (
         <OpsHeader cluster={cluster} flow={opsFlow} counts={opsCounts} monitoring={monitoring} autoAct={!!sessData?.autoActEnabled}
-          opsTab={opsTab} opsSub={opsSub} onTab={(t) => goOps(t)} onSub={(sb) => goOps(opsTab, sb)}
-          onSettings={() => goOps("automation", "policy")}
+          opsTab={opsTab} onTab={(t) => goOps(t)}
           onRefresh={() => { handleRefresh(); refetchDetect(); refetchSessions(); }}
           onFreshStart={() => setFreshOpen(true)}
-          onLayout={() => switchLayout("focused")} />
+ />
       )}
       {ops && <FreshBanner fresh={sessData?.freshStart} cluster={cluster} view={archView} onView={setArchView} canAdmin
         onUndone={() => { setArchView("since"); refetchSessions(); refetchInc(); refetchIncStats(); }} />}
@@ -782,9 +776,11 @@ export function IntelligenceView() {
       </div>
       </>}
 
-      <div className={opsSide ? "aio-body" : undefined}>
-      <div className={opsSide ? "aio-main" : undefined}>
-      {ops && opsSub === "register" && (
+      <div className={ops && opsTab !== "needs" ? "ai2-body" : undefined}>
+      {ops && <OpsRail opsTab={opsTab} opsSub={opsSub} counts={railCounts} onSub={(sb) => goOps(opsTab, sb)} />}
+      <div className={ops && opsTab !== "needs" ? "ai2-main" : undefined}>
+      {ops && <OpsInner opsTab={opsTab} opsSub={opsSub} opsInner={opsInner} onInner={(i) => goOps(opsTab, opsSub, i)} />}
+      {ops && opsInner === "register" && (
         <RegisterCleanup cluster={cluster} open={iStats.open ?? incidents.length} shown={incidents.length} canAdmin
           onDone={() => { refetchInc(); refetchIncStats(); }} />
       )}
@@ -1209,7 +1205,7 @@ export function IntelligenceView() {
           {/* ── NEEDS YOU — only live problems: what's happening, root cause, fix ── */}
           {ops && autoSub === "needs" && (
             <NeedsYou sessions={sessions} detected={detected} detectAt={detectAt} cluster={cluster} busy={busySession}
-              onAct={callSession} onAllIncidents={() => goOps("incidents", "all")} onEngine={() => goOps("automation", "rcaengine")}
+              onAct={callSession} onAllIncidents={() => goOps("incidents", "all")} onPrevent={() => goOps("prevent", "comingup")} predicted={forecastN} onEngine={() => goOps("automation", "rcaengine")}
               recurring={escalations.filter((e) => !managedSigs.has(e.signature) && !sessions.some((x) => x.state !== "closed" && needsProblemOf(x.signature) && needsProblemOf(x.signature) === needsProblemOf(e.signature)))}
               onOpenRecurring={(e) => promoteDetection(e)} onInsights={setInsightsId} />
           )}
@@ -2218,6 +2214,8 @@ export function IntelligenceView() {
       {insightsId && <IncidentInsights id={insightsId} cluster={cluster} onClose={() => setInsightsId(null)} />}
       {activeTab === "autofixed" && <AutoFixed sessions={sessions} cluster={cluster} canWrite />}
       {activeTab === "allincidents" && <AllIncidents cluster={cluster} onInsights={setInsightsId} />}
+      {activeTab === "comingup" && <ComingUp cluster={cluster} onIncident={setInsightsId} onChanged={() => refetchForecast()} />}
+      {activeTab === "performance" && <Performance cluster={cluster} onIncident={setInsightsId} />}
 
       {activeTab === "playbook" && (
         <div className="intel-section">

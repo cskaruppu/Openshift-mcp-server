@@ -88,7 +88,7 @@ export function ResolvedList({ cluster, refreshKey, onInsights, canWrite = true 
   );
 }
 
-const FILTERS = [["all", "All"], ["open", "Open"], ["fixing", "Fixing"], ["resolved", "Resolved"], ["escalated", "Escalated"], ["archived", "Archived"]];
+const FILTERS = [["all", "All"], ["open", "Open"], ["fixing", "Fixing"], ["resolved", "Resolved"], ["auto", "Auto-fixed"], ["escalated", "Escalated"], ["archived", "Archived"]];
 const RANGES = [[1, "Last 24 h"], [7, "Last 7 days"], [30, "Last 30 days"], [90, "Last 90 days"]];
 
 /** Incidents → All incidents. */

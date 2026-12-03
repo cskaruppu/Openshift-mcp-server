@@ -3,6 +3,7 @@ import { clusterUrl } from "../../api/client";
 import { showToast } from "../../store/toastStore";
 import { WarRoom } from "./Autonomy";
 import { StatusTimeline } from "./IncidentStatus";
+import { RcaEvidence } from "./AutoRemediation";
 import { ColumnGraph } from "../graph/GraphView";
 
 // Incident insights (opened from a Needs you card or a recurring problem):
@@ -74,6 +75,8 @@ export default function IncidentInsights({ id, cluster, onClose }) {
   const [ans, setAns] = useState(null);
   const [asking, setAsking] = useState(false);
   const [pBusy, setPBusy] = useState(false);
+  const [tab, setTab] = useState("root");
+  const [askOpen, setAskOpen] = useState(false);
   const base = `/api/intelligence/incident-sessions/${id}`;
   const refreshAI = async () => {
     setAiBusy(true);
@@ -119,28 +122,23 @@ export default function IncidentInsights({ id, cluster, onClose }) {
             <span className="ny-sp" />
             {rec?.count > 1 && <span className="kg-tag r">{rec.last30 ?? rec.count}× in 30 days</span>}
             {d.problem?.number ? <span className="kg-tag b">{d.problem.number}</span> : rec?.count > 1 && <button className="vc-btn sm" disabled={pBusy} onClick={raise}>Raise Problem record</button>}
+            {d.incidentNumber && <span className="gr-muted">{d.incidentNumber}</span>}
             <RcaButtons s={{ id, verification: d.rca?.after, resolvedAt: null }} cluster={cluster} />
+            <button className={"vc-btn sm" + (askOpen ? " primary" : "")} onClick={() => setAskOpen((v) => !v)} aria-expanded={askOpen}>Ask AI about this</button>
             <button className="vc-btn ghost sm" onClick={onClose} aria-label="Close">✕</button>
           </header>
           <StatusTimeline id={id} cluster={cluster} />
-          <Investigation id={id} cluster={cluster} initial={d.investigation} state={d.state} />
-          {(d.warroom?.length > 0 || d.severity === "SEV-1") && <WarRoom d={d} cluster={cluster} onChange={reload} />}
-          <div className="ins-grid two">
-            <section className="vc-card"><div className="ny-k">What happened when <span>one time axis</span></div><Timeline tl={d.timeline} narrative={ai} /></section>
-            <section className="vc-card"><div className="ny-k">Has this happened before? <span>90 days · this cluster</span></div>
-              {rec?.count > 1 ? <>
-                <table className="kg-t2"><thead><tr><th>When</th><th>Fix</th><th>Held for</th></tr></thead><tbody>
-                  {rec.occurrences.map((o) => <tr key={o.id}><td>{day(o.at)}{o.current ? " (this one)" : ""}</td><td>{o.fix}{o.rolledBack ? " · rolled back" : ""}</td>
-                    <td className={o.heldDays == null ? "" : o.heldDays < 7 ? "ins-bad" : o.heldDays < 14 ? "ins-warn" : "ins-good"}>{o.heldDays == null ? "—" : `${Math.round(o.heldDays)} days`}</td></tr>)}
-                </tbody></table>
-                {rec.verdict && <p className="ins-say">{rec.verdict}</p>}
-                {ai?.whyRecurring && <p className="ins-say"><b>Why it comes back (AI):</b> {ai.whyRecurring}</p>}
-              </> : <p className="kg-note">First time on this cluster in 90 days.</p>}
-            </section>
+          <div className="ins-tabs" role="tablist" aria-label="Incident">
+            {[["root", "Root cause"], ["investigation", "Investigation"], ["fix", "Fix"], ["deps", "Dependencies"], ["history", rec?.count > 1 ? `History · ${rec.count}×` : "History"], ["warroom", d.warroom?.length ? `War room · ${d.warroom.length}` : "War room"]].map(([k, l]) => (
+              <button key={k} role="tab" aria-selected={tab === k} className={tab === k ? "on" : ""} onClick={() => setTab(k)}>{l}</button>
+            ))}
           </div>
-          <Dependencies dep={dep} graph={d.graph} id={id} cluster={cluster} />
-          <div className="ins-grid two">
-            <section className="vc-card"><div className="ny-k">Permanent fix <span>so it stops coming back</span></div>
+          <div className="ins-tab-body">
+          {tab === "root" && <RootCause s={d.session} cluster={cluster} />}
+          {tab === "investigation" && <Investigation id={id} cluster={cluster} initial={d.investigation} state={d.state} />}
+          {tab === "fix" && <>
+            <FixDetail s={d.session} />
+            <section className="vc-card" style={{ marginTop: 12 }}><div className="ny-k">Permanent fix <span>so it stops coming back</span></div>
               {aiBusy && !pf ? <p className="gr-muted">AI is working out a permanent fix…</p> : pf ? <>
                 <p className="ny-big"><b>{pf.title}</b></p><p className="ny-big">{pf.detail}</p>
                 {pf.gitChange && <code className="ny-cmd">{pf.gitChange}</code>}
@@ -148,19 +146,93 @@ export default function IncidentInsights({ id, cluster, onClose }) {
               </> : <p className="gr-muted">{ai?.error ? `AI did not answer: ${ai.error}` : "No permanent fix suggested."}</p>}
               <div className="kg-form" style={{ marginTop: 8 }}>{pf && <button className="vc-btn primary sm" onClick={adopt} title="Learn this fix: it watches the problem in Shadow, then a person can make it active">Adopt as automation</button>}<button className="vc-btn ghost sm" disabled={aiBusy} onClick={refreshAI}>{aiBusy ? "Analysing…" : "Ask AI again"}</button></div>
             </section>
-            <section className="vc-card"><div className="ny-k">What's next <span>prediction</span></div>
-              {d.prediction ? <div className="ins-pred">{d.prediction.text}</div> : <p className="gr-muted">Not enough history or trend to predict.</p>}
-              <div className="ins-ask">
-                <b>Ask about this incident</b>
-                <div className="ins-sugg">{["Why did it start now?", "Did a recent change cause this?", "What else is affected?"].map((t) => <button key={t} className="aio-link" onClick={() => { setQ(t); ask(t); }}>{t}</button>)}</div>
-                <form onSubmit={(e) => { e.preventDefault(); ask(); }} className="kg-form"><input className="aq-in" style={{ flex: 1 }} value={q} onChange={(e) => setQ(e.target.value)} placeholder="Answers use only this incident's evidence" aria-label="Question" /><button className="vc-btn sm" disabled={asking}>{asking ? "…" : "Ask"}</button></form>
-                {ans && <div className="ins-ans">{ans.error ? <span className="ins-bad">{ans.error}</span> : <>{ans.answer}<div className="gr-muted">{ENGINE[ans.engine] || "AI"}{ans.checked ? ` · ${ans.verified} of ${ans.checked} facts checked against the evidence` : ""}</div></>}</div>}
-              </div>
-            </section>
+          </>}
+          {tab === "deps" && <Dependencies dep={dep} graph={d.graph} id={id} cluster={cluster} />}
+          {tab === "history" && <>
+            <section className="vc-card"><div className="ny-k">What happened when <span>one time axis</span></div><Timeline tl={d.timeline} narrative={ai} /></section>
+            <div className="ins-grid two" style={{ marginTop: 12 }}>
+              <section className="vc-card"><div className="ny-k">Has this happened before? <span>90 days · this cluster</span></div>
+                {rec?.count > 1 ? <>
+                  <table className="kg-t2"><thead><tr><th>When</th><th>Fix</th><th>Held for</th></tr></thead><tbody>
+                    {rec.occurrences.map((o) => <tr key={o.id}><td>{day(o.at)}{o.current ? " (this one)" : ""}</td><td>{o.fix}{o.rolledBack ? " · rolled back" : ""}</td>
+                      <td className={o.heldDays == null ? "" : o.heldDays < 7 ? "ins-bad" : o.heldDays < 14 ? "ins-warn" : "ins-good"}>{o.heldDays == null ? "—" : `${Math.round(o.heldDays)} days`}</td></tr>)}
+                  </tbody></table>
+                  {rec.verdict && <p className="ins-say">{rec.verdict}</p>}
+                  {ai?.whyRecurring && <p className="ins-say"><b>Why it comes back (AI):</b> {ai.whyRecurring}</p>}
+                </> : <p className="kg-note">First time on this cluster in 90 days.</p>}
+              </section>
+              <section className="vc-card"><div className="ny-k">What's next <span>prediction</span></div>
+                {d.prediction ? <div className="ins-pred">{d.prediction.text}</div> : <p className="gr-muted">Not enough history or trend to predict.</p>}
+              </section>
+            </div>
+          </>}
+          {tab === "warroom" && ((d.warroom?.length > 0 || d.severity === "SEV-1") ? <WarRoom d={d} cluster={cluster} onChange={reload} />
+            : <p className="kg-note">War rooms open automatically for SEV-1 incidents. This incident did not need one.</p>)}
           </div>
+          {askOpen && (
+            <section className="vc-card ins-ask" style={{ marginTop: 12 }}>
+              <b>Ask AI about this incident</b>
+              <div className="ins-sugg">{["Why did it start now?", "Did a recent change cause this?", "What else is affected?"].map((t) => <button key={t} className="aio-link" onClick={() => { setQ(t); ask(t); }}>{t}</button>)}</div>
+              <form onSubmit={(e) => { e.preventDefault(); ask(); }} className="kg-form"><input className="aq-in" style={{ flex: 1 }} value={q} onChange={(e) => setQ(e.target.value)} placeholder="Answers use only this incident's evidence" aria-label="Question" autoFocus /><button className="vc-btn sm" disabled={asking}>{asking ? "…" : "Ask"}</button></form>
+              {ans && <div className="ins-ans">{ans.error ? <span className="ins-bad">{ans.error}</span> : <>{ans.answer}<div className="gr-muted">{ENGINE[ans.engine] || "AI"}{ans.checked ? ` · ${ans.verified} of ${ans.checked} facts checked against the evidence` : ""}</div></>}</div>}
+            </section>
+          )}
         </>}
       </div>
     </div>
+  );
+}
+
+const ENGINE_NAME = { private: "Private AI Factory", azure: "Azure OpenAI" };
+/** Incident page → Root cause. */
+function RootCause({ s, cluster }) {
+  if (!s) return null;
+  const r = s.rca || {};
+  const confirmed = (r.hypotheses || []).filter((h) => h.status === "confirmed").length;
+  const ruled = (r.hypotheses || []).filter((h) => h.status === "ruled_out").map((h) => h.title.replace(/^An? /, "").toLowerCase());
+  return (
+    <>
+      <section className="vc-card">
+        <div className="ny-k">Root cause{r.confidenceScore != null && <span>confidence {r.confidenceScore}{r.engine?.used ? ` · ${ENGINE_NAME[r.engine.used] || "AI"}` : r.aiAnalysed ? " · AI" : " · evidence rules"}</span>}</div>
+        <p className="ins-rc">{r.rootCause || "Being worked out…"}</p>
+        {r.impact && <p className="gr-muted">Impact: {r.impact}</p>}
+        <div className="ny-mini">
+          {r.claims && <span className="ny-ok">✓ {r.claims.verified} of {r.claims.checked} facts verified</span>}
+          {confirmed > 0 && <span>{confirmed} cause{confirmed === 1 ? "" : "s"} confirmed</span>}
+          {ruled.length > 0 && <span>ruled out: {ruled.slice(0, 3).join(", ")}</span>}
+        </div>
+      </section>
+      <div style={{ marginTop: 12 }}><RcaEvidence s={s} cluster={cluster} /></div>
+    </>
+  );
+}
+
+/** Incident page → Fix: what was (or will be) changed, and how it was checked. */
+function FixDetail({ s }) {
+  if (!s) return null;
+  const m = s.remediation || {};
+  const rows = (snap) => snap?.rows || [];
+  return (
+    <section className="vc-card">
+      <div className="ny-k">Fix {m.command && <span>risk {m.risk || "—"} · {m.reversible ? "reversible" : "not reversible"}{s.dryRunOk ? " · dry run passed" : ""}</span>}</div>
+      {m.command ? <code className="ny-cmd">{m.command}</code> : <p className="ny-big">No safe automatic fix. {s.escalationReason || "A person needs to look at this."}</p>}
+      {m.description && <p className="gr-muted">{m.description}</p>}
+      {(s.approvedBy || s.autoApproved) && <p className="gr-muted">Approved by {s.autoApproved ? "the auto-remediation policy" : s.approvedBy}</p>}
+      {s.verification && <p className={s.verification.ok ? "ny-ok" : "ins-bad"}>{s.verification.ok ? "✓ Verified" : "✗ Not verified"}: {s.verification.summary}{s.stability ? ` · ${s.stability.summary}` : ""}</p>}
+      {s.gitops?.pr && <p className="gr-muted">Git pull request <a href={s.gitops.pr.url} target="_blank" rel="noreferrer">#{s.gitops.pr.number}</a> so Argo CD keeps the fix</p>}
+      {(rows(s.beforeSnapshot).length > 0 || rows(s.afterSnapshot).length > 0) && (
+        <div className="ins-grid two" style={{ marginTop: 10 }}>
+          {[["Before", s.beforeSnapshot], ["After", s.afterSnapshot]].map(([l, snap]) => (
+            <div key={l}><div className="ny-k">{l}</div>
+              {rows(snap).length ? <table className="kg-t2"><thead><tr><th>Pod</th><th>Ready</th><th>Status</th><th>Restarts</th></tr></thead><tbody>
+                {rows(snap).map((r) => <tr key={r.name}><td>{r.name}</td><td>{r.ready}</td><td>{r.status}</td><td>{r.restarts}</td></tr>)}
+              </tbody></table> : <p className="gr-muted">—</p>}
+            </div>
+          ))}
+        </div>
+      )}
+      {s.terminal?.length > 0 && <details style={{ marginTop: 8 }}><summary className="gr-muted">What ran</summary><pre className="ins-term">{s.terminal.join("\n")}</pre></details>}
+    </section>
   );
 }
 

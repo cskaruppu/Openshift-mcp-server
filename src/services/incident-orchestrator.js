@@ -1194,6 +1194,7 @@ export async function promoteDetection(detection, { cluster = "local", actor = "
     firstSeen: detection.firstSeen || null,
     affected: detection.affected || [],
     evidence: detection.evidence || [],
+    predicted: !!detection.predicted,
     state: S.DETECTED,
     detectedAt: nowIso(),
     createdAt: nowIso(),

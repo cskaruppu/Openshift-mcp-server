@@ -638,6 +638,80 @@ async function sloStatus(cluster) {
 }
 
 /** Every few minutes: a service burning its budget fast makes its open incident SEV-1 (war room opens). */
+/* ── Prevent → Coming up: predictions for one cluster (measured on the cluster, correlated on the hub) ── */
+const _forecastCache = new Map(); // cluster → { at, data }
+const FORECAST_TTL = () => Number(process.env.FORECAST_CACHE_MS) || 180_000;
+async function forecastState(cluster) {
+  const { kvStore } = await import("./utils/kv-store.js");
+  const all = (await kvStore.get("forecast_state").catch(() => null)) || {};
+  const k = clusterKeyOf(cluster);
+  return { all, k, st: all[k] || { snoozed: {}, dismissed: {}, prevented: {}, issued: {}, notified: {} }, save: async (st) => { all[k] = st; await kvStore.set("forecast_state", all); } };
+}
+async function forecastFor(cluster, { fresh = false } = {}) {
+  const key = clusterKeyOf(cluster);
+  const hit = _forecastCache.get(key);
+  if (!fresh && hit && Date.now() - hit.at < FORECAST_TTL()) return hit.data;
+  const FC = await import("./services/forecast.js");
+  const PR = await import("./services/prometheus.js");
+  const ORCH = await import("./services/incident-orchestrator.js");
+  const INS = await import("./services/incident-insights.js");
+  const raw = await inCluster(cluster, () => FC.collect({ query: (e) => PR.promQuery(e), range: (e, a, b, st) => PR.promRange(e, a, b, st), get: ocpGet }));
+  if (!raw) throw Object.assign(new Error("The cluster is not reachable"), { status: 502 });
+  const sessions = await ORCH.allSessionsOf(cluster);
+  // Callers from the knowledge graph, for the predictions that would hit a service.
+  const kc = sameCluster(cluster, "local") ? "local" : cluster;
+  const depends = {};
+  for (const p of raw.predictions.filter((x) => ["memory", "restarts", "errors", "storage"].includes(x.kind) && x.namespace).slice(0, 8)) {
+    const name = p.kind === "storage" ? null : p.workload;
+    if (!name) continue;
+    depends[p.id] = await Promise.race([graphAsk(kc, `/api/graph/depends?ns=${encodeURIComponent(p.namespace)}&name=${encodeURIComponent(name)}`).catch(() => null), new Promise((r) => setTimeout(() => r(null), 8000))]);
+  }
+  const resetOf = (latest) => latest ? INS.recurrence(sessions, latest, { sameCluster }).resetAfterFix || null : null;
+  const preds = FC.correlate(raw.predictions, { sessions, depends, resetOf });
+  // Suggested prevention, sized like the fixes after an incident.
+  const MS = await import("./services/memory-sizing.js");
+  for (const p of preds) {
+    p.soon = FC.isSoon(p);
+    p.ifNothing = FC.ifNothing(p);
+    if (p.kind === "memory" && p.limit) {
+      const peak = Math.max(...(p.series || []).map(([, v]) => v));
+      const g = p.series?.length > 2 ? ((p.series.at(-1)[1] - p.series[0][1]) / ((p.series.at(-1)[0] - p.series[0][0]) / 3_600_000)) : null;
+      const rec = MS.recommend({ limitMi: p.limit, requestMi: null, usage: { peakMi: peak, p95Mi: null, samples: p.series.length }, growthMiPerH: g });
+      p.suggestion = { text: `memory ${p.limit}Mi → ${rec.limitMi}Mi`, basis: rec.basis, fits: rec.fits, canPrevent: true };
+    } else if (p.kind === "storage" && p.limit) {
+      p.suggestion = { text: `expand the volume ${Math.round(p.limit)}Gi → ${Math.max(1, Math.ceil(p.limit * 1.5))}Gi`, canPrevent: true };
+    } else if (p.kind === "restarts") {
+      p.suggestion = { text: p.change ? "roll back the recent rollout (checked by a dry run first)" : "find the cause and fix before it crash-loops", canPrevent: true };
+    } else p.suggestion = { text: p.advice || "Look into it before it happens", canPrevent: false };
+  }
+  const data = { predictions: preds, errors: raw.errors, at: raw.at };
+  _forecastCache.set(key, { at: Date.now(), data });
+  return data;
+}
+/** Remember what was shown as "coming up" (for accuracy) and alert for the next hour. */
+async function forecastTick(cluster) {
+  const data = await forecastFor(cluster, { fresh: true });
+  const { st, save } = await forecastState(cluster);
+  const now = Date.now();
+  for (const p of data.predictions.filter((x) => x.soon)) {
+    if (!st.issued[p.id] || now - Date.parse(st.issued[p.id].at) > 7 * 86400000) st.issued[p.id] = { id: p.id, at: new Date().toISOString(), etaAt: p.etaAt, kind: p.kind, namespace: p.namespace, workload: p.workload };
+    const urgent = p.hours != null && p.hours <= 1 && p.confidence >= (Number(process.env.FORECAST_NOTIFY_CONFIDENCE) || 80);
+    const snoozed = st.snoozed[p.id] && Date.parse(st.snoozed[p.id]) > now;
+    if (urgent && !snoozed && !st.dismissed[p.id] && (!st.notified[p.id] || now - Date.parse(st.notified[p.id]) > 6 * 3600_000)) {
+      try {
+        const { notify } = await import("./services/notifications.js");
+        const link = `${(process.env.PUBLIC_BASE_URL || process.env.CONSOLE_URL || "").replace(/\/$/, "")}/?intel=prevent&cluster=${encodeURIComponent(cluster)}`;
+        await notify({ type: "prediction", severity: "warning", matchSeverity: "critical", rateKey: `prediction:${p.id}`, namespace: p.namespace || undefined,
+          title: `⏱ Predicted in ${p.eta}: ${p.title}`, message: `${cluster} · confidence ${p.confidence}\n${p.detail}\n${p.signals.map((x) => `• ${x.label}: ${x.text}`).join("\n")}\nSuggested: ${p.suggestion?.text || "—"}\nOpen: ${link}`, link,
+          actions: [{ label: "Prevent now / Snooze", url: link }] });
+        st.notified[p.id] = new Date().toISOString();
+      } catch { /* channels optional */ }
+    }
+  }
+  for (const [id, i] of Object.entries(st.issued)) if (now - Date.parse(i.at) > 30 * 86400000) delete st.issued[id];
+  await save(st);
+}
+
 async function sloAutomation() {
   const ORCH = await import("./services/incident-orchestrator.js");
   const clusters = ["local", ...Object.keys(getAllSpokes() || {}).filter((c) => !sameCluster(c, "local"))];
@@ -2797,6 +2871,7 @@ async function startSSE() {
       if (MCP_MODE !== "spoke") { const tp = setInterval(() => problemsAndReports().catch((e) => console.error("[problems]", e.message)), 60 * 60_000); if (tp.unref) tp.unref(); }
       if (MCP_MODE !== "spoke") {
         const ts = setInterval(() => sloAutomation().catch((e) => console.error("[slo]", e.message)), 5 * 60_000); if (ts.unref) ts.unref();
+        const tf = setInterval(async () => { for (const c of ["local", ...Object.keys(getAllSpokes() || {})]) await forecastTick(c).catch((e) => console.error("[forecast]", c, e.message)); }, Number(process.env.FORECAST_TICK_MS) || 10 * 60_000); if (tf.unref) tf.unref();
         const tl = setInterval(async () => { for (const c of ["local", ...Object.keys(getAllSpokes() || {})]) await learningObserve(c).catch(() => {}); }, 30 * 60_000); if (tl.unref) tl.unref();
       }
       if (String(process.env.INCIDENT_EXPIRY || "on").toLowerCase() !== "off") {
@@ -4178,6 +4253,74 @@ async function startSSE() {
     // ── Autonomous incident sessions (Phase 2) ────────────────────────────
     // Managed lifecycle: promote a detection → RCA → ServiceNow INC → fix →
     // dry-run → AWAITING_APPROVAL → (human click) → apply → verify → close.
+    // ── Automation → Performance ──
+    if (url.pathname === "/api/intelligence/performance" && req.method === "GET") {
+      try {
+        const cluster = requestedCluster(url);
+        const days = Math.min(90, Math.max(7, Number(url.searchParams.get("days")) || 30));
+        const ORCH = await import("./services/incident-orchestrator.js");
+        const AR = await import("./services/auto-remediation.js");
+        const FC = await import("./services/forecast.js");
+        const PF = await import("./services/performance.js");
+        const sessions = await ORCH.allSessionsOf(cluster);
+        const st = await AR.getState();
+        const trust = AR.trustStatus(await AR.getPolicy(cluster), (st.outcomes || []).filter((o) => !o.cluster || sameCluster(o.cluster, cluster)));
+        const { st: fst } = await forecastState(cluster);
+        return sendJson(res, 200, PF.performance({ sessions, days, rca: await ORCH.rcaAccuracy({ days, cluster }), ar: await AR.stats({ days, cluster }), trust, fixTypes: AR.FIX_TYPES, forecast: FC.accuracy(fst, sessions) }));
+      } catch (e) { return sendJson(res, e.status || 500, { error: e.message }); }
+    }
+    // ── Prevent → Coming up ──
+    if (url.pathname === "/api/intelligence/forecast" || url.pathname.startsWith("/api/intelligence/forecast/")) {
+      try {
+        const FC = await import("./services/forecast.js");
+        const cluster = requestedCluster(url);
+        const ORCH = await import("./services/incident-orchestrator.js");
+        if (req.method === "GET" && url.pathname === "/api/intelligence/forecast") {
+          const data = await forecastFor(cluster, { fresh: url.searchParams.get("fresh") === "1" });
+          const { st } = await forecastState(cluster);
+          const now = Date.now();
+          const visible = data.predictions.filter((p) => !st.dismissed[p.id] && !(st.snoozed[p.id] && Date.parse(st.snoozed[p.id]) > now) && !st.prevented[p.id]);
+          const acc = FC.accuracy(st, await ORCH.allSessionsOf(cluster));
+          const counts = FC.summarize(visible);
+          if (url.searchParams.get("summary") === "1") return sendJson(res, 200, { counts, accuracy: acc, at: data.at });
+          return sendJson(res, 200, { predictions: visible, counts, accuracy: acc, errors: data.errors, at: data.at,
+            hidden: { snoozed: Object.keys(st.snoozed).filter((id) => Date.parse(st.snoozed[id]) > now).length, dismissed: Object.keys(st.dismissed).length },
+            settings: { soonHours: FC.SOON_HOURS(), minConfidence: FC.MIN_CONFIDENCE() } });
+        }
+        const am = url.pathname.match(/^\/api\/intelligence\/forecast\/act$/);
+        if (am && req.method === "POST") {
+          if (enforceRateLimit(req, res, { burst: 6, refillPerSec: 0.1 })) return;
+          const b = await readJsonBody(req).catch(() => ({}));
+          const action = String(b.action || ""), id = String(b.id || "");
+          const actor = String(b.actor || "operator").slice(0, 80);
+          if (!id || !["prevent", "snooze", "dismiss", "restore"].includes(action)) return sendJson(res, 400, { error: "id and action (prevent | snooze | dismiss | restore) are required" });
+          const { st, save } = await forecastState(cluster);
+          if (action === "snooze") { st.snoozed[id] = new Date(Date.now() + Math.min(72, Math.max(1, Number(b.hours) || 4)) * 3600_000).toISOString(); await save(st); return sendJson(res, 200, { ok: true, until: st.snoozed[id] }); }
+          if (action === "dismiss") { st.dismissed[id] = { at: new Date().toISOString(), by: actor, reason: String(b.reason || "").slice(0, 200) }; await save(st); return sendJson(res, 200, { ok: true }); }
+          if (action === "restore") { delete st.dismissed[id]; delete st.snoozed[id]; await save(st); return sendJson(res, 200, { ok: true }); }
+          // Prevent now: the incident pipeline (root cause, ticket, sized fix, dry run), then apply it with this person's approval.
+          const p = (await forecastFor(cluster)).predictions.find((x) => x.id === id);
+          if (!p) return sendJson(res, 404, { error: "This prediction is no longer current — refresh" });
+          if (!p.detect || !p.suggestion?.canPrevent) return sendJson(res, 400, { error: "No automatic prevention for this one: " + (p.advice || "follow the suggestion") });
+          const detection = { signature: `${p.detect.rule}:${p.namespace}:${p.workload}`, title: `Predicted: ${p.title} in ${p.eta}`, severity: p.hours != null && p.hours <= 1 ? "critical" : "warning",
+            rule: p.detect.rule, signal: p.detect.signal, signals: [p.detect.signal], namespace: p.namespace, target: p.workload, container: p.container || p.detect.container || undefined,
+            kind: p.kind === "storage" ? "pvc" : "pod", evidence: p.signals.map((x) => `${x.label}: ${x.text}`), predicted: true, dwellMinutes: 0 };
+          const session = await inCluster(cluster, () => ORCH.promoteDetection(detection, { cluster, actor, unattended: false }));
+          if (!session) return sendJson(res, 502, { error: "The cluster is not reachable" });
+          let applied = false;
+          if (session.state === "awaiting_approval" && session.dryRunOk && b.apply !== false) {
+            await inCluster(cluster, () => ORCH.approveSession(session.id, { actor }));
+            applied = true;
+          }
+          st.prevented[id] = { at: new Date().toISOString(), by: actor, sessionId: session.id, title: p.title, kind: p.kind, applied };
+          await save(st);
+          _forecastCache.delete(clusterKeyOf(cluster));
+          return sendJson(res, 200, { ok: true, applied, sessionId: session.id, state: session.state, command: session.remediation?.command || null,
+            note: applied ? "Fix approved and being applied — follow it in Needs you" : session.remediation?.command ? "Fix prepared — approve it in Needs you" : (session.escalationReason || "An incident was opened for a person to decide") });
+        }
+        return sendJson(res, 405, { error: "Method not allowed" });
+      } catch (e) { return sendJson(res, e.status || 500, { error: e.message }); }
+    }
     // ── End to end: All incidents (filters, CSV), resolved in the last 24 h, status timeline ──
     if (req.method === "GET" && (url.pathname === "/api/intelligence/incidents" || url.pathname === "/api/intelligence/incidents/resolved" || /^\/api\/intelligence\/incident-sessions\/[\w-]+\/lifecycle$/.test(url.pathname))) {
       try {
@@ -4243,6 +4386,11 @@ async function startSSE() {
             narrative: ai, depends: deps, problem: probs[pkey] || null,
             graph: { label: `knowledge graph · ${clusterKeyOf(s.cluster) === "local" ? "this cluster" : s.cluster}${deps?.at ? ` · built ${new Date(deps.at).toLocaleTimeString()}` : ""}${process.env.NEO4J_URL ? " · synced to Neo4j" : ""}` },
             rca: { before: true, after: !!(s.verification || s.resolvedAt) },
+            // For the incident page tabs (Root cause · Fix).
+            session: { id: s.id, namespace: s.namespace, target: s.target, rca: s.rca || null, rcaFeedback: s.rcaFeedback || null, rootCauseRejected: s.rootCauseRejected || null,
+              gitops: s.gitops || null, remediation: s.remediation || null, dryRunOk: !!s.dryRunOk, verification: s.verification || null, stability: s.stability || null,
+              beforeSnapshot: s.beforeSnapshot || null, afterSnapshot: s.afterSnapshot || null, approvedBy: s.approvedBy || null, autoApproved: !!s.autoApproved,
+              changeId: s.changeId || null, escalationReason: s.escalationReason || null, terminal: s.terminal || null, policyDecision: s.policyDecision || null },
           });
         } catch (e) { return sendJson(res, e.status || 500, { error: e.message }); }
       }

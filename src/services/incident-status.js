@@ -163,9 +163,11 @@ export function row(s) {
 export function listIncidents(all = [], { status = null, severity = null, days = null, q = "", now = Date.now(), limit = 500 } = {}) {
   let list = all;
   if (days) list = list.filter((s) => now - t(s.detectedAt || s.createdAt || s.updatedAt) <= days * DAY);
-  const counts = { all: list.length, open: 0, fixing: 0, resolved: 0, escalated: 0, archived: 0 };
-  for (const s of list) counts[statusOf(s).group]++;
-  if (status && status !== "all") list = list.filter((s) => statusOf(s).group === status);
+  const counts = { all: list.length, open: 0, fixing: 0, resolved: 0, auto: 0, escalated: 0, archived: 0 };
+  const isAuto = (s) => statusOf(s).group === "resolved" && s.autoApproved;
+  for (const s of list) { counts[statusOf(s).group]++; if (isAuto(s)) counts.auto++; }
+  if (status === "auto") list = list.filter(isAuto);
+  else if (status && status !== "all") list = list.filter((s) => statusOf(s).group === status);
   if (severity) { const want = String(severity).toUpperCase().split(","); list = list.filter((s) => want.includes(String(s.severity || "").toUpperCase())); }
   if (q) { const n = q.toLowerCase(); list = list.filter((s) => [s.title, s.signature, s.namespace, s.target, s.incidentNumber, s.id].some((x) => String(x || "").toLowerCase().includes(n))); }
   const rows = list.sort((a, b) => t(b.detectedAt || b.createdAt || b.updatedAt) - t(a.detectedAt || a.createdAt || a.updatedAt)).slice(0, limit).map(row);
