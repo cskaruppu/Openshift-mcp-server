@@ -150,7 +150,7 @@ export function WarRoom({ d, cluster, onChange }) {
   const msgs = d.warroom || [], sum = d.warroomSummary || {}, su = d.statusUpdate;
   return (
     <section className="vc-card au-wr">
-      <div className="ny-k">War room · {d.severity} <span>posted to your Teams / Slack channels as it happens</span></div>
+      <div className="ny-k">War room · {d.severity} <span>posted to Teams / Slack and as work notes on the ServiceNow incident</span></div>
       <div className="au-wr-g">
         <div>
           <div className="au-msgs">{msgs.length ? msgs.map((m, i) => <div key={i} className="au-m"><span className={"au-av " + (m.who === "AI" ? "ai" : "p")}>{m.who === "AI" ? "AI" : initials(m.who)}</span><div><span className="gr-muted">{hm(m.at)}{m.who !== "AI" ? ` · ${m.who}` : ""}</span><div>{m.text}</div></div></div>) : <p className="gr-muted">The war room opens when a SEV-1 incident is raised.</p>}</div>
@@ -163,7 +163,7 @@ export function WarRoom({ d, cluster, onChange }) {
           </tbody></table>
           <div className="au-su"><b>Customer status update</b>
             {su?.text ? <p>“{su.text}”</p> : <p className="gr-muted">No draft yet.</p>}
-            <div className="kg-form"><button className="vc-btn sm" disabled={busy} onClick={() => status("draft")}>{su?.text ? "Redraft with AI" : "Draft with AI"}</button>{su?.text && !su.publishedBy && <button className="vc-btn primary sm" disabled={busy} onClick={() => status("publish")}>Publish</button>}{su?.publishedBy && <span className="kg-tag g">published by {su.publishedBy}</span>}</div>
+            <div className="kg-form"><button className="vc-btn sm" disabled={busy} onClick={() => status("draft")}>{su?.text ? "Redraft with AI" : "Draft with AI"}</button>{su?.text && !su.publishedBy && <button className="vc-btn primary sm" disabled={busy} onClick={() => status("publish")}>Publish</button>}{su?.publishedBy && <span className="kg-tag g">published by {su.publishedBy}</span>}{su?.publishedBy && su.onTicket && <span className="kg-tag b">on the ServiceNow incident</span>}{su?.publishedBy && su.onTicket === false && <span className="kg-tag a" title={su.ticketError || ""}>not on ServiceNow</span>}</div>
           </div>
         </div>
       </div>

@@ -564,11 +564,7 @@ async function sloAutomation() {
       const st = await sloStatus(c);
       for (const svc of st.services.filter((x) => x.status === "crit")) {
         const live = (await ORCH.listSessions({ cluster: c })).filter((x) => x.namespace === svc.namespace && !["closed", "resolved"].includes(x.state) && x.severity !== "SEV-1");
-        for (const x of live) {
-          await ORCH.saveInsights(x.id, { severity: "SEV-1", sloEscalated: { at: new Date().toISOString(), burn: svc.burn, service: svc.service } });
-          await ORCH.warRoomPost(x, `Error budget for ${svc.service} is burning ${svc.burn}× (${svc.budgetLeftPct}% left): escalated to SEV-1 and changes to ${svc.namespace} are held.`, { kind: "slo" });
-          await ORCH.saveInsights(x.id, {});
-        }
+        for (const x of live) await ORCH.escalateForSlo(x.id, svc);
       }
     } catch (e) { console.error(`[slo] ${c}: ${e.message}`); }
   }

@@ -2436,8 +2436,16 @@ export function logAgent(session, from, to, text, result = null) {
 }
 
 /** Post to the incident's war room (kept on the incident; also sent to the notification channels). */
+// War-room kinds the ticket already records in its own words (approval note, resolution with the RCA).
+const TICKET_HAS = new Set(["approved", "resolved", "status"]);
+
 export async function warRoomPost(session, text, { who = "AI", kind = "update" } = {}) {
   session.warroom = [...(session.warroom || []), { at: nowIso(), who, text: String(text).slice(0, 800), kind }].slice(-100);
+  // The same conversation on the ServiceNow incident, as work notes (internal).
+  if (!TICKET_HAS.has(kind) && ticketLive(session) && String(process.env.WARROOM_TO_SERVICENOW || "on").toLowerCase() !== "off") {
+    noteOnTicket(session, `[War room · ${who === "AI" ? "TCS Agentic AI" : who}] ${text}`).catch(() => {});
+    logAgent(session, "TCS Agentic AI", "ServiceNow", `work note on ${session.incidentNumber}: ${String(text).slice(0, 60)}`);
+  }
   try {
     const { notify } = await import("./notifications.js");
     await notify({ type: "warroom", severity: session.severity === "SEV-1" ? "critical" : "warning", title: `War room · ${session.incidentNumber || session.id} · ${session.title}`, message: `${who === "AI" ? "" : `${who}: `}${text}\nOpen: ${consoleLink(session)}`, link: consoleLink(session) });
@@ -2459,7 +2467,7 @@ function onStep(s, from, to) {
     post(`Incident opened ${hhmm()} — ${s.title}. ${r.impact ? `Impact: ${r.impact} ` : ""}Root cause${r.confidenceScore != null ? ` (${r.confidenceScore})` : ""}: ${r.rootCause || "being worked out"}.`, "opened");
   }
   if (to === S.AWAITING_APPROVAL) { s.warroomSummary = { ...(s.warroomSummary || {}), status: "fix ready", next: `approve: ${s.remediation?.command || "fix"}` }; post(`Fix ready (dry run passed): ${s.remediation?.command || ""}. Waiting for approval.`, "fix"); }
-  if (to === S.APPROVED) { s.warroomSummary = { ...(s.warroomSummary || {}), owner: s.approvedBy || s.warroomSummary?.owner, status: "fixing" }; post(`${s.autoApproved ? "Auto-remediation policy" : s.approvedBy || "Operator"} approved the fix — applying.`, "approved"); }
+  if (to === S.APPROVED) { s.warroomSummary = { ...(s.warroomSummary || {}), owner: s.approvedBy || s.warroomSummary?.owner, status: "fixing" }; if (!s.autoApproved && s.approvedBy) assignTicket(s, s.approvedBy).catch(() => {}); post(`${s.autoApproved ? "Auto-remediation policy" : s.approvedBy || "Operator"} approved the fix — applying.`, "approved"); }
   if (to === S.RESOLVED) { s.warroomSummary = { ...(s.warroomSummary || {}), status: `mitigated ${hhmm()}`, next: s.recurrenceWhy ? `permanent fix: ${s.recurrenceWhy}` : "post-incident review" }; post(`${hhmm()} resolved. ${s.verification?.summary || ""} Timeline and RCA updated.${s.remediation?.reversible ? " Undo available." : ""}`, "resolved"); }
   if (to === S.ROLLED_BACK) { s.warroomSummary = { ...(s.warroomSummary || {}), status: "fix rolled back", next: "a person to decide" }; post(`The fix did not hold and was rolled back. ${s.verification?.summary || ""}`, "rolledback"); }
   if (to === S.ESCALATED) { s.warroomSummary = { ...(s.warroomSummary || {}), status: "escalated", next: "a person to investigate" }; post(`Escalated: ${s.escalationReason || "no safe automatic fix"}.`, "escalated"); }
@@ -2482,6 +2490,11 @@ export async function setStatusUpdate(sessionId, patch) {
   s.statusUpdate = { ...(s.statusUpdate || {}), ...patch };
   if (patch.publishedBy) {
     try { const { notify } = await import("./notifications.js"); await notify({ type: "status_update", severity: "info", title: `Status update · ${s.title}`, message: s.statusUpdate.text }); } catch { /* optional */ }
+    // Customer-visible on the incident (Additional comments), so the caller sees it on the portal.
+    if (ticketLive(s)) {
+      try { await updateRecord("incident", s.incidentSysId, { comments: s.statusUpdate.text }); s.statusUpdate.onTicket = true; logAgent(s, "TCS Agentic AI", "ServiceNow", `customer update on ${s.incidentNumber} (additional comments)`); }
+      catch (e) { s.statusUpdate.onTicket = false; s.statusUpdate.ticketError = e.message; }
+    }
     await warRoomPost(s, `Customer status update published by ${patch.publishedBy}: “${s.statusUpdate.text}”`, { kind: "status" });
   }
   await persist(s);
@@ -2590,4 +2603,37 @@ export async function sizingCheck({ cluster = "local", namespace, workload, cont
     if (limitMi) { const MS = await import("./memory-sizing.js"); const r = MS.recommend(f); out.recommendation = { ifOomKilledNow: `${r.limitMi}Mi`, request: r.requestMi ? `${r.requestMi}Mi` : null, basis: r.basis, confidence: r.confidence }; }
     return out;
   });
+}
+
+
+/** War-room owner → "Assigned to" on the incident, when ServiceNow has a user by that name. */
+async function assignTicket(s, owner) {
+  if (!ticketLive(s) || String(process.env.WARROOM_ASSIGN || "on").toLowerCase() === "off") return;
+  try {
+    const { queryRecords } = await import("../utils/servicenow-client.js");
+    const q = String(owner).replace(/[\^=]/g, "");
+    const u = (await queryRecords("sys_user", `user_name=${q}^ORemail=${q}^ORname=${q}`, 1))?.result?.[0];
+    if (!u?.sys_id) return;
+    await updateRecord("incident", s.incidentSysId, { assigned_to: u.sys_id });
+    logAgent(s, "TCS Agentic AI", "ServiceNow", `assign ${s.incidentNumber} to ${owner}`);
+  } catch { /* best effort */ }
+}
+
+/** Error budget burning fast: the incident becomes SEV-1 here and P1 on the ticket, and the war room opens with a summary. */
+export async function escalateForSlo(sessionId, svc) {
+  await hydrate();
+  const s = _sessions.get(sessionId);
+  if (!s || s.severity === "SEV-1") return null;
+  const from = s.severity;
+  s.severity = "SEV-1";
+  s.sloEscalated = { at: nowIso(), burn: svc.burn, service: svc.service, from };
+  const cur = s.warroomSummary || {};
+  s.warroomSummary = { impact: cur.impact || s.rca?.impact || s.signal || svc.service, owner: cur.owner || s.approvedBy || null,
+    status: `escalated by error budget (${svc.burn}×)`, next: cur.next || (s.remediation?.command ? `approve: ${s.remediation.command}` : "a person to investigate"), openedAt: cur.openedAt || nowIso() };
+  if (ticketLive(s)) {
+    try { await updateRecord("incident", s.incidentSysId, { impact: "1", urgency: "1" }); logAgent(s, "TCS Agentic AI", "ServiceNow", `raise ${s.incidentNumber} to P1 (error budget burning ${svc.burn}×)`); } catch { /* note below still explains */ }
+  }
+  await warRoomPost(s, `Error budget for ${svc.service} is burning ${svc.burn}× (${svc.budgetLeftPct}% left): escalated from ${from} to SEV-1 and changes to ${svc.namespace} are held.`, { kind: "slo" });
+  await persist(s);
+  return s;
 }

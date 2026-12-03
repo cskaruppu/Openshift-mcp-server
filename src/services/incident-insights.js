@@ -45,7 +45,9 @@ export function recurrence(all = [], session, { now = Date.now(), days = 90, sam
     occs[i].heldDays = Math.max(0, Math.round(((t(occs[i + 1].at) - end) / DAY) * 10) / 10);
   }
   const last30 = occs.filter((o) => now - t(o.at) <= 30 * DAY).length;
-  return { occurrences: occs, count: occs.length, last30, verdict: verdict(occs) };
+  const reset = resetAfterFix(occs, session);
+  const v = verdict(occs);
+  return { occurrences: occs, count: occs.length, last30, resetAfterFix: reset, verdict: reset ? `${reset} ${v || ""}`.trim() : v };
 }
 /**
  * One entry per episode: archived duplicates are dropped, and incidents opened
@@ -71,6 +73,19 @@ function occ(s) {
   return { id: s.id, at: s.detectedAt, resolvedAt: s.resolvedAt || null, incidentNumber: s.incidentNumber || null, state: s.state,
     fix: fixLabel(s), applied: applied(s), rolledBack: s.state === "rolled_back", heldDays: null, current: false };
 }
+/**
+ * The same memory fix applied again and again while a change on the workload
+ * sets the limit back: something (Argo CD, a pipeline, a Helm release) owns
+ * the value in Git, so no fix on the cluster can hold.
+ */
+export function resetAfterFix(occs, session) {
+  const memFixes = occs.slice(0, -1).filter((o) => /^memory /.test(o.fix) && o.applied);
+  if (memFixes.length < 2) return null;
+  const setBack = (session.rca?.changes || []).find((c) => c.onPath && /memory|limit|resources/i.test(c.text || ""));
+  if (!setBack) return null;
+  return `The memory fix was applied ${memFixes.length}× but the limit is set back by a change on the workload (${String(setBack.text).replace(/^\S+T\S+\s*/, "").slice(0, 90)}) — Argo CD, a pipeline or Helm owns this value: change it in Git, or the fix cannot hold.`;
+}
+
 /** What the history says, in one sentence. */
 export function verdict(occs) {
   const past = occs.slice(0, -1);

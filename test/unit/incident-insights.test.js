@@ -66,3 +66,13 @@ describe("one entry per episode", () => {
     assert.deepEqual(I.episodes(closed).map((o) => o.id), ["y", "z"], "reopened within 30 min of closing is the same episode");
   });
 });
+
+describe("fix that cannot hold", () => {
+  it("says so when the memory fix keeps being set back by a change on the workload", () => {
+    const mk = (id, d, o = {}) => ({ id, cluster: "c", signature: "wl:mlflow:mlflow-server", detectedAt: new Date(now - d * D).toISOString(), resolvedAt: new Date(now - d * D + 600000).toISOString(), approvedAt: new Date(now - d * D).toISOString(), remediation: { action: "increase_memory", beforeMemory: "389Mi", afterMemory: "778Mi" }, ...o });
+    const cur = { id: "cur", cluster: "c", signature: "wl:mlflow:mlflow-server", detectedAt: new Date(now).toISOString(), rca: { changes: [{ text: "2026-12-02T10:00:00Z mlflow-server revision 83 → 84: memory limit 778Mi → 389Mi", onPath: true }] } };
+    const r = I.recurrence([mk("a", 5), mk("b", 3), cur], cur, { sameCluster: (x, y) => x === y, now });
+    assert.match(r.resetAfterFix, /applied 2× but the limit is set back.*revision 83 → 84.*change it in Git/);
+    assert.match(r.verdict, /^The memory fix was applied/);
+  });
+});
