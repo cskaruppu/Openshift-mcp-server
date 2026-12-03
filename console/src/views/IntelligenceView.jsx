@@ -15,6 +15,7 @@ import { mergeProblems } from "../utils/alertDedupe";
 import NeedsYou, { RcaEngineSettings, problemOf as needsProblemOf } from "../components/intel/NeedsYou";
 import IncidentInsights, { RcaButtons, RecurringProblems } from "../components/intel/Insights";
 import { ChangeRisk, ServiceLevels, LearningLoop, AgentNetwork } from "../components/intel/Autonomy";
+import { AllIncidents } from "../components/intel/IncidentStatus";
 
 const SEV = { critical: "#ef4444", warning: "#f59e0b", info: "#3b82f6" };
 // How long a closed incident keeps its card — and therefore its CLI transcript
@@ -1208,7 +1209,7 @@ export function IntelligenceView() {
           {/* ── NEEDS YOU — only live problems: what's happening, root cause, fix ── */}
           {ops && autoSub === "needs" && (
             <NeedsYou sessions={sessions} detected={detected} detectAt={detectAt} cluster={cluster} busy={busySession}
-              onAct={callSession} onAllIncidents={() => goOps("incidents")} onEngine={() => goOps("automation", "rcaengine")}
+              onAct={callSession} onAllIncidents={() => goOps("incidents", "all")} onEngine={() => goOps("automation", "rcaengine")}
               recurring={escalations.filter((e) => !managedSigs.has(e.signature) && !sessions.some((x) => x.state !== "closed" && needsProblemOf(x.signature) && needsProblemOf(x.signature) === needsProblemOf(e.signature)))}
               onOpenRecurring={(e) => promoteDetection(e)} onInsights={setInsightsId} />
           )}
@@ -2216,6 +2217,7 @@ export function IntelligenceView() {
       {activeTab === "agents" && <AgentNetwork cluster={cluster} />}
       {insightsId && <IncidentInsights id={insightsId} cluster={cluster} onClose={() => setInsightsId(null)} />}
       {activeTab === "autofixed" && <AutoFixed sessions={sessions} cluster={cluster} canWrite />}
+      {activeTab === "allincidents" && <AllIncidents cluster={cluster} onInsights={setInsightsId} />}
 
       {activeTab === "playbook" && (
         <div className="intel-section">

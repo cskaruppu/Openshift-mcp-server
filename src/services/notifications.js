@@ -66,7 +66,9 @@ function matchesChannel(channel, event) {
   }
 
   if (channel.filters?.minSeverity) {
-    if (severityIndex(event.severity) < severityIndex(channel.filters.minSeverity)) {
+    // matchSeverity: filter on the incident's own severity (a "resolved" message is
+    // shown as info but belongs to a SEV-1 incident the channel did want to hear about).
+    if (severityIndex(event.matchSeverity || event.severity) < severityIndex(channel.filters.minSeverity)) {
       return false;
     }
   }
@@ -317,7 +319,7 @@ export async function notify(event) {
 
   for (const channel of _channels) {
     if (!matchesChannel(channel, event)) continue;
-    if (isRateLimited(channel.id, event.type)) {
+    if (isRateLimited(channel.id, event.rateKey || event.type)) {
       results.push({
         channelId: channel.id,
         channelName: channel.name,

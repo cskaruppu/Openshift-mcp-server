@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { clusterUrl } from "../../api/client";
 import { showToast } from "../../store/toastStore";
 import { WarRoom } from "./Autonomy";
+import { StatusTimeline } from "./IncidentStatus";
 import { ColumnGraph } from "../graph/GraphView";
 
 // Incident insights (opened from a Needs you card or a recurring problem):
@@ -121,6 +122,7 @@ export default function IncidentInsights({ id, cluster, onClose }) {
             <RcaButtons s={{ id, verification: d.rca?.after, resolvedAt: null }} cluster={cluster} />
             <button className="vc-btn ghost sm" onClick={onClose} aria-label="Close">✕</button>
           </header>
+          <StatusTimeline id={id} cluster={cluster} />
           <Investigation id={id} cluster={cluster} initial={d.investigation} state={d.state} />
           {(d.warroom?.length > 0 || d.severity === "SEV-1") && <WarRoom d={d} cluster={cluster} onChange={reload} />}
           <div className="ins-grid two">

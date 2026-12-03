@@ -4178,6 +4178,29 @@ async function startSSE() {
     // ── Autonomous incident sessions (Phase 2) ────────────────────────────
     // Managed lifecycle: promote a detection → RCA → ServiceNow INC → fix →
     // dry-run → AWAITING_APPROVAL → (human click) → apply → verify → close.
+    // ── End to end: All incidents (filters, CSV), resolved in the last 24 h, status timeline ──
+    if (req.method === "GET" && (url.pathname === "/api/intelligence/incidents" || url.pathname === "/api/intelligence/incidents/resolved" || /^\/api\/intelligence\/incident-sessions\/[\w-]+\/lifecycle$/.test(url.pathname))) {
+      try {
+        const ORCH = await import("./services/incident-orchestrator.js");
+        const IS = await import("./services/incident-status.js");
+        const verifyOf = parseInt(process.env.INCIDENT_VERIFY_ATTEMPTS || "12", 10);
+        const lm = url.pathname.match(/incident-sessions\/([\w-]+)\/lifecycle$/);
+        if (lm) {
+          const s = await ORCH.getIncidentSession(lm[1]);
+          if (!s) return sendJson(res, 404, { error: "Incident not found" });
+          return sendJson(res, 200, IS.lifecycle(s, { verifyOf }));
+        }
+        const all = await ORCH.allSessionsOf(requestedCluster(url));
+        if (url.pathname.endsWith("/resolved")) return sendJson(res, 200, IS.resolvedRecently(all, { hours: Math.min(168, Math.max(1, Number(url.searchParams.get("hours")) || 24)) }));
+        const p = (k) => url.searchParams.get(k) || null;
+        const out = IS.listIncidents(all, { status: p("status"), severity: p("severity"), days: Number(p("days")) || null, q: String(p("q") || "").slice(0, 100) });
+        if (p("format") === "csv") {
+          res.writeHead(200, { "Content-Type": "text/csv; charset=utf-8", "Content-Disposition": `attachment; filename=incidents-${requestedCluster(url)}.csv` });
+          return res.end(IS.toCsv(out.rows));
+        }
+        return sendJson(res, 200, { ...out, keepClosedDays: parseInt(process.env.INCIDENT_KEEP_CLOSED_DAYS || "7", 10), archiveDays: parseInt(process.env.INCIDENT_ARCHIVE_DAYS || "90", 10) });
+      } catch (e) { return sendJson(res, e.status || 500, { error: e.message }); }
+    }
     // ── Incident insights (one incident) and recurring problems (one cluster) ──
     {
       const insM = url.pathname.match(/^\/api\/intelligence\/incident-sessions\/([\w-]+)\/(insights|insights\/refresh|ask)$/);

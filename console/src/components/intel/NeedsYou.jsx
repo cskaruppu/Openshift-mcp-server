@@ -4,6 +4,7 @@ import { showToast } from "../../store/toastStore";
 import { RcaEvidence } from "./AutoRemediation";
 import { RcaButtons } from "./Insights";
 import { SafeToApply } from "./Autonomy";
+import { FixingCards, ResolvedList } from "./IncidentStatus";
 
 // AI Intelligence → Needs you: only problems happening right now on this
 // cluster, each with what's happening, the root cause (and which model found
@@ -175,7 +176,7 @@ export default function NeedsYou({ sessions, detected, detectAt, cluster, busy, 
       </div>
       <p className="ny-sub">Only problems happening right now on this cluster. Each has its root cause worked out from evidence and a fix that passed a dry run. Anything that clears on its own leaves this list.</p>
 
-      {n.fixing.length > 0 && <div className="ny-strip">Fixing now: {n.fixing.map((s) => `${cleanTitle(s.title)} (${s.state})`).join(" · ")}</div>}
+      <FixingCards fixing={n.fixing} onInsights={onInsights} />
 
       {n.shown.length === 0 && (
         <div className="ny-calm"><b>Nothing needs you right now.</b><span>No live problem on this cluster is waiting for a decision.</span></div>
@@ -189,10 +190,12 @@ export default function NeedsYou({ sessions, detected, detectAt, cluster, busy, 
         </div>
       )}
 
+      <ResolvedList cluster={cluster} refreshKey={sessions.map((s) => `${s.id}:${s.state}`).join(",")} onInsights={onInsights} />
+
       <div className="ny-sum">
         Last 24 h: cleared on their own {n.clearedToday} · fixed automatically {n.autoFixedToday}
         {n.clearing > 0 && <> · {n.clearing} waiting fix{n.clearing === 1 ? "" : "es"} no longer detected (closing automatically)</>}
-        {" · "}<button className="aio-link" onClick={onAllIncidents}>See all incidents</button>
+        {" · "}<button className="aio-link" onClick={onAllIncidents}>All incidents</button>
       </div>
     </div>
   );

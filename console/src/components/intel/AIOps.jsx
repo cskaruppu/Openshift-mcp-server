@@ -20,6 +20,7 @@ export const OPS_TABS = [
 export const OPS_SUBS = {
   needs: [],
   incidents: [
+    { key: "all", label: "All incidents", tab: "allincidents" },
     { key: "active", label: "Active", tab: "autodetect", sub: "active" },
     { key: "register", label: "Incident register", tab: "incidents" },
     { key: "signals", label: "Alerts & AI insights", tab: "insights" },

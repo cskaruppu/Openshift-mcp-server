@@ -139,3 +139,22 @@ Checklists exist for: OOM kill, CrashLoop, pod pending / PVC pending, image pull
 Actions: **Approve <recommended option>**, **Use <value> and approve** (a value proven on another cluster), or **Copy command** for manual steps. **Download investigation** gives Markdown.
 
 API: `GET|POST /api/intelligence/incident-sessions/:id/investigation`, `GET …/investigation.md`.
+
+## End to end: after the fix
+
+What a person sees once an incident is fixed, and where it goes afterwards.
+
+| Where | What it shows |
+|---|---|
+| **Needs you** | Waiting cards (Approve fix). Below them, a blue card for each incident being fixed, with the verification check count, for example "fixing · verifying 2 of 12". Below that, **✓ Resolved in the last 24 h**: who fixed it (a person, the auto-remediation policy, or "cleared on its own"), the time to fix, the ServiceNow ticket, and **Final RCA**, **Undo** and **Insights** buttons. |
+| **Incidents → All incidents** | Every incident on this cluster, filtered by status (Open, Fixing, Resolved, Escalated, Archived), severity, date range and search, with ServiceNow state, time to fix and fixed by. Export CSV. |
+| **Insights (top)** | The status timeline: Detected → Ticket raised → Root cause → Investigated → Approved → Fixing · verifying → Verified → Closed, with the time and the person for each step, how long the fix waited for approval and the time to fix. A fix that did not hold ends at **Escalated**. |
+| **Teams / Slack** | A **✓ Resolved** message for every incident that is resolved (by approval, automatically, or on its own): cluster, ticket, the fix and who approved it, the verification, the time to fix and the Git PR, with Final RCA / Undo / Open incident buttons. It follows the incident's severity for the channel's minimum severity and is never rate-limited away. `NOTIFY_RESOLVED=off` turns it off (automatic fixes then send the older "Fixed automatically" message). |
+
+How long things stay:
+
+- **Needs you → Resolved**: 24 hours after the fix.
+- **All incidents**: closed incidents stay 7 days (`INCIDENT_KEEP_CLOSED_DAYS`), then move to **Archived**, kept 90 days (`INCIDENT_ARCHIVE_DAYS`).
+- **Audit trail and ServiceNow**: permanently.
+
+API: `GET /api/intelligence/incidents?status=&severity=&days=&q=[&format=csv]`, `GET /api/intelligence/incidents/resolved?hours=24`, `GET /api/intelligence/incident-sessions/:id/lifecycle`.

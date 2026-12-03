@@ -1127,6 +1127,8 @@ async function verifyRemediation(session) {
   let last = null;
   for (let i = 1; i <= VERIFY_ATTEMPTS; i++) {
     try {
+      session.verifyProgress = { attempt: i, of: VERIFY_ATTEMPTS, at: nowIso() };
+      if (i === 1 || i % 3 === 0) persist(session).catch(() => {});
       last = await checkHealthy(v);
       if (last.ok) return { ...last, attempts: i };
     } catch (e) {
@@ -1561,7 +1563,7 @@ async function runRemediationChain(session) {
         await noteOnTicket(session, session.gitops.pr ? `Git follow-up opened so Argo CD keeps this fix: ${session.gitops.pr.url}` : `Argo CD manages this workload (${session.gitops.app}): ${session.gitops.suggested} ${session.gitops.error ? `(${session.gitops.error})` : ""}`);
       }
     } catch { /* follow-up optional */ }
-    if (session.autoApproved) await notifyTeams(session, "fixed", `Verified: ${verification.summary}${session.stability ? ` · ${session.stability.summary}` : ""}${session.gitops?.pr ? ` · Git: ${session.gitops.pr.url}` : ""}`);
+    if (session.autoApproved && String(process.env.NOTIFY_RESOLVED || "on").toLowerCase() === "off") await notifyTeams(session, "fixed", `Verified: ${verification.summary}${session.stability ? ` · ${session.stability.summary}` : ""}${session.gitops?.pr ? ` · Git: ${session.gitops.pr.url}` : ""}`);
 
     // Ledger the mutation with its precomputed inverse, so it can be reverted
     // later. Recorded only after verification passed — an unverified change is
@@ -2459,6 +2461,7 @@ function onStep(s, from, to) {
   if (to === S.APPROVED) logAgent(s, s.autoApproved ? "Auto-remediation policy" : (s.approvedBy || "operator"), "TCS Agentic AI", `approved the fix: ${s.remediation?.command || ""}`);
   if (to === S.CLOSED && s.closedExternally) logAgent(s, "ServiceNow", "TCS Agentic AI", `${s.incidentNumber} was closed in ServiceNow`);
   if (to === S.CLOSED && s.ticketClosed && !s.closedExternally) logAgent(s, "TCS Agentic AI", "ServiceNow", `resolve ${s.incidentNumber} with the final RCA attached`);
+  if (to === S.CLOSED && s.resolvedAt && !s.resolvedNotified) notifyResolved(s).catch(() => {});
   if (!inWarRoom(s)) return;
   const r = s.rca || {};
   const post = (t, kind) => { warRoomPost(s, t, { kind }).catch(() => {}); };
@@ -2471,6 +2474,24 @@ function onStep(s, from, to) {
   if (to === S.RESOLVED) { s.warroomSummary = { ...(s.warroomSummary || {}), status: `mitigated ${hhmm()}`, next: s.recurrenceWhy ? `permanent fix: ${s.recurrenceWhy}` : "post-incident review" }; post(`${hhmm()} resolved. ${s.verification?.summary || ""} Timeline and RCA updated.${s.remediation?.reversible ? " Undo available." : ""}`, "resolved"); }
   if (to === S.ROLLED_BACK) { s.warroomSummary = { ...(s.warroomSummary || {}), status: "fix rolled back", next: "a person to decide" }; post(`The fix did not hold and was rolled back. ${s.verification?.summary || ""}`, "rolledback"); }
   if (to === S.ESCALATED) { s.warroomSummary = { ...(s.warroomSummary || {}), status: "escalated", next: "a person to investigate" }; post(`Escalated: ${s.escalationReason || "no safe automatic fix"}.`, "escalated"); }
+}
+
+/**
+ * "✓ Resolved" message to Teams / Slack for every incident that ends resolved:
+ * fixed by approval, fixed automatically, or cleared on its own. Records that
+ * expired after a quiet day are not announced. NOTIFY_RESOLVED=off turns it off.
+ */
+async function notifyResolved(s) {
+  if (String(process.env.NOTIFY_RESOLVED || "on").toLowerCase() === "off" || s.expired) return;
+  s.resolvedNotified = true;
+  try {
+    const { resolvedMessage } = await import("./incident-status.js");
+    const { notify } = await import("./notifications.js");
+    const m = resolvedMessage(s, { link: consoleLink(s) });
+    await notify({ type: "incident_resolved", severity: "info", matchSeverity: s.severity === "SEV-1" || s.severity === "SEV-2" ? "critical" : "warning", rateKey: `incident_resolved:${s.id}`, namespace: s.namespace, title: m.title, message: `${m.message}\nOpen: ${consoleLink(s)}`, link: consoleLink(s), actions: m.actions });
+    logAgent(s, "TCS Agentic AI", "Teams / Slack", `resolved: ${s.title}`);
+    await persist(s);
+  } catch { /* channels optional */ }
 }
 
 /** A person's message in the war room. */
