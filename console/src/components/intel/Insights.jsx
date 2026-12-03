@@ -121,6 +121,7 @@ export default function IncidentInsights({ id, cluster, onClose }) {
             <RcaButtons s={{ id, verification: d.rca?.after, resolvedAt: null }} cluster={cluster} />
             <button className="vc-btn ghost sm" onClick={onClose} aria-label="Close">✕</button>
           </header>
+          <Investigation id={id} cluster={cluster} initial={d.investigation} state={d.state} />
           {(d.warroom?.length > 0 || d.severity === "SEV-1") && <WarRoom d={d} cluster={cluster} onChange={reload} />}
           <div className="ins-grid two">
             <section className="vc-card"><div className="ny-k">What happened when <span>one time axis</span></div><Timeline tl={d.timeline} narrative={ai} /></section>
@@ -374,5 +375,55 @@ function ImageInside({ id, cluster }) {
       </form>
       {res && Object.values(res.totals || {})[0]?.list?.length > 0 && <div className="dp-all">{Object.values(res.totals)[0].list.map((x, i) => <span key={i}><b>{x.cluster}</b> {x.image}</span>)}</div>}
     </>
+  );
+}
+
+/* ───────── Investigation: the checks, capacity by layer, options, conclusion ───────── */
+const ST = { confirmed: ["ok", "confirmed"], problem: ["x", "problem"], degraded: ["w", "degraded"], ruled_out: ["ok", "ruled out"], has_room: ["ok", "has room"], unknown: ["n", "couldn't check"] };
+export function Investigation({ id, cluster, initial, state }) {
+  const [v, setV] = useState(initial || null);
+  const [busy, setBusy] = useState(false);
+  const [acting, setActing] = useState(null);
+  const base = `/api/intelligence/incident-sessions/${id}`;
+  const run = async () => { setBusy(true); try { setV(await call(clusterUrl(`${base}/investigation`, cluster), { method: "POST" })); } catch (e) { showToast(e.message, "err"); } setBusy(false); };
+  useEffect(() => { if (!initial || Date.now() - Date.parse(initial.at) > 30 * 60000) run(); }, [id]);
+  const act = async (o) => {
+    setActing(o.id);
+    try {
+      if (o.action === "use-memory") await call(clusterUrl(`${base}/use-memory`, cluster), { method: "POST", body: { limit: o.limit, from: o.from } });
+      if (o.action === "approve" || o.action === "use-memory") { await call(clusterUrl(`${base}/approve`, cluster), { method: "POST", body: { actor: "operator" } }); showToast("Approved — applying, then verification and ticket closure", "ok"); }
+      if (o.action === "manual") { if (o.command) { try { await navigator.clipboard.writeText(o.command); showToast("Command copied", "ok"); } catch { showToast(o.command, "ok"); } } else showToast("This one needs a person — see the steps", "ok"); }
+    } catch (e) { showToast(e.message, "err"); }
+    setActing(null);
+  };
+  if (!v) return <section className="vc-card"><div className="ny-k">Investigation</div><p className="gr-muted">{busy ? "Checking every layer: container, workload, namespace, node, cluster, dependencies…" : "No investigation yet."}</p>{!busy && <button className="vc-btn sm" onClick={run}>Investigate</button>}</section>;
+  const c = v.counts || {};
+  const rec = v.options.find((o) => o.recommended);
+  const canApprove = state === "awaiting_approval";
+  return (
+    <section className="vc-card iv">
+      <div className="iv-h"><b>Investigation</b><span className="gr-muted">{c.checks} checks · {c.problems} problem{c.problems === 1 ? "" : "s"} · {c.ruledOut} ruled out{c.unknown ? ` · ${c.unknown} couldn't check` : ""} · {Math.round((v.ms || 0) / 1000)} s{v.conclusionBy && v.conclusionBy !== "rules" ? ` · ${v.conclusionBy === "private" ? "Private AI Factory" : v.conclusionBy === "azure" ? "Azure OpenAI" : "AI"}` : ""}</span><span className="ny-sp" /><button className="vc-btn ghost sm" disabled={busy} onClick={run}>{busy ? "Checking…" : "Run again"}</button></div>
+      <p className="gr-muted" style={{ margin: "2px 0 6px" }}>Worked through like an SRE would: confirm the symptom, look at every layer, rule things out, then compare the fixes.</p>
+      <ol className="iv-steps">{v.steps.map((x) => <li key={x.n}><i className={ST[x.status]?.[0] || "n"}>{x.n}</i><b>{x.title}</b><span>{x.detail} {(x.evidence || []).map((e) => <code key={e} className="ny-ev">{e}</code>)}</span><em className={"iv-st " + (ST[x.status]?.[0] || "n")}>{ST[x.status]?.[1] || x.status}</em></li>)}</ol>
+      <div className="ins-grid two" style={{ marginTop: 10 }}>
+        <div className="iv-box"><div className="ny-k">Capacity, layer by layer <span>{v.kind === "oom" ? "after the recommended fix" : "now"}</span></div>
+          {v.capacity.map((l) => <div key={l.name} className="iv-cap"><span>{l.name}</span><div className="iv-bar">{l.pct != null && <i style={{ width: `${Math.min(100, l.pct)}%`, background: l.pct > 90 ? "#e5484d" : l.pct > 75 ? "#dea02e" : "#2f7fe0" }} />}</div><span className="gr-muted">{l.text}</span></div>)}</div>
+        <div className="iv-box"><div className="ny-k">What would change this conclusion</div><ul className="dp-imp">{v.changeMind.map((t, i) => <li key={i}>{t}</li>)}</ul></div>
+      </div>
+      <div className="ny-k" style={{ marginTop: 12 }}>Options compared</div>
+      <div className="iv-opts">{v.options.map((o) => (
+        <div key={o.id} className={"iv-opt" + (o.recommended ? " best" : "")}>
+          <div className="iv-opt-h"><b>{o.id} · {o.title}</b>{o.recommended ? <span className="kg-tag g">recommended</span> : o.label ? <span className={"kg-tag " + (o.tone === "bad" ? "r" : "a")}>{o.label}</span> : null}</div>
+          <div className="gr-muted">{o.sub}</div>
+          {o.points?.length > 0 && <ul>{o.points.map((p, i) => <li key={i}>{p}</li>)}</ul>}
+          {o.command && <code className="ny-cmd">{o.command}</code>}
+          {!o.recommended && (o.action === "manual" || (canApprove && o.label !== "won't hold" && o.label !== "won't help")) && <button className="vc-btn ghost sm" disabled={!!acting} onClick={() => act(o)}>{o.action === "manual" ? (o.command ? "Copy command" : "Needs a person") : o.action === "use-memory" ? `Use ${o.limit} and approve` : "Approve this"}</button>}
+        </div>))}</div>
+      <div className="iv-concl"><b>Conclusion{v.confidence != null ? ` (confidence ${v.confidence})` : ""}:</b> {v.conclusion}
+        <div className="kg-form" style={{ marginTop: 10 }}>
+          {rec && (rec.action === "manual" || canApprove) && <button className="vc-btn primary sm" disabled={!!acting} onClick={() => act(rec)}>{acting === rec.id ? "…" : rec.action === "manual" ? (rec.command ? `Copy: ${rec.title}` : rec.title) : rec.action === "use-memory" ? `Use ${rec.limit} and approve` : `Approve ${rec.id}${/Git/.test(rec.title) ? " (fix + Git PR)" : ""}`}</button>}
+          <a className="vc-btn ghost sm" href={clusterUrl(`${base}/investigation.md`, cluster)} download>Download investigation</a>
+        </div></div>
+    </section>
   );
 }

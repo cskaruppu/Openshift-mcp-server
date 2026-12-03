@@ -506,6 +506,39 @@ async function weekStats(cluster) {
   const mt = list.filter((x) => x.resolvedAt).map((x) => (Date.parse(x.resolvedAt) - Date.parse(x.detectedAt)) / 60000).sort((a, b) => a - b);
   return { incidents: list.length, autoFixed: list.filter((x) => x.autoApproved && x.verification?.ok).length, cleared: list.filter((x) => x.selfHealed).length, mttrMin: mt.length ? Math.round(mt[Math.floor(mt.length / 2)]) : null };
 }
+/* ── Investigation: step-by-step checks, capacity, options, conclusion ── */
+async function runInvestigation(s) {
+  const t0 = Date.now();
+  const IV = await import("./services/investigation.js");
+  const INS = await import("./services/incident-insights.js");
+  const ORCH = await import("./services/incident-orchestrator.js");
+  const kc = sameCluster(s.cluster, "local") ? "local" : s.cluster;
+  const rec = INS.recurrence(await ORCH.allSessionsOf(s.cluster), s, { sameCluster });
+  const dep = s.namespace && s.target ? await graphAsk(kc, `/api/graph/depends?ns=${encodeURIComponent(s.namespace)}&name=${encodeURIComponent(s.target)}`).catch((e) => ({ error: e.message })) : null;
+  const elsewhere = dep?.image ? await imageAcrossFleet(s, dep.image).catch(() => null) : null;
+  const facts = await inCluster(s.cluster, () => IV.gatherFacts(s, { get: ocpGet, depends: async () => dep, elsewhere: async () => elsewhere, recurrence: rec }));
+  if (!facts) throw Object.assign(new Error("The cluster is not reachable"), { status: 502 });
+  const inv = IV.investigate(facts);
+  let conclusion = null, by = "rules";
+  try {
+    const r = await engineJSON(s.cluster, { prompt: IV.conclusionPrompt(s, inv), system: "You are a senior SRE concluding an investigation. Use only the checks given; cite evidence ids already shown. No new facts. Output JSON only.", maxTokens: 350 });
+    const ids = new Set((s.rca?.evidenceItems || []).map((e) => e.id));
+    const bad = (String(r?.conclusion || "").match(/\[([A-Z]\d{1,3})\]/g) || []).some((x) => !ids.has(x.slice(1, -1)));
+    if (r?.conclusion && !bad) { conclusion = r.conclusion; by = r.engine; }
+  } catch { /* plain conclusion below */ }
+  const out = { ...inv, conclusion: conclusion || IV.plainConclusion(s, inv), conclusionBy: by, confidence: s.rca?.confidenceScore ?? null, at: new Date().toISOString(), ms: Date.now() - t0 };
+  await ORCH.saveInsights(s.id, { investigation: out });
+  return out;
+}
+function investigationMd(s, v) {
+  const L = [`# Investigation — ${s.title}`, "", `${s.incidentNumber || s.id} · ${s.cluster} · ${s.namespace}/${s.target} · ${v.at}`, "", "## Checks"];
+  for (const x of v.steps) L.push(`${x.n}. **${x.title}** — ${x.status.replace("_", " ")}: ${x.detail}${x.evidence?.length ? ` [${x.evidence.join(", ")}]` : ""}`);
+  L.push("", "## Capacity after the fix", ...v.capacity.map((c) => `- ${c.name}: ${c.text}`), "", "## Options");
+  for (const o of v.options) L.push(`- **${o.id} · ${o.title}**${o.recommended ? " (recommended)" : ""}${o.label ? ` — ${o.label}` : ""}: ${o.sub}${o.command ? `\n  \`${o.command}\`` : ""}`);
+  L.push("", "## What would change this conclusion", ...v.changeMind.map((c) => `- ${c}`), "", `## Conclusion${v.confidence != null ? ` (confidence ${v.confidence})` : ""}`, v.conclusion, "", `_Conclusion by ${v.conclusionBy}; checks are queries to the cluster._`);
+  return L.join("\n");
+}
+
 /* ── Image across the fleet, package search ── */
 async function fleetPackageUsage(names) {
   const out = { clusters: [], totals: {} };
@@ -4182,6 +4215,7 @@ async function startSSE() {
           return sendJson(res, 200, {
             id: s.id, title: s.title, cluster: s.cluster, severity: s.severity, state: s.state,
             warroom: s.warroom || [], warroomSummary: s.warroomSummary || null, statusUpdate: s.statusUpdate || null,
+            investigation: s.investigation || null, incidentNumber: s.incidentNumber || null,
             timeline: INS.timeline(s), recurrence: rec, prediction: INS.predict(s, rec),
             narrative: ai, depends: deps, problem: probs[pkey] || null,
             graph: { label: `knowledge graph · ${clusterKeyOf(s.cluster) === "local" ? "this cluster" : s.cluster}${deps?.at ? ` · built ${new Date(deps.at).toLocaleTimeString()}` : ""}${process.env.NEO4J_URL ? " · synced to Neo4j" : ""}` },
@@ -4297,6 +4331,26 @@ async function startSSE() {
         if (!q("namespace") || !q("workload")) return sendJson(res, 400, { error: "namespace and workload are required" });
         return sendJson(res, 200, await sizingCheck({ cluster: requestedCluster(url), namespace: q("namespace"), workload: q("workload"), container: q("container") || null }));
       } catch (e) { return sendJson(res, e.status || 500, { error: e.message }); }
+    }
+    // ── Investigation (per incident) ──
+    {
+      const im = url.pathname.match(/^\/api\/intelligence\/incident-sessions\/([\w-]+)\/investigation(\.md)?$/);
+      if (im) {
+        try {
+          const ORCH = await import("./services/incident-orchestrator.js");
+          const s = await ORCH.getIncidentSession(im[1]);
+          if (!s) return sendJson(res, 404, { error: "Incident not found" });
+          if (im[2]) {
+            if (!s.investigation) return sendJson(res, 404, { error: "No investigation yet" });
+            res.writeHead(200, { "Content-Type": "text/markdown; charset=utf-8", "Content-Disposition": `attachment; filename=investigation-${s.incidentNumber || s.id}.md` });
+            return res.end(investigationMd(s, s.investigation));
+          }
+          if (req.method === "GET") return sendJson(res, 200, s.investigation || null);
+          if (req.method !== "POST") return sendJson(res, 405, { error: "Method not allowed" });
+          if (enforceRateLimit(req, res, { burst: 4, refillPerSec: 0.05 })) return;
+          return sendJson(res, 200, await runInvestigation(s));
+        } catch (e) { return sendJson(res, e.status || 500, { error: e.message }); }
+      }
     }
     // ── Incident dependencies: where else the image runs · what's inside it · package search · use another cluster's value ──
     {
@@ -12904,6 +12958,12 @@ spec:
         const re = await retryMissingAI();
         const got = re.filter((r) => r.aiAnalysed && r.updated);
         if (got.length) console.log(`[incident-loop] AI root cause found on retry for ${got.length} incident(s)`);
+        // Investigate waiting incidents (new, or older than 30 min), two per tick.
+        if (MCP_MODE !== "spoke") {
+          const { listSessions: LS } = await import("./services/incident-orchestrator.js");
+          const due = (await LS({ cluster: "all" })).filter((x) => ["awaiting_approval", "escalated"].includes(x.state) && (!x.investigation || Date.now() - Date.parse(x.investigation.at) > 30 * 60_000)).slice(0, 2);
+          for (const x of due) await runInvestigation(x).catch((e) => console.error(`[investigation] ${x.id}: ${e.message}`));
+        }
       } catch (e) { console.error("[incident-loop] duplicate merge:", e.message); }
       const extClosed = await reconcileExternalClosures();
       if (extClosed.length) {

@@ -122,3 +122,20 @@ API: `GET /api/intelligence/incident-sessions/:id/insights`, `POST …/insights/
 | `PROBLEM_AUTO=off` | Problem records are raised by hand only. |
 | `WEEKLY_REPORT_DAY` (1 = Monday), `WEEKLY_REPORT_HOUR` (8) | When the weekly report is sent through the notification channels (Teams / Slack / webhook). Channels filtered by event type need `report`. |
 | `WEEKLY_REPORT=off` | Turns the weekly report off. It can still be downloaded from the page. |
+
+## Investigation (step by step, before any fix)
+
+Every waiting incident is investigated the way an experienced SRE would do it. The hub runs it automatically: two incidents per scan, again after 30 minutes. **Run again** in Insights reruns it on demand.
+
+1. **Confirm the symptom.** For example, is it really an OOM kill, or a node eviction or probe kill?
+2. **Check every layer** with real queries: container (limit vs measured use), workload (replicas ready), namespace (quota and LimitRange), node (requests vs allocatable, pressure), cluster (total headroom, largest free block).
+3. **Check context:** what changed (including a limit that Git keeps setting back), the dependencies' health (from the knowledge graph), the same image on other clusters, history and APM.
+4. **Give each step a status:** confirmed / problem / degraded / ruled out / has room / couldn't check, citing the evidence.
+5. **Compare the options.** Each is checked against quota, LimitRange, node and cluster. A fix that would not fit is never recommended; "Make room first" says which layer blocks it.
+6. **Conclude.** The root cause engine writes the conclusion from the steps only, with an automatic plain conclusion if no model answers. "What would change this conclusion" is listed.
+
+Checklists exist for: OOM kill, CrashLoop, pod pending / PVC pending, image pull, node not ready / pressure, volume filling, pod not ready (probes), replicas missing. Anything else gets a general checklist.
+
+Actions: **Approve <recommended option>**, **Use <value> and approve** (a value proven on another cluster), or **Copy command** for manual steps. **Download investigation** gives Markdown.
+
+API: `GET|POST /api/intelligence/incident-sessions/:id/investigation`, `GET …/investigation.md`.

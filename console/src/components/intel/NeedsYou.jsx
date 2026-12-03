@@ -127,6 +127,13 @@ function Card({ s, cluster, busy, onAct, onInsights }) {
         </section>
       </div>
       <SafeToApply s={s} cluster={cluster} />
+      {s.investigation && (
+        <button className="ny-inv" onClick={() => onInsights?.(s.id)} title="Open the full investigation">
+          <b>Investigation</b> {s.investigation.counts.checks} checks · <span className={s.investigation.counts.problems ? "ny-warn" : "ny-ok"}>{s.investigation.counts.problems} problem{s.investigation.counts.problems === 1 ? "" : "s"}</span> · {s.investigation.counts.ruledOut} ruled out
+          {s.investigation.options?.find((o) => o.recommended) && <> · recommends <b>{s.investigation.options.find((o) => o.recommended).title}</b></>}
+          <span className="ny-sp" /><span className="aio-link">View</span>
+        </button>
+      )}
       <footer className="ny-f">
         {gate && rem.command && <button className="vc-btn primary sm" disabled={busy[`${p}/approve`]} onClick={() => onAct(`${p}/approve`, { actor: "operator" }, "Applying the fix — verification and ticket closure follow automatically")}>{busy[`${p}/approve`] ? "…" : "Approve fix"}</button>}
         {gate && rem.command && !s.dryRunOk && <button className="vc-btn sm" disabled={busy[`${p}/dry-run`]} onClick={() => onAct(`${p}/dry-run`, {}, "Dry run complete")}>Dry run</button>}
