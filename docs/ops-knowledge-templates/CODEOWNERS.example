@@ -1,0 +1,10 @@
+# Copy to the root of your ops-knowledge repository as CODEOWNERS.
+# Each folder's owners must approve changes to it, including corrections
+# the product proposes when an SOP no longer matches the cluster.
+
+/sops/platform/             @your-org/team-platform
+/sops/apps/shop/            @your-org/team-shop
+/sops/apps/mlflow/          @your-org/team-data
+/architecture/services/     @your-org/team-architecture
+/architecture/platform/     @your-org/team-platform
+/templates/                 @your-org/team-platform
