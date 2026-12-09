@@ -20,6 +20,7 @@ specific to your organisation and change more often than the product.
 | `CODEOWNERS.example` | Who reviews and approves changes to each folder |
 | `examples/SOP-OCP-014-memory-limits.md` | A filled-in SOP |
 | `examples/service-mlflow.md` | A filled-in service card |
+| `samples/` | A full sample set: pod, deployment, service, namespace, storage, config, network and cluster SOPs; application and platform architecture with Mermaid diagrams; service and cluster cards. See `samples/README.md` |
 
 ## Suggested repository layout
 
