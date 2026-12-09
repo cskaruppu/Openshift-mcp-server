@@ -1,7 +1,7 @@
 # Dashboard — one layout, Needs you strip, richer cards
 
 The Dashboard shows the cluster's **state**; AI Intelligence is where people **act**.
-No widget was removed or moved. The Needs you strip is on the classic Dashboard.
+No widget was removed or moved. The Needs you strip is on both layouts.
 
 | Change | What it does |
 |---|---|

@@ -21,6 +21,7 @@ import { CapacityWidget } from "../components/widgets/CapacityWidget";
 import { GpuOverviewWidget } from "../components/widgets/GpuOverviewWidget";
 import { EmergencyActionsWidget } from "../components/widgets/EmergencyActionsWidget";
 import { CommandCenterBanner } from "../components/commandcenter/CommandCenter";
+import { NeedsYouStrip } from "../components/dashboard/NeedsYouStrip";
 import { useVmGuard, VmVulnsWidget, VmChangesWidget, VmGuardCenter } from "../components/vmguard/VmGuard";
 
 // The Dashboard, new layout — the same widgets as the classic Dashboard
@@ -230,6 +231,7 @@ export function DashboardNext() {
   return (
     <div className="dash dn">
       <CommandCenterBanner />
+      <NeedsYouStrip />
 
       <div className="dn-bar">
         <div className="dn-seg" role="tablist" aria-label="View">
