@@ -53,34 +53,40 @@ const fmt = formatTimestamp;
 
 export function IntelligenceView() {
   const cluster = useActiveCluster();
+  // Which tab is open — data is fetched only for the page on screen (see `on` below).
+  const [activeTab, setActiveTab] = useState("autodetect");
+  const [opsTab, setOpsTab] = useState("needs");
+  const [opsSub, setOpsSub] = useState(null);
+  const [opsInner, setOpsInner] = useState(null);
+  const on = (...tabs) => ({ enabled: tabs.includes(activeTab) });
 
   const { data: intelData, isLoading: intelLoading, isError: intelError, error: intelErr, refetch: refetchIntel } =
-    useClusterQuery("/api/intelligence/dashboard", { refetchInterval: 30_000 });
+    useClusterQuery("/api/intelligence/dashboard", { refetchInterval: 30_000, ...on("insights", "predictions") });
   const { data: alertsData, refetch: refetchAlerts } =
-    useClusterQuery("/api/alerts", { refetchInterval: 20_000 });
+    useClusterQuery("/api/alerts", { refetchInterval: 20_000, ...on("insights") });
   const { data: incData, refetch: refetchInc } =
-    useClusterQuery("/api/incidents?limit=50", { refetchInterval: 30_000 });
+    useClusterQuery("/api/incidents?limit=50", { refetchInterval: 30_000, ...on("incidents") });
   const { data: incStats, refetch: refetchIncStats } =
-    useClusterQuery("/api/incidents/stats?days=30", { refetchInterval: 60_000 });
+    useClusterQuery("/api/incidents/stats?days=30", { refetchInterval: 60_000, ...on("incidents") });
   // Prevent → Coming up (predictions) and Incidents → Recurring problems, for the tab counts.
   const { data: forecastData, refetch: refetchForecast } =
     useClusterQuery("/api/intelligence/forecast?summary=1", { refetchInterval: 120_000 });
   const { data: recurringData } =
-    useClusterQuery("/api/intelligence/recurring", { refetchInterval: 300_000 });
+    useClusterQuery("/api/intelligence/recurring", { refetchInterval: 300_000, enabled: opsTab === "incidents" });
   const forecastN = forecastData?.counts?.soon ?? 0;
   const recurringN = recurringData?.problems?.length ?? 0;
   const { data: rulesData, refetch: refetchRules } =
-    useClusterQuery("/api/intelligence/rules", { refetchInterval: 60_000 });
+    useClusterQuery("/api/intelligence/rules", { refetchInterval: 60_000, ...on("rules") });
   const { data: kbData, refetch: refetchKB } =
-    useClusterQuery("/api/intelligence/kb", { refetchInterval: 60_000 });
+    useClusterQuery("/api/intelligence/kb", { refetchInterval: 60_000, ...on("kb") });
   const { data: playbookData } =
-    useClusterQuery("/api/intelligence/playbook?limit=10&sinceDays=90", { refetchInterval: 120_000 });
+    useClusterQuery("/api/intelligence/playbook?limit=10&sinceDays=90", { refetchInterval: 120_000, ...on("playbook") });
   const { data: silencesData, refetch: refetchSilences } =
-    useClusterQuery("/api/alerts/silences", { refetchInterval: 30_000 });
+    useClusterQuery("/api/alerts/silences", { refetchInterval: 30_000, ...on("insights") });
   const { data: timelineData, refetch: refetchTimeline } =
-    useClusterQuery("/api/change-timeline?window=24h&limit=50", { refetchInterval: 60_000 });
+    useClusterQuery("/api/change-timeline?window=24h&limit=50", { refetchInterval: 60_000, ...on("timeline") });
   const { data: corrData, refetch: refetchCorr } =
-    useClusterQuery("/api/intelligence/correlations", { refetchInterval: 30_000 });
+    useClusterQuery("/api/intelligence/correlations", { refetchInterval: 60_000, ...on("correlation") });
   // Autonomous incident detection (shadow mode) — threshold breaches that WOULD
   // have opened an incident. Read-only; no tickets are raised.
   const { data: detectData, refetch: refetchDetect, isLoading: detectLoading, dataUpdatedAt: detectAt } =
@@ -88,15 +94,15 @@ export function IntelligenceView() {
   // Managed incident sessions (Phase 2) — the approval queue. Polled faster
   // because remediation/verification progresses in the background.
   const { data: sessData, refetch: refetchSessions } =
-    useClusterQuery("/api/intelligence/incident-sessions", { refetchInterval: 10_000 });
+    useClusterQuery("/api/intelligence/incident-sessions", { refetchInterval: 15_000 });
   const { data: incSettingsData, refetch: refetchIncSettings } =
     useClusterQuery("/api/intelligence/incident-settings", { refetchInterval: 120_000 });
   // Duplicate-ticket backlog (read-only sweep of open incidents we raised).
   const { data: dupData, refetch: refetchDupes } =
-    useClusterQuery("/api/intelligence/incident-duplicates", { refetchInterval: 300_000 });
+    useClusterQuery("/api/intelligence/incident-duplicates", { refetchInterval: 300_000, enabled: opsTab === "automation" });
   // Change ledger — every mutation we applied, with its recorded inverse.
   const { data: changeData, refetch: refetchChanges } =
-    useClusterQuery("/api/intelligence/changes", { refetchInterval: 60_000 });
+    useClusterQuery("/api/intelligence/changes", { refetchInterval: 60_000, enabled: opsTab === "incidents" });
 
   const setChatSeed = useChatStore((s) => s.setSeed);
   const setActiveView = useViewStore((s) => s.setActiveView);
@@ -262,10 +268,6 @@ export function IntelligenceView() {
   // into "Needs you" (approvals, escalations) and "Active" (detections).
   const showSub = useCallback((sub, opsAlias) => !focused || autoSub === sub || (!!opsAlias && autoSub === opsAlias), [focused, autoSub]);
 
-  const [activeTab, setActiveTab] = useState(() => (ops ? "autodetect" : "insights"));
-  const [opsTab, setOpsTab] = useState("needs");
-  const [opsSub, setOpsSub] = useState(null);
-  const [opsInner, setOpsInner] = useState(null);
   const goOps = useCallback((tab, sub, inner) => {
     const r = resolveOps(tab, sub, inner);
     setOpsTab(tab); setOpsSub(r.sub); setOpsInner(r.inner);
@@ -589,29 +591,6 @@ export function IntelligenceView() {
     "sub:cross": corrData?.correlationCount || 0, "sub:history": changeData?.changes?.length ?? 0, "sub:rules": rules.length, "sub:kb": kbEntries.length,
   };
   const opsSide = null;
-
-  if (intelLoading) {
-    return (
-      <div className="intel">
-        <div className="intel-loading">
-          <div className="intel-loading-bar"><div className="intel-loading-fill" /></div>
-          <span>Loading intelligence data…</span>
-        </div>
-      </div>
-    );
-  }
-
-  if (intelError) {
-    return (
-      <div className="intel">
-        <div className="intel-err-panel">
-          <div className="intel-err-title">Failed to load intelligence data</div>
-          <div className="intel-err-msg">{String(intelErr?.message || intelErr)}</div>
-          <button className="intel-err-retry" onClick={() => refetchIntel()}>Retry</button>
-        </div>
-      </div>
-    );
-  }
 
   return (
     <div className={"intel" + (ops ? " aio" : "")}>
@@ -1059,7 +1038,7 @@ export function IntelligenceView() {
             <NeedsYou sessions={sessions} detected={detected} detectAt={detectAt} cluster={cluster} busy={busySession}
               onAct={callSession} onAllIncidents={() => goOps("incidents", "all")} onPrevent={() => goOps("prevent", "comingup")} predicted={forecastN} onEngine={() => goOps("automation", "rcaengine")}
               recurring={escalations.filter((e) => !managedSigs.has(e.signature) && !sessions.some((x) => x.state !== "closed" && needsProblemOf(x.signature) && needsProblemOf(x.signature) === needsProblemOf(e.signature)))}
-              onOpenRecurring={(e) => promoteDetection(e)} onInsights={setInsightsId} />
+              onOpenRecurring={(e) => promoteDetection(e)} onInsights={setInsightsId} loading={!sessData || !detectData} />
           )}
           {false && (
             <div className="aio-calm">

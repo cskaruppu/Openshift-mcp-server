@@ -11479,3 +11479,6 @@ body:not(.light-theme) .pl-cat.ai { color: #a98bf2; }
 .cu-h > div:first-child { flex: 1; min-width: 280px; }
 .ist-chip, .ist-q { color: var(--vc-ink-2, var(--text, inherit)); }
 select.ist-chip { padding-right: 8px; }
+.ny-loading b::after { content: ""; display: inline-block; width: 12px; height: 12px; margin-left: 8px; border: 2px solid color-mix(in srgb, #2f7fe0 30%, transparent); border-top-color: #2f7fe0; border-radius: 50%; vertical-align: -1px; animation: ny-spin .8s linear infinite; }
+@keyframes ny-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .ny-loading b::after { animation: none; } }

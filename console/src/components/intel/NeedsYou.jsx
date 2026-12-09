@@ -153,7 +153,7 @@ function Card({ s, cluster, busy, onAct, onInsights }) {
   );
 }
 
-export default function NeedsYou({ sessions, detected, detectAt, cluster, busy, onAct, onAllIncidents, onPrevent, predicted = 0, onEngine, recurring = [], onOpenRecurring, onInsights }) {
+export default function NeedsYou({ sessions, detected, detectAt, cluster, busy, onAct, onAllIncidents, onPrevent, predicted = 0, loading = false, onEngine, recurring = [], onOpenRecurring, onInsights }) {
   const [eng, setEng] = useState(null);
   const [burn, setBurn] = useState({});
   useEffect(() => { call(clusterUrl("/api/intelligence/slo", cluster)).then((j) => setBurn(Object.fromEntries((j.services || []).map((x) => [x.namespace, x.burn])))).catch(() => {}); }, [cluster]);
@@ -179,7 +179,10 @@ export default function NeedsYou({ sessions, detected, detectAt, cluster, busy, 
 
       <FixingCards fixing={n.fixing} onInsights={onInsights} />
 
-      {n.shown.length === 0 && (
+      {n.shown.length === 0 && loading && (
+        <div className="ny-calm ny-loading" role="status"><b>Checking this cluster…</b><span>Reading live problems and fixes waiting for a decision.</span></div>
+      )}
+      {n.shown.length === 0 && !loading && (
         <div className="ny-calm"><b>Nothing needs you right now.</b><span>No live problem on this cluster is waiting for a decision.</span></div>
       )}
       {n.shown.map((s) => <Card key={s.id} s={s} cluster={cluster} busy={busy} onAct={onAct} onInsights={onInsights} />)}

@@ -638,6 +638,30 @@ async function sloStatus(cluster) {
 }
 
 /** Every few minutes: a service burning its budget fast makes its open incident SEV-1 (war room opens). */
+/* ── Page speed: shared caches for the AI Intelligence views ── */
+const _detectCache = new Map(), _detectInflight = new Map();
+const _forecastWarming = new Set();
+const _dependsCache = new Map(); // "cluster|ns|name" → { at, data }
+/** Knowledge-graph dependencies, cached 5 min and never waited on for more than 6 s. */
+async function dependsCached(cluster, ns, name) {
+  const key = `${clusterKeyOf(cluster)}|${ns}|${name}`;
+  const hit = _dependsCache.get(key);
+  if (hit && Date.now() - hit.at < 300_000) return hit.data;
+  const kc = sameCluster(cluster, "local") ? "local" : cluster;
+  const run = graphAsk(kc, `/api/graph/depends?ns=${encodeURIComponent(ns)}&name=${encodeURIComponent(name)}`)
+    .then((d) => { _dependsCache.set(key, { at: Date.now(), data: d }); return d; })
+    .catch((e) => ({ error: e.message }));
+  return Promise.race([run, new Promise((r) => setTimeout(() => r({ pending: true, error: "The knowledge graph is still answering — reopen in a moment" }), 6000))]);
+}
+/** An incident for the lists (Needs you, All incidents): without what only the incident page shows. */
+function lightSession(s) {
+  const { agentLog, warroom, insightsAI, ...rest } = s;
+  const out = { ...rest };
+  if (s.investigation) { const { steps, capacity, ...inv } = s.investigation; out.investigation = inv; }
+  if (s.rca?.trend?.memorySeries) out.rca = { ...s.rca, trend: { ...s.rca.trend, memorySeries: undefined } };
+  return out;
+}
+
 /* ── Prevent → Coming up: predictions for one cluster (measured on the cluster, correlated on the hub) ── */
 const _forecastCache = new Map(); // cluster → { at, data }
 const FORECAST_TTL = () => Number(process.env.FORECAST_CACHE_MS) || 180_000;
@@ -650,7 +674,11 @@ async function forecastState(cluster) {
 async function forecastFor(cluster, { fresh = false } = {}) {
   const key = clusterKeyOf(cluster);
   const hit = _forecastCache.get(key);
-  if (!fresh && hit && Date.now() - hit.at < FORECAST_TTL()) return hit.data;
+  if (!fresh && hit) {
+    // Stale-while-revalidate: answer with the last measurement, refresh behind it.
+    if (Date.now() - hit.at >= FORECAST_TTL() && !_forecastWarming.has(key)) { _forecastWarming.add(key); forecastFor(cluster, { fresh: true }).catch(() => {}).finally(() => _forecastWarming.delete(key)); }
+    return hit.data;
+  }
   const FC = await import("./services/forecast.js");
   const PR = await import("./services/prometheus.js");
   const ORCH = await import("./services/incident-orchestrator.js");
@@ -4240,7 +4268,22 @@ async function startSSE() {
       }
       try {
         const { detectIncidents } = await import("./services/incident-detector.js");
-        const out = await withClusterContext(url, async () => detectIncidents({ cluster: url.searchParams.get("cluster") || "local" }));
+        // One scan per cluster serves every open page for DETECT_CACHE_MS (a full scan reads pods, nodes,
+        // operators and Prometheus); concurrent requests share the scan already running.
+        const dk = clusterKeyOf(url.searchParams.get("cluster") || "local");
+        const hit = _detectCache.get(dk);
+        let out;
+        if (hit && Date.now() - hit.at < (Number(process.env.DETECT_CACHE_MS) || 30_000) && url.searchParams.get("fresh") !== "1") out = hit.data;
+        else {
+          let run = _detectInflight.get(dk);
+          if (!run) {
+            run = withClusterContext(url, async () => detectIncidents({ cluster: url.searchParams.get("cluster") || "local" }))
+              .then((d) => { if (d) _detectCache.set(dk, { at: Date.now(), data: d }); return d; })
+              .finally(() => _detectInflight.delete(dk));
+            _detectInflight.set(dk, run);
+          }
+          out = await run;
+        }
         if (out === null) {
           return sendJson(res, 200, { shadowMode: true, incidents: [], error: "Selected cluster is not reachable." });
         }
@@ -4275,6 +4318,16 @@ async function startSSE() {
         const FC = await import("./services/forecast.js");
         const cluster = requestedCluster(url);
         const ORCH = await import("./services/incident-orchestrator.js");
+        if (req.method === "GET" && url.pathname === "/api/intelligence/forecast" && url.searchParams.get("summary") === "1") {
+          // Tab counts only: answer from what was last measured (however old) and refresh in the background.
+          const k = clusterKeyOf(cluster), hit = _forecastCache.get(k);
+          if ((!hit || Date.now() - hit.at > FORECAST_TTL()) && !_forecastWarming.has(k)) { _forecastWarming.add(k); forecastFor(cluster, { fresh: true }).catch(() => {}).finally(() => _forecastWarming.delete(k)); }
+          if (!hit) return sendJson(res, 200, { counts: null, pending: true });
+          const { st } = await forecastState(cluster);
+          const now = Date.now();
+          const visible = hit.data.predictions.filter((p) => !st.dismissed[p.id] && !(st.snoozed[p.id] && Date.parse(st.snoozed[p.id]) > now) && !st.prevented[p.id]);
+          return sendJson(res, 200, { counts: FC.summarize(visible), at: hit.data.at });
+        }
         if (req.method === "GET" && url.pathname === "/api/intelligence/forecast") {
           const data = await forecastFor(cluster, { fresh: url.searchParams.get("fresh") === "1" });
           const { st } = await forecastState(cluster);
@@ -4366,8 +4419,7 @@ async function startSSE() {
           if (rec.occurrences.length) rec.occurrences[rec.occurrences.length - 1].current = s.id === rec.occurrences[rec.occurrences.length - 1].id;
           let deps = null;
           if (s.namespace && s.target) {
-            try { deps = await graphAsk(sameCluster(s.cluster, "local") ? "local" : s.cluster, `/api/graph/depends?ns=${encodeURIComponent(s.namespace)}&name=${encodeURIComponent(s.target)}`); }
-            catch (e) { deps = { error: e.message }; }
+            deps = await dependsCached(s.cluster, s.namespace, s.target);
           }
           let ai = s.insightsAI || null;
           const stale = !ai || insM[2] === "insights/refresh" || (ai.occurrences !== rec.count);
@@ -4637,8 +4689,9 @@ async function startSSE() {
           cluster: requestedCluster(url),
           state: url.searchParams.get("state") || undefined,
         });
+        const full = url.searchParams.get("full") === "1";
         return sendJson(res, 200, {
-          sessions, freshStart: freshStart ? { ...freshStart, records: undefined } : null,
+          sessions: full ? sessions : sessions.map(lightSession), freshStart: freshStart ? { ...freshStart, records: undefined } : null,
           awaitingApproval: sessions.filter((s) => s.state === "awaiting_approval").length,
           selfHealed: sessions.filter((s) => s.selfHealed).length,
           autoActEnabled: featureFlags.incidentAutoAct(),
