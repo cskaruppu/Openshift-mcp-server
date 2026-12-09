@@ -101,7 +101,15 @@ library changes.
    a step citing a section that was not retrieved is marked "not in any document".
    Without AI the SOP's own steps are used. The prepared, dry-run command always
    replaces the SOP's template command.
-5. **Confidence** (0–100) = documented + proven (verified fixes here and on other
+5. **Which model writes the plan** follows Automation → Root cause engine: Auto =
+   Private AI Factory first, Azure OpenAI if it does not answer. With **second
+   opinion** on, both write a plan from the same passages and are compared by the SOP
+   sections they rely on; when they differ the plan says so and loses 5 points.
+   Azure OpenAI only receives the matched passages, masked. **PCI / restricted
+   namespaces use Private AI Factory only** — if it is unavailable, the plan comes from
+   the SOP itself, never an outside model. The fix areas show the model, the second
+   opinion and 🔒 for restricted incidents.
+6. **Confidence** (0–100) = documented + proven (verified fixes here and on other
    clusters, minus rollbacks) + applies now (workload exists, fits node and quota,
    OpenShift version in the SOP's scope) + dry run / Ops Twin + reversible, 20 each,
    minus penalties. When the SOP's action keeps failing here, the conflict is shown.

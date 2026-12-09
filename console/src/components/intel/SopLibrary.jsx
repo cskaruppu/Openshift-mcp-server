@@ -16,6 +16,7 @@ async function call(path, { method = "GET", body } = {}) {
 }
 const day = (iso) => (iso ? String(iso).slice(0, 10) : "—");
 const SRC = { git: "Git", servicenow: "ServiceNow KB", upload: "Upload", drafted: "Drafted by AI" };
+const ENG = { private: "Private AI Factory", azure: "Azure OpenAI", default: "AI" };
 const PART = [["documented", "Documented"], ["proven", "Proven"], ["applies", "Applies now"], ["dryRun", "Dry run · Ops Twin"], ["reversible", "Reversible"]];
 
 /* ───────────── incident page → Fix ───────────── */
@@ -38,7 +39,7 @@ export function SopFixPlan({ s, id, cluster }) {
   return (
     <div className="sop-plan">
       <div className="sop-h"><div className="ny-k">Checked three ways</div><span className="ny-sp" />
-        <span className="gr-muted">{plan.engine === "SOP" ? "plan from the SOP" : `plan by ${plan.engine === "private" ? "Private AI Factory" : plan.engine === "azure" ? "Azure OpenAI" : "AI"} from the SOP`} · {plan.retrieval?.method === "keyword" ? "keyword search" : `search by meaning (${plan.retrieval?.method})`}</span>
+        <span className="gr-muted">{plan.engine === "SOP" ? "plan from the SOP (no AI model answered)" : `plan by ${ENG[plan.engine] || "AI"}${plan.model ? ` (${plan.model})` : ""} from the SOP`} · {plan.retrieval?.method === "keyword" ? "keyword search" : `search by meaning (${plan.retrieval?.method})`}{plan.restricted ? " · 🔒 PCI / restricted: Private AI Factory only" : ""}</span>
         <button className="vc-btn ghost sm" disabled={busy} onClick={replan}>{busy ? "…" : "Re-check"}</button></div>
       <div className="sop-agree">
         {[["documented", "Documented"], ["proven", "Proven"], ["applies", "Applies now"]].map(([k, l]) => (
@@ -46,6 +47,15 @@ export function SopFixPlan({ s, id, cluster }) {
         ))}
       </div>
       {plan.conflict && <p className="sop-conflict">⚠ {plan.conflict}</p>}
+      {plan.secondOpinion && (
+        <div className={"sop-second " + (plan.secondOpinion.agrees ? "ok" : "no")}>
+          <b>{plan.secondOpinion.agrees ? "✓" : "⚠"} Second opinion · {ENG[plan.secondOpinion.engine] || "second model"}{plan.secondOpinion.model ? ` (${plan.secondOpinion.model})` : ""}</b>
+          <span>{plan.secondOpinion.agrees
+            ? `Planned it from the same SOP sections (${plan.secondOpinion.overlap}% the same).`
+            : `Relies on different sections (${plan.secondOpinion.overlap}% the same)${plan.secondOpinion.onlyOther?.length ? `: ${plan.secondOpinion.onlyOther.join("; ")}` : ""}. Confidence lowered by 5 — check the plan before approving.`}</span>
+          {plan.secondOpinion.summary && !plan.secondOpinion.agrees && <span className="gr-muted">Its fix: {plan.secondOpinion.summary}</span>}
+        </div>
+      )}
       <div className="sop-g">
         <section className="vc-card">
           <div className="ny-k">Fix plan <span>{plan.steps.length} step{plan.steps.length === 1 ? "" : "s"}{plan.rollback?.length ? " · rollback ready" : ""}</span></div>
@@ -169,7 +179,7 @@ export default function SopLibrary({ cluster }) {
       </div>
       <div className="sop-rag">
         <b>Search</b> {d.rag.embeddings ? <>by meaning with <b>{d.rag.model}</b> on Private AI Factory ({d.rag.vectors} passages) + keywords</> : <>by keywords — set <code>PRIVATE_AI_EMBED_URL</code> for search by meaning (bge-m3)</>}
-        {d.rag.rerank ? " · re-ranked" : ""} · documents stay on your network
+        {d.rag.rerank ? " · re-ranked" : ""} · indexed on your network; Azure OpenAI only sees the matched passages, masked, and never for PCI / restricted namespaces
         <span className="ny-sp" />
         <span className="gr-muted">{d.sources.length ? `${d.sources.length} source${d.sources.length === 1 ? "" : "s"} · ${d.sources.map((x) => x.kind === "git" ? (x.repo || "").split("/").slice(-1)[0] : "ServiceNow").join(", ")}` : "No source connected"} — Settings → Integrations → Knowledge sources</span>
       </div>

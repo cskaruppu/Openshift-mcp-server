@@ -122,6 +122,11 @@ function Card({ s, cluster, busy, onAct, onInsights }) {
               {plan && !plan.checks?.documented?.ok && <span className="ny-chip none" title="No SOP covers this problem yet; a draft SOP is created once the fix is verified">no SOP yet</span>}
               {plan?.checks?.proven?.ok && <span className="ny-chip ok">✓ {plan.checks.proven.text}</span>}
               {s.dryRunOk ? <span className="ny-chip ok">✓ dry run passed</span> : rem.command && <span className="ny-chip">dry run not run yet</span>}
+              {plan && plan.engine !== "SOP" && <span className="ny-chip ai" title={plan.model ? `Model: ${plan.model}` : ""}>✍ {ENGINE_SHORT[plan.engine] || "AI"}{plan.model ? ` · ${plan.model}` : ""}</span>}
+              {plan?.secondOpinion && (plan.secondOpinion.agrees
+                ? <span className="ny-chip ok" title={plan.secondOpinion.summary || ""}>✓ {ENGINE_SHORT[plan.secondOpinion.engine] || "second model"} agrees</span>
+                : <span className="ny-chip none" title={plan.secondOpinion.summary || ""}>⚠ {ENGINE_SHORT[plan.secondOpinion.engine] || "second model"} sees it differently</span>)}
+              {plan?.restricted && <span className="ny-chip" title="PCI / restricted namespace: only Private AI Factory may see this incident's data">🔒 kept on Private AI Factory</span>}
               {!plan && <span className="ny-chip">matching your SOPs…</span>}
             </div>
             {plan?.conflict && <p className="ny-warn ny-conflict">⚠ {plan.conflict}</p>}

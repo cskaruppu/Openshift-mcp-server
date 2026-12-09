@@ -376,3 +376,17 @@ ${ev.join("\n") || "1. **Check:** the evidence the incident was raised on."}
 - Owner to be set.
 `;
 }
+
+/**
+ * Two models' plans from the same passages: do they rely on the same SOP sections?
+ * Agree when most cited sections are shared (or neither cites any).
+ */
+export function comparePlans(a, b) {
+  if (!a || !b) return null;
+  const cites = (p) => new Set(p.steps.filter((x) => x.quote).map((x) => `${x.quote.docId} ${x.quote.section}`));
+  const A = cites(a), B = cites(b);
+  const both = [...A].filter((x) => B.has(x)).length, union = new Set([...A, ...B]).size;
+  const overlap = union ? both / union : 1;
+  const extra = b.steps.filter((x) => !x.quote || !A.has(`${x.quote.docId} ${x.quote.section}`)).map((x) => x.title).slice(0, 2);
+  return { agrees: overlap >= 0.5, overlap: Math.round(overlap * 100), onlyOther: extra };
+}

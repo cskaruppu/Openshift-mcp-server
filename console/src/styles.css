@@ -11536,3 +11536,7 @@ select.ist-chip { padding-right: 8px; }
 .sop-srcs a, .sop-doc a:not(.vc-btn) { color: #5b9cf0; font-weight: 700; text-decoration: none; }
 .sop-srcs a:hover { text-decoration: underline; }
 .sop-ks-r { flex-wrap: nowrap; } .sop-ks-t { flex: 1; min-width: 0; overflow-wrap: anywhere; } .sop-ks-r .vc-btn { flex-shrink: 0; }
+.ny-chip.ai { color: #8b5cf6; border-color: color-mix(in srgb, #8b5cf6 35%, transparent); background: color-mix(in srgb, #8b5cf6 10%, transparent); }
+.sop-second { display: flex; flex-direction: column; gap: 3px; margin: 0 0 10px; padding: 9px 12px; border-radius: 10px; border: 1px solid var(--vc-line); font-size: .8rem; }
+.sop-second.ok { border-color: color-mix(in srgb, #22a05a 40%, transparent); background: color-mix(in srgb, #22a05a 7%, transparent); } .sop-second.ok b { color: #16884a; }
+.sop-second.no { border-color: color-mix(in srgb, #dea02e 45%, transparent); background: color-mix(in srgb, #dea02e 9%, transparent); } .sop-second.no b { color: #9a6a10; }

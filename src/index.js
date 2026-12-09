@@ -432,12 +432,30 @@ const clusterKeyOf = (c) => (sameCluster(c, "local") ? "local" : String(c || "lo
 const problemAutoAfter = () => (String(process.env.PROBLEM_AUTO || "on").toLowerCase() === "off" ? null : Math.max(2, Number(process.env.PROBLEM_AUTO_AFTER) || 3));
 
 /** Ask the cluster's root cause engine (Auto: private first, then Azure) for JSON. */
-async function engineJSON(cluster, { prompt, system, maxTokens = 700 }) {
+/** The engines the root cause engine would use for this incident, in order (PCI / restricted → private only). */
+async function engineOrder(cluster, { restricted = false, severity = null } = {}) {
+  const RCAE = await import("./services/rca-engine.js");
+  const avail = await RCAE.availability();
+  const pl = RCAE.plan(await RCAE.getSettings(cluster), { restricted, severity, avail });
+  return { ...pl, avail };
+}
+/** Incident facts that decide which model may see the data. */
+const engineCtx = (s) => ({ restricted: !!s?.rca?.engine?.restricted || /pci|restricted/i.test(String(s?.rca?.impactFacts?.dataClass || s?.dataClass || "")), severity: s?.severity || null });
+/**
+ * JSON from the root cause engine's models, following its rules: Auto = Private AI
+ * Factory first, Azure OpenAI next (masked); PCI / restricted namespaces never leave
+ * the network. `only` asks one engine. Returns { ...answer, engine, model } or null.
+ */
+async function engineJSON(cluster, { prompt, system, maxTokens = 700, restricted = false, severity = null, only = null }) {
   const RCAE = await import("./services/rca-engine.js");
   const { classifyJSON } = await import("./services/llm.js");
   const { redactString } = await import("./services/redaction.js");
-  const pl = RCAE.plan(await RCAE.getSettings(cluster), { avail: await RCAE.availability() });
-  for (const eng of pl.order.length ? pl.order : [null]) {
+  const pl = await engineOrder(cluster, { restricted, severity });
+  let order = only ? pl.order.filter((e) => e === only) : pl.order;
+  // Restricted data with no private model available: no AI rather than an outside one.
+  if (!order.length && (pl.restricted || only)) return null;
+  if (!order.length) order = [null];
+  for (const eng of order) {
     const o = eng ? await RCAE.optsFor(eng) : { tier: "deep" };
     if (!o) continue;
     try {
@@ -445,14 +463,14 @@ async function engineJSON(cluster, { prompt, system, maxTokens = 700 }) {
         classifyJSON({ prompt: eng === "azure" ? RCAE.maskForExternal(prompt, redactString) : prompt, system, maxTokens, ...o }),
         new Promise((_, j) => setTimeout(() => j(new Error("timed out")), 60_000)),
       ]);
-      if (r) return { ...r, engine: eng || "default" };
+      if (r) return { ...r, engine: eng || "default", model: eng ? pl.avail?.[eng]?.model || null : null };
     } catch { /* next engine */ }
   }
   return null;
 }
 async function incidentNarrative(s, rec, deps) {
   const INS = await import("./services/incident-insights.js");
-  const r = await engineJSON(s.cluster, {
+  const r = await engineJSON(s.cluster, { ...engineCtx(s),
     prompt: INS.narrativePrompt(s, rec, deps),
     system: "You are a senior SRE. Use ONLY the evidence and history given; cite evidence ids like [E1]. Never invent changes, metrics or names. Output JSON only.",
   });
@@ -469,7 +487,7 @@ async function incidentAsk(s, question) {
 History: ${(s.insightsAI?.whyRecurring) || "n/a"}
 EVIDENCE:
 ${items.map((e) => `[${e.id}] ${e.text}`).join("\n") || "(none)"}`;
-  const r = await engineJSON(s.cluster, {
+  const r = await engineJSON(s.cluster, { ...engineCtx(s),
     prompt: `${ctx}\n\nQuestion: ${question}\n\nAnswer ONLY from the evidence above, citing ids. If the evidence does not answer it, say what is missing and how to check it. Respond with JSON {"answer": "2-5 sentences"}.`,
     system: "You answer questions about one incident using only its evidence. Output JSON only.", maxTokens: 500,
   });
@@ -521,7 +539,7 @@ async function runInvestigation(s) {
   const inv = IV.investigate(facts);
   let conclusion = null, by = "rules";
   try {
-    const r = await engineJSON(s.cluster, { prompt: IV.conclusionPrompt(s, inv), system: "You are a senior SRE concluding an investigation. Use only the checks given; cite evidence ids already shown. No new facts. Output JSON only.", maxTokens: 350 });
+    const r = await engineJSON(s.cluster, { ...engineCtx(s), prompt: IV.conclusionPrompt(s, inv), system: "You are a senior SRE concluding an investigation. Use only the checks given; cite evidence ids already shown. No new facts. Output JSON only.", maxTokens: 350 });
     const ids = new Set((s.rca?.evidenceItems || []).map((e) => e.id));
     const bad = (String(r?.conclusion || "").match(/\[([A-Z]\d{1,3})\]/g) || []).some((x) => !ids.has(x.slice(1, -1)));
     if (r?.conclusion && !bad) { conclusion = r.conclusion; by = r.engine; }
@@ -683,14 +701,23 @@ async function sopPlanFor(s, { ai = true } = {}) {
   let workloadExists = null;
   const plural = { deployment: "deployments", statefulset: "statefulsets", daemonset: "daemonsets" }[String(s.remediation?.workloadKind || "deployment").toLowerCase()];
   if (s.namespace && s.target && plural) workloadExists = await inCluster(s.cluster, () => ocpGet(`/apis/apps/v1/namespaces/${s.namespace}/${plural}/${s.target}`).then(() => true).catch((e) => (/404|not found/i.test(e?.message || "") ? false : null))).catch(() => null);
-  let aiPlan = null, engine = null;
+  // The plan from the root cause engine's models. Auto: Private AI Factory writes it; with
+  // "second opinion" on, Azure OpenAI (masked passages) writes one too and they are compared.
+  // PCI / restricted namespaces: Private AI Factory only.
+  let aiPlan = null, engine = null, model = null, second = null;
+  const ctx = engineCtx(s);
   if (ai && r.hits.length) {
-    try {
-      const out = await engineJSON(s.cluster, { prompt: RAG.planPrompt(s, r.hits), system: "You are a senior SRE writing a fix plan from the organisation's own SOPs. Cite only the documents given. Never invent commands. Output JSON only.", maxTokens: 600 });
-      aiPlan = RAG.validateAiPlan(out, r.hits); engine = out?.engine || null;
-    } catch { /* plan from the SOP itself */ }
+    const ord = await engineOrder(s.cluster, ctx).catch(() => ({ order: [] }));
+    const ask = (only) => engineJSON(s.cluster, { ...ctx, only, prompt: RAG.planPrompt(s, r.hits), system: "You are a senior SRE writing a fix plan from the organisation's own SOPs. Cite only the documents given. Never invent commands. Output JSON only.", maxTokens: 600 }).catch(() => null);
+    const [first, other] = await Promise.all([ask(ord.order?.[0] || null), ord.secondOpinion && ord.order?.[1] ? ask(ord.order[1]) : null]);
+    const p1 = RAG.validateAiPlan(first, r.hits), p2 = RAG.validateAiPlan(other, r.hits);
+    if (p1) { aiPlan = p1; engine = first.engine; model = first.model; }
+    else if (p2) { aiPlan = p2; engine = other.engine; model = other.model; }
+    if (p1 && p2) { const c = RAG.comparePlans(p1, p2); second = { engine: other.engine, model: other.model, ...c, summary: p2.summary }; }
   }
-  const plan = { ...RAG.planFix(s, { hits: r.hits, docs, proven, workloadExists, version, ai: aiPlan }), retrieval: { method: r.method, considered: r.considered, query: r.query.slice(0, 200) }, engine: aiPlan ? engine : "SOP", library: LIB.libraryVersion() };
+  const plan = { ...RAG.planFix(s, { hits: r.hits, docs, proven, workloadExists, version, ai: aiPlan }), retrieval: { method: r.method, considered: r.considered, query: r.query.slice(0, 200) },
+    engine: aiPlan ? engine : "SOP", model, secondOpinion: second, restricted: ctx.restricted, library: LIB.libraryVersion() };
+  if (second && !second.agrees) { plan.confidence.penalties.push({ points: 5, why: `${second.engine === "azure" ? "Azure OpenAI" : "the second model"} planned it differently` }); plan.confidence.total = Math.max(0, plan.confidence.total - 5); }
   await ORCH.saveInsights(s.id, { sopPlan: plan });
   return plan;
 }
@@ -4668,7 +4695,7 @@ async function startSSE() {
           const b = await readJsonBody(req).catch(() => ({}));
           if (sm[2] === "warroom") return sendJson(res, 200, { warroom: await ORCH.warRoomSay(s.id, { who, text: String(b.text || "").slice(0, 800) }) });
           if (b.action === "draft") {
-            const r = await engineJSON(s.cluster, { system: "You write short, calm customer status updates for an IT service. No internal names, hosts, commands or blame. Output JSON only.",
+            const r = await engineJSON(s.cluster, { ...engineCtx(s), system: "You write short, calm customer status updates for an IT service. No internal names, hosts, commands or blame. Output JSON only.",
               prompt: `Incident: ${s.title}. Impact: ${s.rca?.impact || s.signal}. State: ${s.state}${s.resolvedAt ? ` (resolved ${s.resolvedAt})` : ""}. Started: ${s.detectedAt}.\nWrite a 1-2 sentence status update for customers (what was affected, current status, no technical detail). JSON: {"text": "..."}` });
             if (!r?.text) return sendJson(res, 503, { error: "No AI model answered" });
             return sendJson(res, 200, await ORCH.setStatusUpdate(s.id, { text: r.text, draftedAt: new Date().toISOString(), engine: r.engine, publishedBy: null }));

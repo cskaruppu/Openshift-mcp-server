@@ -2,7 +2,7 @@ import { describe, it, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { parseDocument, sectionsOf, maskSecrets, htmlToMarkdown, saveDocument, listDocuments, syncSource, decideDraft, getDocument, _resetSopLibrary } from "../../src/services/sop-library.js";
-import { retrieve, planFix, validateAiPlan, driftCheck, draftFromFix, fill, allows, versionOk, provenOf, docApplies } from "../../src/services/sop-rag.js";
+import { retrieve, planFix, validateAiPlan, driftCheck, draftFromFix, fill, allows, versionOk, provenOf, docApplies, comparePlans } from "../../src/services/sop-rag.js";
 
 const SOP = readFileSync(new URL("../../docs/ops-knowledge-templates/examples/SOP-OCP-014-memory-limits.md", import.meta.url), "utf8");
 const CARD = readFileSync(new URL("../../docs/ops-knowledge-templates/examples/service-mlflow.md", import.meta.url), "utf8");
@@ -112,6 +112,14 @@ describe("SOP RAG: retrieval and the fix plan", () => {
     assert.deepEqual(v.steps.map((x) => x.aiAdded), [false, true, true]);
     const p = planFix(session, { hits: r.hits, docs, ai: v, workloadExists: true });
     assert.ok(p.confidence.penalties.some((x) => x.why === "2 steps not in any document"));
+  });
+  it("compares two models' plans by the SOP sections they rely on", () => {
+    const q = (sec) => ({ docId: "SOP-OCP-014", section: sec, text: "x" });
+    const a = { steps: [{ title: "Size", quote: q("§3") }, { title: "Git", quote: q("§5") }] };
+    assert.equal(comparePlans(a, { steps: [{ title: "Size", quote: q("§3") }, { title: "Git", quote: q("§5") }, { title: "Watch", quote: null }] }).agrees, true);
+    const d = comparePlans(a, { steps: [{ title: "Restart it", quote: { docId: "RB-07", section: "§3", text: "x" } }] });
+    assert.equal(d.agrees, false); assert.equal(d.overlap, 0); assert.deepEqual(d.onlyOther, ["Restart it"]);
+    assert.equal(comparePlans(a, null), null);
   });
   it("fills placeholders from the incident", () => {
     assert.equal(fill("oc set resources {kind}/{workload} -n {namespace} -c {container} --limits=memory={limit}Mi", session), "oc set resources deployment/mlflow-server -n mlflow -c server --limits=memory=576Mi");
