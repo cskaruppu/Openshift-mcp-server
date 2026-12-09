@@ -24,6 +24,61 @@ const sevColor = (s) => {
   return "#22c55e";
 };
 
+const fmtMoney = (v, cur = "₹") => (v == null ? "—" : `${cur} ${cur === "₹" && v >= 100000 ? `${(v / 100000).toFixed(1)} L` : Math.round(v).toLocaleString()}`);
+
+/** What the reclaimable resources cost per month, with the rates an admin sets here. */
+function Savings({ d }) {
+  const { data, refetch } = useClusterQuery("/api/dashboard/x/cost-rates", { refetchInterval: 600_000, staleTime: 600_000 });
+  const [edit, setEdit] = useState(null);
+  const r = data?.rates || {};
+  const cores = (d.reclaimCpu || 0) / 1000, gi = d.reclaimMemGi || 0;
+  const total = (r.cpuCoreHour ? cores * r.cpuCoreHour * 730 : 0) + (r.memGiBHour ? gi * r.memGiBHour * 730 : 0);
+  const set = r.cpuCoreHour || r.memGiBHour;
+  const save = async () => {
+    try { const res = await fetch("/api/dashboard/x/cost-rates", { method: "PUT", credentials: "same-origin", headers: { "Content-Type": "application/json" }, body: JSON.stringify(edit) }); const j = await res.json(); if (!res.ok) throw new Error(j.error || "Save failed"); showToast("Cost rates saved", "ok"); setEdit(null); refetch(); }
+    catch (e) { showToast(e.message, "err"); }
+  };
+  return (
+    <div className="ro-savings">
+      {set ? <><b>{fmtMoney(total, r.currency)}</b><span>a month could be saved by right-sizing · {cores.toFixed(1)} CPU cores and {gi} GiB memory asked for but not used</span></>
+        : <span>Set cost rates to see what the unused CPU and memory cost per month.</span>}
+      {data?.canManage && !edit && <button className="ro-refresh-btn" onClick={() => setEdit({ currency: r.currency || "₹", cpuCoreHour: r.cpuCoreHour ?? "", memGiBHour: r.memGiBHour ?? "", gpuHour: r.gpuHour ?? "" })}>{set ? "Cost rates" : "Set cost rates"}</button>}
+      {edit && (
+        <div className="ro-rates">
+          <label>Currency <input value={edit.currency} maxLength={4} onChange={(e) => setEdit({ ...edit, currency: e.target.value })} /></label>
+          <label>per CPU core-hour <input type="number" min="0" step="0.01" value={edit.cpuCoreHour} onChange={(e) => setEdit({ ...edit, cpuCoreHour: e.target.value })} /></label>
+          <label>per GiB memory-hour <input type="number" min="0" step="0.01" value={edit.memGiBHour} onChange={(e) => setEdit({ ...edit, memGiBHour: e.target.value })} /></label>
+          <label>per GPU-hour <input type="number" min="0" step="0.01" value={edit.gpuHour} onChange={(e) => setEdit({ ...edit, gpuHour: e.target.value })} /></label>
+          <button className="ro-ai-btn" onClick={save}>Save</button><button className="ro-refresh-btn" onClick={() => setEdit(null)}>Cancel</button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** Right-size through Git: a pull request when Argo CD manages the workload, otherwise the command to run. */
+function RightSize({ p, cluster }) {
+  const [busy, setBusy] = useState(false);
+  const [out, setOut] = useState(null);
+  if (!p.cpuRecommend && !p.memRecommend) return null;
+  const go = async () => {
+    setBusy(true);
+    try {
+      const res = await fetch(clusterUrl("/api/dashboard/x/rightsize", cluster), { method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ namespace: p.ns, name: p.name, cpuRecommend: p.cpuRecommend, memRecommend: p.memRecommend, container: p.container || null }) });
+      const j = await res.json(); if (!res.ok) throw new Error(j.error || "Failed");
+      setOut(j); if (j.pr) showToast(`Pull request #${j.pr.number} opened`, "ok");
+    } catch (e) { showToast(e.message, "err"); }
+    setBusy(false);
+  };
+  return (
+    <div className="ro-rightsize">
+      {!out && <button className="ro-ai-btn" disabled={busy} onClick={go}>{busy ? "Preparing…" : "Right-size by Git PR"}</button>}
+      {out?.pr && <span>✓ Pull request <a href={out.pr.url} target="_blank" rel="noreferrer">#{out.pr.number}</a> on {out.app} — merge to apply; Argo CD rolls it out.</span>}
+      {out && !out.pr && <span>{out.note}{out.command && <code>{out.command}</code>}</span>}
+    </div>
+  );
+}
+
 export function ResourceOptimizationWidget() {
   const cluster = useActiveCluster();
   const { data, isLoading, isError, error, refetch } = useClusterQuery(
@@ -198,6 +253,8 @@ export function ResourceOptimizationWidget() {
         <div className="ro-headroom-bench">Best practice: 20–40% headroom (Google SRE)</div>
       </div>
 
+      <Savings d={d} />
+
       {/* Right-Sizing Opportunities */}
       {problems.length > 0 && (
         <div className="ro-problems">
@@ -248,6 +305,7 @@ export function ResourceOptimizationWidget() {
                       </div>
                     )}
                     {p.detail && <div className="ro-problem-note">{p.detail}</div>}
+                    <RightSize p={p} cluster={cluster} />
                   </div>
                 )}
               </div>

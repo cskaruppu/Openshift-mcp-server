@@ -150,6 +150,31 @@ function HealthValue({ health }) {
 }
 
 /**
+ * Allocated but idle: pods holding GPUs that are under 10% busy now — the main
+ * GPU waste — with what that costs per month at the configured GPU rate.
+ */
+function IdleGpus({ inv, gpus }) {
+  const { data: rates } = useClusterQuery("/api/dashboard/x/cost-rates", { refetchInterval: 600_000, staleTime: 600_000 });
+  const byUuid = new Map(gpus.filter((g) => g.uuid).map((g) => [g.uuid, g]));
+  const idle = (inv.consumers || []).map((c) => {
+    const u = (c.cards || []).map((x) => byUuid.get(x)?.utilPct).filter((v) => v != null);
+    return { ...c, util: u.length ? Math.round(u.reduce((a, b) => a + b, 0) / u.length) : null, n: c.cards?.length || c.gpus || 1 };
+  }).filter((c) => c.util != null && c.util < 10);
+  if (!idle.length) return null;
+  const n = idle.reduce((a, c) => a + c.n, 0);
+  const r = rates?.rates;
+  const month = r?.gpuHour ? Math.round(n * r.gpuHour * 730) : null;
+  const fmt = (v) => `${r?.currency || "₹"} ${v >= 100000 && (r?.currency || "₹") === "₹" ? `${(v / 100000).toFixed(1)} L` : v.toLocaleString()}`;
+  return (
+    <div className="gpu-idle" style={{ gridColumn: "1 / -1" }}>
+      <b>{n} GPU{n === 1 ? "" : "s"} allocated but idle</b>
+      <span>under 10% busy now: {idle.slice(0, 4).map((c) => `${c.namespace}/${c.pod}`).join(", ")}{idle.length > 4 ? ` +${idle.length - 4} more` : ""} — free them, or move small jobs to a MIG slice.</span>
+      <em>{month != null ? `≈ ${fmt(month)} a month` : "set a GPU cost rate in Resource Optimization to see the cost"}</em>
+    </div>
+  );
+}
+
+/**
  * Who holds which card: node → card → pods, with the GPU memory each pod
  * reserved and how full the card is. With HAMi the pod record names the card;
  * without sharing (or without HAMi's record) pods are grouped by node.
@@ -489,6 +514,7 @@ export function GpuOverviewWidget() {
           {/* Who holds the GPUs, and who is waiting for them */}
           {(data.inventory?.consumers?.length > 0 || data.inventory?.pending?.length > 0) && (
             <div style={{ display: "grid", gap: 10, gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))" }}>
+              {data.inventory.consumers?.length > 0 && <IdleGpus inv={data.inventory} gpus={gpus} />}
               {data.inventory.consumers?.length > 0 && <CardHolders inv={data.inventory} gpus={gpus} />}
               {data.inventory.pending?.length > 0 && (
                 <div style={{ border: "1px solid color-mix(in srgb, #f59e0b 35%, transparent)", borderRadius: 10, overflow: "hidden" }}>

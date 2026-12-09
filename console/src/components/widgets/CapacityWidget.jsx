@@ -47,6 +47,46 @@ function Gauge({ value, label, sub }) {
   );
 }
 
+/** One bar: actually used, requested (marker), limits (marker; over 100% = overcommitted). */
+function PlanBar({ label, used, req, lim }) {
+  const at = (v) => `${Math.min(100, Math.max(0, v || 0))}%`;
+  return (
+    <div className="cap-plan-row">
+      <span>{label}</span>
+      <div className="cap-plan-bar" title={`used ${used ?? "—"}% · requested ${req ?? "—"}% · limits ${lim ?? "—"}% of allocatable`}>
+        <i className="u" style={{ width: at(used) }} />
+        {req != null && <i className="r" style={{ left: at(req) }} />}
+        {lim != null && <i className={"l" + (lim > 100 ? " over" : "")} style={{ left: lim > 100 ? "calc(100% - 3px)" : at(lim) }} />}
+      </div>
+      <small>used {used ?? "—"} · req {req ?? "—"} · lim {lim ?? "—"}%</small>
+    </div>
+  );
+}
+function CapacityPlan() {
+  const { data: p } = useClusterQuery("/api/dashboard/x/capacity-plan", { refetchInterval: 120_000, staleTime: 60_000 });
+  const openIntel = useViewStore((st) => st.openIntel);
+  if (!p) return null;
+  if (!p.available) return <div className="cap-block"><div className="cap-block-title">Capacity plan</div><div className="cap-note">Not available: {p.reason || "Prometheus not reachable"}</div></div>;
+  const n1 = p.nPlusOnePct;
+  return (
+    <div className="cap-block cap-plan">
+      <div className="cap-block-title">Capacity plan
+        <button className="cap-block-action" onClick={() => openIntel("prevent", "comingup")}>Forecast in Prevent →</button></div>
+      <div className="cap-plan-head">
+        <b>{p.runwayDays != null ? `${p.runwayDays} days` : "Not growing"}</b>
+        <span>{p.runwayDays != null ? `until memory requests fill the nodes at today's growth (+${p.growthGiPerDay} Gi/day)` : "memory requests did not grow over the last 7 days"}</span>
+      </div>
+      <PlanBar label="Memory" {...{ used: p.memory.usedPct, req: p.memory.reqPct, lim: p.memory.limPct }} />
+      <PlanBar label="CPU" {...{ used: p.cpu.usedPct, req: p.cpu.reqPct, lim: p.cpu.limPct }} />
+      <div className="cap-plan-legend"><span><i className="u" />actually used</span><span><i className="r" />requested</span><span><i className="l" />limits (over 100% = overcommitted)</span></div>
+      <div className="cap-chips">
+        <div className={"cap-chip" + (n1 != null && n1 >= 90 ? " hot" : "")} style={n1 >= 100 ? { "--chip-c": "#ef4444" } : n1 >= 90 ? { "--chip-c": "#f59e0b" } : {}}><span className="cap-chip-n">{n1 != null ? `${n1}%` : "—"}</span><span className="cap-chip-k">memory requested if the largest node ({p.largestGi} Gi) fails</span></div>
+        <div className="cap-chip"><span className="cap-chip-n">{p.askedNotUsedGi} Gi</span><span className="cap-chip-k">asked for but not used</span></div>
+      </div>
+    </div>
+  );
+}
+
 /** Requested-vs-allocatable bar — the overcommit / capacity-planning signal. */
 function HeadroomBar({ label, requestedPct, headroomPct }) {
   const reqTone = headroomTone(headroomPct);
@@ -191,6 +231,9 @@ export function CapacityWidget() {
               <div className="cap-note">{view.noLimits} pod{view.noLimits === 1 ? "" : "s"} without resource limits</div>
             )}
           </div>
+
+          {/* Plan: used vs requested vs limits, runway, room if one node fails */}
+          <CapacityPlan />
 
           {/* Pod failures by reason */}
           <div className="cap-block">

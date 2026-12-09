@@ -276,6 +276,14 @@ export function IntelligenceView() {
     if (r.autoSub) setAutoSub(r.autoSub);
     if (r.autoSub === "policy") openIncSettings();
   }, [openIncSettings]);
+  // Links from the Dashboard (Needs you strip, cards) open the right page.
+  const intelTarget = useViewStore((s) => s.intelTarget);
+  const clearIntelTarget = useViewStore((s) => s.clearIntelTarget);
+  useEffect(() => {
+    if (!intelTarget) return;
+    goOps(intelTarget.tab, intelTarget.sub, intelTarget.inner);
+    clearIntelTarget();
+  }, [intelTarget?.at]); // eslint-disable-line react-hooks/exhaustive-deps
   // Deep links: ?intel=incident&session=<id> opens the incident; ?intel=prevent opens Prevent → Coming up.
   useEffect(() => {
     let q; try { q = new URLSearchParams(window.location.search); } catch { return; }

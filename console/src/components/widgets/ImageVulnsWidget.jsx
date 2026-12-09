@@ -20,6 +20,11 @@ export function ImageVulnsWidget() {
   const [focus, setFocus] = useState(null);
   const [scanning, setScanning] = useState(false);
   const model = useMemo(() => (data && data.available !== false ? normalize(data) : null), [data]);
+  // Trend of "Fix now" (one value a day, kept on the hub) and who owns each namespace.
+  const fixNow = model ? model.tiers["fix-now"] || 0 : null;
+  const { data: trend } = useClusterQuery(`/api/dashboard/x/trend?metric=vulnFixNow&value=${fixNow ?? ""}`, { enabled: fixNow != null, refetchInterval: 3_600_000, staleTime: 3_600_000 });
+  const { data: ownersData } = useClusterQuery("/api/dashboard/x/owners", { refetchInterval: 600_000, staleTime: 600_000 });
+  const owners = ownersData?.owners || {};
   const clearFocus = useCallback(() => setFocus(null), []);
   // The Command Center's Act 3 links here.
   useEffect(() => {
@@ -73,7 +78,7 @@ export function ImageVulnsWidget() {
 
       <div className="vcw-kpis">
         <button className="vcw-kpi hot" style={{ "--k": tierVar("fix-now") }} onClick={() => setOpen(true)} title={`${TIER_LABEL["fix-now"]}: known exploited, or a fixable Critical that is exposed or very likely to be exploited`}>
-          <span>Fix now</span><b>{m.tiers["fix-now"] || 0}</b><em>images</em>
+          <span>Fix now</span><b>{m.tiers["fix-now"] || 0}</b><em>images{trend?.delta != null && trend.delta !== 0 ? <i className={"vcw-trend " + (trend.delta < 0 ? "down" : "up")}>{trend.delta < 0 ? "▼" : "▲"} {Math.abs(trend.delta)} vs last week</i> : trend?.delta === 0 ? <i className="vcw-trend">= last week</i> : null}</em>
         </button>
         <div className="vcw-kpi" style={{ "--k": "var(--vc-crit)" }}><span>Known exploited</span><b>{m.kevCves}</b><em>CVEs in CISA KEV</em></div>
         <div className="vcw-kpi"><span>Exposed</span><b>{m.runtimeKnown ? m.exposedImages : "—"}</b><em>{m.runtimeKnown ? "images reachable from outside" : "runtime unknown"}</em></div>
@@ -100,6 +105,7 @@ export function ImageVulnsWidget() {
             <button key={key + (img.cluster || "")} className="vcw-row" onClick={() => { setFocus(key); setOpen(true); }}>
               <TierBadge tier={img.priority.tier} size="sm" />
               <ImageName image={key} cluster={img.cluster} />
+              {owners[img.namespace] && <span className="vcw-owner" title={`Owner of namespace ${img.namespace}`}>{owners[img.namespace]}</span>}
               <FactorChips factors={(img.priority.factors || []).filter((f) => f.key !== "fixable")} max={2} />
               <SevBar c={img.critical} h={img.high} m={img.medium} l={img.low} width={56} />
               <span className="vcw-chev" aria-hidden="true">›</span>

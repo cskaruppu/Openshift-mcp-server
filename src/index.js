@@ -741,6 +741,8 @@ async function sopSyncAll() {
   for (const src of (await LIB.listSources()).filter((x) => x.enabled !== false)) await LIB.syncSource(src, { embed: await sopEmbedFn() }).catch((e) => console.error(`[sop] ${src.id}: ${e.message}`));
 }
 
+const _dashOwners = new Map(), _dashCap = new Map();
+const GiB_ = 1073741824;
 /* ── Page speed: shared caches for the AI Intelligence views ── */
 const _detectCache = new Map(), _detectInflight = new Map();
 const _forecastWarming = new Set();
@@ -4401,6 +4403,88 @@ async function startSSE() {
     // ── Autonomous incident sessions (Phase 2) ────────────────────────────
     // Managed lifecycle: promote a detection → RCA → ServiceNow INC → fix →
     // dry-run → AWAITING_APPROVAL → (human click) → apply → verify → close.
+    // ── Dashboard additions: owners, trends, cost rates, capacity plan, right-size by Git PR ──
+    if (url.pathname.startsWith("/api/dashboard/x/")) {
+      try {
+        const DX = await import("./services/dashboard-extras.js");
+        const { kvStore } = await import("./utils/kv-store.js");
+        const cluster = requestedCluster(url), ck = clusterKeyOf(cluster);
+        const sub = url.pathname.slice("/api/dashboard/x/".length);
+        if (sub === "owners" && req.method === "GET") {
+          const hit = _dashOwners.get(ck);
+          if (hit && Date.now() - hit.at < 600_000) return sendJson(res, 200, hit.data);
+          const items = (await inCluster(cluster, () => ocpGet("/api/v1/namespaces")).catch(() => null))?.items || [];
+          const data = { owners: Object.fromEntries(items.map((n) => [n.metadata?.name, DX.ownerOf(n)]).filter(([, o]) => o)) };
+          _dashOwners.set(ck, { at: Date.now(), data });
+          return sendJson(res, 200, data);
+        }
+        if (sub === "trend" && req.method === "GET") {
+          const metric = url.searchParams.get("metric");
+          if (!DX.TREND_METRICS.has(metric)) return sendJson(res, 400, { error: "unknown metric" });
+          const all = (await kvStore.get("dash_trends").catch(() => null)) || {};
+          const v = url.searchParams.get("value");
+          const r = DX.recordTrend(all[ck] || {}, metric, v == null || v === "" ? null : Number(v));
+          if (v != null && v !== "") { all[ck] = r.store; await kvStore.set("dash_trends", all).catch(() => {}); }
+          return sendJson(res, 200, { series: r.series, delta: r.delta, since: r.since });
+        }
+        if (sub === "cost-rates") {
+          if (req.method === "GET") return sendJson(res, 200, { rates: DX.cleanRates((await kvStore.get("cost_rates").catch(() => null)) || {}), canManage: checkPermission(req, "manage") });
+          if (req.method === "PUT") {
+            if (!checkPermission(req, "manage")) return sendJson(res, 403, { error: "Cost rates need the Admin role" });
+            const rates = DX.cleanRates(await readJsonBody(req).catch(() => ({})));
+            await kvStore.set("cost_rates", rates);
+            return sendJson(res, 200, { rates });
+          }
+        }
+        if (sub === "capacity-plan" && req.method === "GET") {
+          const hit = _dashCap.get(ck);
+          if (hit && Date.now() - hit.at < 120_000) return sendJson(res, 200, hit.data);
+          const data = await inCluster(cluster, async () => {
+            const PR = await import("./services/prometheus.js");
+            const memB = (q) => { const m = /^(\d+(?:\.\d+)?)([KMGTE]i?)?$/.exec(String(q || "")); if (!m) return 0; return parseFloat(m[1]) * ({ Ki: 1024, Mi: 1048576, Gi: GiB_, Ti: GiB_ * 1024, K: 1e3, M: 1e6, G: 1e9, T: 1e12 }[m[2]] || 1); };
+            const cpu = (q) => { const v = String(q || ""); return v.endsWith("m") ? parseFloat(v) / 1000 : parseFloat(v) || 0; };
+            const nodes = ((await ocpGet("/api/v1/nodes"))?.items || []).map((n) => ({ name: n.metadata.name, schedulable: !n.spec?.unschedulable && !(n.spec?.taints || []).some((t) => t.effect === "NoSchedule"), allocMemB: memB(n.status?.allocatable?.memory), allocCpu: cpu(n.status?.allocatable?.cpu) }));
+            const byNode = async (expr) => { const out = {}; for (const r of (await PR.promQuery(expr).catch(() => [])) || []) if (r.metric?.node) out[r.metric.node] = Number(r.value?.[1]) || 0; return out; };
+            const live = `* on (namespace, pod) group_left() (max by (namespace, pod) (kube_pod_status_phase{phase=~"Running|Pending"}) == 1)`;
+            const [rm, rc, lm, lc] = await Promise.all([
+              byNode(`sum by (node) (kube_pod_container_resource_requests{resource="memory"} ${live})`), byNode(`sum by (node) (kube_pod_container_resource_requests{resource="cpu"} ${live})`),
+              byNode(`sum by (node) (kube_pod_container_resource_limits{resource="memory"} ${live})`), byNode(`sum by (node) (kube_pod_container_resource_limits{resource="cpu"} ${live})`)]);
+            const merge = (a, b) => Object.fromEntries([...new Set([...Object.keys(a), ...Object.keys(b)])].map((k) => [k, { memB: a[k] || 0, cpu: b[k] || 0 }]));
+            const usedByNode = {};
+            for (const m of (await ocpGet("/apis/metrics.k8s.io/v1beta1/nodes").catch(() => null))?.items || []) usedByNode[m.metadata.name] = { memB: memB(m.usage?.memory), cpu: cpu(m.usage?.cpu) };
+            const nowS = Math.floor(Date.now() / 1000);
+            const [ser] = await PR.promRange(`sum(kube_pod_container_resource_requests{resource="memory"} ${live})`, nowS - 7 * 86400, nowS, "3600").catch(() => []);
+            return DX.capacityPlan({ nodes, reqByNode: merge(rm, rc), limByNode: merge(lm, lc), usedByNode, reqSeries: (ser?.values || []).map(([t, v]) => [t * 1000, Number(v)]) });
+          }).catch((e) => ({ available: false, reason: e.message }));
+          const out = data || { available: false, reason: "The cluster is not reachable" };
+          _dashCap.set(ck, { at: Date.now(), data: out });
+          return sendJson(res, 200, out);
+        }
+        if (sub === "rightsize" && req.method === "POST") {
+          if (!checkPermission(req, "write")) return sendJson(res, 403, { error: "Right-sizing needs the Operator role" });
+          if (enforceRateLimit(req, res, { burst: 4, refillPerSec: 0.05 })) return;
+          const b = await readJsonBody(req).catch(() => ({}));
+          const ns = String(b.namespace || ""), pod = String(b.name || "");
+          if (!/^[a-z0-9-]{1,63}$/.test(ns) || !/^[a-z0-9.-]{1,253}$/.test(pod)) return sendJson(res, 400, { error: "namespace and name are required" });
+          const { workloadOf } = await import("./utils/workload-name.js");
+          const target = workloadOf(pod);
+          const cpuReq = b.cpuRecommend ? `${Math.max(10, Math.round(Number(b.cpuRecommend)))}m` : null;
+          const memReq = b.memRecommend ? `${Math.max(16, Math.round(Number(b.memRecommend)))}Mi` : null;
+          if (!cpuReq && !memReq) return sendJson(res, 400, { error: "No recommendation to apply" });
+          const GO = await import("./services/gitops-followup.js");
+          const git = await import("./services/remediation/git-providers.js");
+          const session = { id: `rightsize-${ns}-${target}-${Date.now().toString(36)}`, namespace: ns, target, title: `right-size ${ns}/${target}`,
+            remediation: { action: "rightsize", workloadKind: "deployment", container: b.container || null, cpuReq, memReq, saving: b.saving || null } };
+          const out = await inCluster(cluster, () => GO.followUp(session, { get: ocpGet, git })).catch((e) => ({ error: e.message }));
+          const cmd = `oc set resources deployment/${target} -n ${ns}${b.container ? ` -c ${b.container}` : ""} --requests=${[cpuReq && `cpu=${cpuReq}`, memReq && `memory=${memReq}`].filter(Boolean).join(",")}`;
+          await logAuditTrailEvent({ type: "action_taken", severity: "info", title: `Right-size proposed: ${ns}/${target}`, details: JSON.stringify({ cpuReq, memReq, pr: out?.pr || null }), namespace: ns, username: req.user?.name || null, source: "dashboard" }).catch(() => {});
+          if (out?.pr) return sendJson(res, 200, { managed: true, pr: out.pr, app: out.app, suggested: out.suggested });
+          return sendJson(res, 200, { managed: !!out?.managed, app: out?.app || null, error: out?.error || null, suggested: out?.suggested || null, command: cmd,
+            note: out?.managed ? "Managed by Argo CD — change Git (a pull request could not be opened: " + (out.error || "unknown") + ")" : "Not managed by Argo CD — apply through AI Chat or your change process" });
+        }
+        return sendJson(res, 404, { error: "Not found" });
+      } catch (e) { return sendJson(res, e.status || 500, { error: e.message }); }
+    }
     // ── SOP library (RAG): documents, sources, drafts, and the grounded fix plan per incident ──
     if (url.pathname.startsWith("/api/sop-library") || /^\/api\/intelligence\/incident-sessions\/[\w-]+\/sop-plan$/.test(url.pathname)) {
       try {
