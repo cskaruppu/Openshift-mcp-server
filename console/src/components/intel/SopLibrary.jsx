@@ -82,7 +82,7 @@ export function SopFixPlan({ s, id, cluster }) {
             : <p className="gr-muted">Undo from the change ledger (kept 7 days){s?.remediation?.reversible ? "" : " — this change cannot be fully undone"}.</p>}
           <div className="ny-k" style={{ marginTop: 12 }}>Sources</div>
           <ul className="sop-srcs">{[...plan.sources.reduce((m, x) => { const g = m.get(x.docId) || { ...x, secs: [] }; g.secs.push(x.section); m.set(x.docId, g); return m; }, new Map()).values()].map((x) => (
-            <li key={x.docId}>{x.url ? <a href={x.url} target="_blank" rel="noreferrer">{x.docId}</a> : <b>{x.docId}</b>} {x.secs.join(" · ")} <span className="gr-muted">{x.kind === "service" ? "service card" : SRC[x.source] || x.source}{x.why?.length ? ` · ${x.why.join(", ")}` : ""}</span></li>
+            <li key={x.docId}>{x.url ? <a href={x.url} target="_blank" rel="noreferrer">{x.docId}</a> : <b>{x.docId}</b>} {x.secs.join(" · ")} <span className="gr-muted">{x.kind === "service" ? "service card" : x.kind === "architecture" ? "architecture" : SRC[x.source] || x.source}{x.why?.length ? ` · ${x.why.join(", ")}` : ""}</span></li>
           ))}{!plan.sources.length && <li className="gr-muted">No document matched — add an SOP for this problem, or approve the draft created after the fix.</li>}</ul>
         </section>
       </div>
@@ -184,7 +184,7 @@ export default function SopLibrary({ cluster }) {
         <span className="gr-muted">{d.sources.length ? `${d.sources.length} source${d.sources.length === 1 ? "" : "s"} · ${d.sources.map((x) => x.kind === "git" ? (x.repo || "").split("/").slice(-1)[0] : "ServiceNow").join(", ")}` : "No source connected"} — Settings → Integrations → Knowledge sources</span>
       </div>
       <div className="ist-flt">
-        {[["all", "All"], ["sop", "SOPs"], ["service", "Service cards"], ["cluster", "Cluster cards"], ["stale", "Out of date"], ["draft", "Drafts"]].map(([k, l]) => <button key={k} className={"ist-chip" + (filter === k ? " on" : "")} onClick={() => setFilter(k)}>{l}</button>)}
+        {[["all", "All"], ["sop", "SOPs"], ["architecture", "Architecture"], ["service", "Service cards"], ["cluster", "Cluster cards"], ["stale", "Out of date"], ["draft", "Drafts"]].map(([k, l]) => <button key={k} className={"ist-chip" + (filter === k ? " on" : "")} onClick={() => setFilter(k)}>{l}</button>)}
       </div>
       {!d.docs.length ? (
         <div className="ny-calm"><b>No documents yet.</b><span>Connect your SOP repository in Settings → Integrations → Knowledge sources, or upload Markdown, Word or PDF files. Templates: docs/ops-knowledge-templates.</span></div>
@@ -194,7 +194,7 @@ export default function SopLibrary({ cluster }) {
             <tr key={r.id} className="sop-row" onClick={() => setOpen(r.id)}>
               <td><b>{r.id}</b> {r.title !== r.id && <span>{r.title}</span>}<div className="gr-muted">{[r.owner && `owner ${r.owner}`, r.updatedAt && `updated ${day(r.updatedAt)}`].filter(Boolean).join(" · ")}</div></td>
               <td>{SRC[r.source] || r.source}</td>
-              <td>{r.kind === "sop" ? (r.appliesTo.join(", ") || "by meaning") : r.kind === "service" ? "service card" : "cluster card"}</td>
+              <td>{r.kind === "sop" ? (r.appliesTo.join(", ") || "by meaning") : r.kind === "service" ? "service card" : r.kind === "architecture" ? "architecture" : "cluster card"}</td>
               <td>{r.used ? `${r.used}×` : "—"}</td>
               <td>{r.done ? `${r.ok} of ${r.done}` : "—"}</td>
               <td><span className={"ist-st " + (r.status === "draft" ? "archived" : r.drift === "out of date" ? "escalated" : "resolved")}>{r.status === "draft" ? "draft · waiting for owner" : r.drift || "current"}</span></td>

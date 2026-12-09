@@ -119,6 +119,7 @@ export function chunksOf(docId, sections) {
 
 /** What kind of document it is, from its header. */
 export function kindOf(meta = {}) {
+  if (["architecture", "service", "cluster"].includes(String(meta.type || "").toLowerCase())) return String(meta.type).toLowerCase();
   if (meta.service) return "service";
   if (meta.cluster) return "cluster";
   return "sop";
@@ -146,6 +147,8 @@ export function parseDocument({ name = "document", text = "", source = "upload",
     scope: { clusters: asList(meta.scope?.clusters), namespaces: asList(meta.scope?.namespaces), openshift: meta.scope?.openshift ? String(meta.scope.openshift) : null },
     risk: meta.risk || null, reversible: meta.reversible == null ? null : !!meta.reversible, gitops: meta.gitops || null,
     service: meta.service || null, tier: meta.tier ?? null,
+    // Architecture documents list the workloads they describe, so an incident on any of them finds the document.
+    services: asList(meta.services || meta.components).map((x) => x.toLowerCase()),
     lastReviewed: meta.last_reviewed ? String(meta.last_reviewed) : null, reviewEvery: meta.review_every ? String(meta.review_every) : null,
     related: asList(meta.related),
     source, sourceRef, updatedAt: updatedAt || (meta.last_reviewed ? String(meta.last_reviewed) : null),

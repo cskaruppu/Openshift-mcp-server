@@ -72,7 +72,7 @@ export function queryOf(s = {}) {
  * Hybrid search over the library.
  * deps: { docs, vectors (Map chunkId→{vec}), embed?(texts)→vecs, rerank?(query, texts)→scores, graph?: { names: [...] } }
  */
-export async function retrieve(s, { docs = [], vectors = new Map(), embed = null, rerank = null, graph = null, cluster = null, version = null, k = 6 } = {}) {
+export async function retrieve(s, { docs = [], vectors = new Map(), embed = null, rerank = null, graph = null, cluster = null, version = null, k = 8 } = {}) {
   const q = queryOf(s);
   const qt = tokens(q);
   const usable = docs.filter((d) => docApplies(d, s, { cluster, version }).ok);
@@ -110,6 +110,7 @@ export async function retrieve(s, { docs = [], vectors = new Map(), embed = null
     const low = `${c.doc.title} ${c.text}`.toLowerCase();
     const hitNames = [...names].filter((n) => n.length > 2 && low.includes(n));
     if (c.doc.service && names.has(String(c.doc.service).toLowerCase())) { sc += 0.2; why.push("service card of this workload"); }
+    else if (c.doc.kind === "architecture" && (c.doc.services || []).some((x) => names.has(x))) { sc += 0.25; why.push("architecture of this application"); }
     else if (hitNames.length) { sc += Math.min(0.25, 0.1 * hitNames.length); why.push(`mentions ${hitNames.slice(0, 2).join(", ")}`); }
     if (/^§3|fix|steps|procedure|resolution/i.test(`${c.section} ${c.heading || ""}`) && c.doc.kind === "sop") sc += 0.05;
     return { chunk: c, score: sc, why };
@@ -121,7 +122,9 @@ export async function retrieve(s, { docs = [], vectors = new Map(), embed = null
       if (Array.isArray(r) && r.length === top.length) { top = top.map((x, i) => ({ ...x, score: 0.5 * x.score + 0.5 * r[i] })).sort((a, b) => b.score - a.score); method += "+rerank"; }
     } catch { /* keep the hybrid order */ }
   }
-  const hits = top.slice(0, k).filter((x) => x.score > 0.12).map((x) => ({
+  const perDoc = new Map();
+  const diverse = top.filter((x) => { const n = perDoc.get(x.chunk.doc.id) || 0; perDoc.set(x.chunk.doc.id, n + 1); return n < 3; });
+  const hits = diverse.slice(0, k).filter((x) => x.score > 0.12).map((x) => ({
     chunkId: x.chunk.id, docId: x.chunk.doc.id, title: x.chunk.doc.title, kind: x.chunk.doc.kind, section: x.chunk.section, heading: x.chunk.heading,
     text: x.chunk.text.slice(0, 900), score: Math.round(x.score * 100) / 100, why: x.why,
     source: x.chunk.doc.source, sourceRef: x.chunk.doc.sourceRef, owner: x.chunk.doc.owner, updatedAt: x.chunk.doc.updatedAt,
@@ -136,6 +139,7 @@ export function fill(cmd = "", s = {}) {
   const m = s.remediation || {};
   const v = {
     namespace: s.namespace, workload: s.target, name: s.target, container: m.container || s.container,
+    pod: s.affected?.[0]?.pod || s.pod || null, service: s.service || s.target, operator: s.operator || s.target,
     kind: m.workloadKind ? String(m.workloadKind).toLowerCase() : "deployment",
     pvc: m.pvc || s.target, node: s.node,
     limit: String(m.afterMemory || "").replace(/Mi$/, "") || null, request: String(m.afterRequest || "").replace(/Mi$/, "") || null,
@@ -179,7 +183,7 @@ export function planFix(s = {}, { hits = [], docs = [], proven = { here: 0, else
   const byId = new Map(docs.map((d) => [d.id, d]));
   const sopHits = hits.filter((h) => h.kind === "sop");
   const best = sopHits[0] ? byId.get(sopHits[0].docId) : null;
-  const card = hits.find((h) => h.kind === "service");
+  const card = hits.find((h) => h.kind === "service") || hits.find((h) => h.kind === "architecture");
   // Steps: from the best SOP's fix section; each step quotes it.
   let steps = (best?.steps || []).slice(0, 8).map((st) => ({
     title: st.title, detail: [st.expect && `expect: ${st.expect}`, st.verify && `verify: ${st.verify}`].filter(Boolean).join(" · ") || null,
