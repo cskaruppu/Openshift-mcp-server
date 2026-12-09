@@ -29,6 +29,7 @@
 #   ./deploy/dashboard/deploy.sh              # Full deploy (build + push + apply)
 #   ./deploy/dashboard/deploy.sh --no-build   # Apply manifests only (images already pushed)
 #   ./deploy/dashboard/deploy.sh --no-pull    # Skip git pull
+#   ./deploy/dashboard/deploy.sh --fresh      # Build without the layer cache (slow; after base-image updates)
 #   -n custom-namespace                       # Custom namespace (default: openshift-mcp)
 #   ./deploy/dashboard/deploy.sh --status     # Check current deployment status
 #   ./deploy/dashboard/deploy.sh --rollback   # Rollback to previous revision
@@ -40,6 +41,9 @@
 #   DEPLOY_NEO4J    - false to skip Neo4j (default true)
 #   NEO4J_GDS       - false to build Neo4j without Graph Data Science (default true)
 #   NEO4J_GDS_VERSION - Graph Data Science version for Neo4j 5.26 (default 2.13.4)
+#   NEO4J_REBUILD   - true to rebuild + push the Neo4j image even when unchanged
+#                     (it is otherwise built once and reused: it never changes with the code)
+#   BUILD_PARALLEL  - false to build / push the two images one after the other
 #   AUTH_MODE       - token | password | none (default: token)
 #   LLM_PROVIDER    - azure | openai | anthropic | ollama | none
 #   HOST_ALIASES    - lab names to pin in the control plane's /etc/hosts:
@@ -94,6 +98,7 @@ while [[ $# -gt 0 ]]; do
     -n|--namespace)  NS="$2"; shift 2 ;;
     --no-build)      BUILD=false; shift ;;
     --no-pull)       GIT_PULL=false; shift ;;
+    --fresh)         FRESH=true; shift ;;
     --status)        ACTION="status"; shift ;;
     --rollback)      ACTION="rollback"; shift ;;
     -h|--help)
@@ -254,10 +259,6 @@ if $BUILD; then
   fi
   cd "$REPO_ROOT"
 
-  # Remove stale image tags from prior naming schemes (avoids confusing double-tag output)
-  $RUNTIME rmi quay.io/karuppucs/agentic-ai-server:latest 2>/dev/null || true
-  $RUNTIME rmi quay.io/karuppucs/tcs-agentic-dashboard:latest 2>/dev/null || true
-
   # BUILD_HASH is baked into the image and used for: (a) chat cache
   # invalidation on redeploy, (b) image-drift detection across clusters
   # ("Update Available" badge). Unique per commit; a time suffix is added
@@ -266,23 +267,58 @@ if $BUILD; then
   if ! git diff --quiet 2>/dev/null || ! git diff --cached --quiet 2>/dev/null; then
     BUILD_HASH="${BUILD_HASH}-$(date +%H%M%S)"
   fi
-  echo "  [a] Building MCP server image (BUILD_HASH=$BUILD_HASH)..."
-  $RUNTIME build --no-cache --build-arg BUILD_HASH="$BUILD_HASH" -t "$MCP_IMAGE" -f Dockerfile .
-  echo "  [b] Building Dashboard image..."
-  $RUNTIME build --no-cache -t "$DASHBOARD_IMAGE" -f console/Dockerfile console/
+  # Layer cache on by default: both Dockerfiles copy package*.json before
+  # `npm ci`, so dependencies are reinstalled only when they change, while any
+  # code change still rebuilds. --fresh forces a full rebuild.
+  CACHE_FLAG=""; [ "${FRESH:-false}" = "true" ] && CACHE_FLAG="--no-cache"
+  LOGDIR=$(mktemp -d)
+  build_one() { # name logfile args...
+    local name="$1" log="$2"; shift 2
+    if "$RUNTIME" build "$@" >"$log" 2>&1; then echo "  ✓ $name image built"; return 0; fi
+    echo "  ERROR: $name image build failed — last lines:"; tail -n 30 "$log" | sed 's/^/    /'; return 1
+  }
+  echo "  Building MCP server (BUILD_HASH=$BUILD_HASH) and Dashboard images${CACHE_FLAG:+ (no cache)}..."
+  if [ "${BUILD_PARALLEL:-true}" = "true" ]; then
+    build_one "MCP server" "$LOGDIR/mcp.log" $CACHE_FLAG --build-arg BUILD_HASH="$BUILD_HASH" -t "$MCP_IMAGE" -f Dockerfile . & P1=$!
+    build_one "Dashboard" "$LOGDIR/dash.log" $CACHE_FLAG -t "$DASHBOARD_IMAGE" -f console/Dockerfile console/ & P2=$!
+    wait $P1 || exit 1; wait $P2 || exit 1
+  else
+    build_one "MCP server" "$LOGDIR/mcp.log" $CACHE_FLAG --build-arg BUILD_HASH="$BUILD_HASH" -t "$MCP_IMAGE" -f Dockerfile . || exit 1
+    build_one "Dashboard" "$LOGDIR/dash.log" $CACHE_FLAG -t "$DASHBOARD_IMAGE" -f console/Dockerfile console/ || exit 1
+  fi
 
+  # Neo4j never changes with the code: build and push it once per Containerfile /
+  # GDS version, then reuse it. NEO4J_REBUILD=true forces it.
+  NEO4J_PUSH=false
   if [ "${DEPLOY_NEO4J:-true}" = "true" ]; then
-    echo "  [c] Building Neo4j image (Graph Data Science: ${NEO4J_GDS:-true})..."
-    $RUNTIME build --build-arg GDS="${NEO4J_GDS:-true}" --build-arg GDS_VERSION="${NEO4J_GDS_VERSION:-2.13.4}" \
-      -t "$NEO4J_IMAGE" -f deploy/neo4j/Containerfile deploy/neo4j/ || echo "  ⚠  Neo4j image build failed; the knowledge graph still works without Neo4j"
+    NEO4J_SIG=$( { cat deploy/neo4j/Containerfile; echo "${NEO4J_GDS:-true} ${NEO4J_GDS_VERSION:-2.13.4} $NEO4J_IMAGE"; } | (sha256sum 2>/dev/null || shasum -a 256) | cut -c1-16)
+    NEO4J_STAMP="${XDG_CACHE_HOME:-$HOME/.cache}/tcs-agentic/neo4j-$NEO4J_SIG"
+    if [ -f "$NEO4J_STAMP" ] && [ "${NEO4J_REBUILD:-false}" != "true" ]; then
+      echo "  Neo4j image unchanged since it was last pushed — reused (NEO4J_REBUILD=true to rebuild)"
+    else
+      echo "  Building Neo4j image (Graph Data Science: ${NEO4J_GDS:-true})..."
+      if "$RUNTIME" build --build-arg GDS="${NEO4J_GDS:-true}" --build-arg GDS_VERSION="${NEO4J_GDS_VERSION:-2.13.4}" \
+           -t "$NEO4J_IMAGE" -f deploy/neo4j/Containerfile deploy/neo4j/ >"$LOGDIR/neo4j.log" 2>&1; then
+        NEO4J_PUSH=true; echo "  ✓ Neo4j image built"
+      else
+        echo "  ⚠  Neo4j image build failed; the knowledge graph still works without Neo4j"
+      fi
+    fi
   fi
 
   echo "  Pushing images..."
-  push_with_retry "$MCP_IMAGE"
-  push_with_retry "$DASHBOARD_IMAGE"
-  if [ "${DEPLOY_NEO4J:-true}" = "true" ] && $RUNTIME image inspect "$NEO4J_IMAGE" >/dev/null 2>&1; then
-    push_with_retry "$NEO4J_IMAGE"
+  if [ "${BUILD_PARALLEL:-true}" = "true" ]; then
+    push_with_retry "$MCP_IMAGE" & P1=$!
+    push_with_retry "$DASHBOARD_IMAGE" & P2=$!
+    wait $P1 || exit 1; wait $P2 || exit 1
+  else
+    push_with_retry "$MCP_IMAGE" || exit 1
+    push_with_retry "$DASHBOARD_IMAGE" || exit 1
   fi
+  if [ "$NEO4J_PUSH" = "true" ] && push_with_retry "$NEO4J_IMAGE"; then
+    mkdir -p "$(dirname "$NEO4J_STAMP")" && touch "$NEO4J_STAMP"
+  fi
+  rm -rf "$LOGDIR"
 else
   echo "  Skipped (--no-build)"
 fi
@@ -290,20 +326,6 @@ fi
 # 3. Namespace and RBAC
 next "Applying namespace, service account, RBAC..."
 $CLI apply -f "$K8S_DIR/namespace.yaml"
-
-# Legacy name cleanup — only runs if the old resources actually exist,
-# otherwise skipped entirely. Saves ~15s on repeat deploys.
-if $CLI get deployment tcs-dashboard -n "$NS" &>/dev/null 2>&1 || \
-   $CLI get deployment mcp-hub-agent -n "$NS" &>/dev/null 2>&1 || \
-   $CLI get deployment agentic-ai-server -n "$NS" &>/dev/null 2>&1; then
-  echo "  Removing retired resources..."
-  $CLI delete deployment tcs-dashboard mcp-hub-agent mcp-dashboard mcp-redis agentic-ai-server -n "$NS" --ignore-not-found 2>/dev/null || true
-  $CLI delete service tcs-dashboard mcp-hub-agent -n "$NS" --ignore-not-found 2>/dev/null || true
-  $CLI delete configmap mcp-hub-agent-config -n "$NS" --ignore-not-found 2>/dev/null || true
-  $CLI delete pvc mcp-dashboard-data agentic-ai-server-data -n "$NS" --ignore-not-found 2>/dev/null || true
-else
-  echo "  No legacy resources found — skipped"
-fi
 
 if [ "$NS" != "openshift-mcp" ]; then
   echo "  (Patching manifests for namespace: $NS)"
@@ -472,10 +494,13 @@ $CLI patch deployment agentic-ai-control-plane -n "$NS" --type merge \
   -p "{\"spec\":{\"template\":{\"metadata\":{\"annotations\":{\"tcs.com/redeployed-at\":\"$REDEPLOY_TS\"}}}}}"
 $CLI patch deployment agentic-ai-dashboard -n "$NS" --type merge \
   -p "{\"spec\":{\"template\":{\"metadata\":{\"annotations\":{\"tcs.com/redeployed-at\":\"$REDEPLOY_TS\"}}}}}"
-echo "  Waiting for Control Plane..."
-$CLI rollout status deployment/agentic-ai-control-plane -n "$NS" --timeout=180s
-echo "  Waiting for Dashboard..."
-$CLI rollout status deployment/agentic-ai-dashboard -n "$NS" --timeout=120s
+echo "  Waiting for Control Plane and Dashboard (in parallel)..."
+$CLI rollout status deployment/agentic-ai-control-plane -n "$NS" --timeout=180s & W1=$!
+$CLI rollout status deployment/agentic-ai-dashboard -n "$NS" --timeout=180s & W2=$!
+RC1=0; RC2=0; wait $W1 || RC1=$?; wait $W2 || RC2=$?
+if [ $RC1 -ne 0 ]; then echo "  ⚠  Control Plane did not finish rolling out in 180s — check: $CLI get pods -n $NS"; fi
+if [ $RC2 -ne 0 ]; then echo "  ⚠  Dashboard did not finish rolling out in 180s — check: $CLI get pods -n $NS"; fi
+if [ $RC1 -ne 0 ] || [ $RC2 -ne 0 ]; then exit 1; fi
 
 echo ""
 echo "--- Pod Status ---"
