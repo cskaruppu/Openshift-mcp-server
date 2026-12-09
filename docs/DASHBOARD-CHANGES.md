@@ -1,11 +1,11 @@
 # Dashboard — one layout, Needs you strip, richer cards
 
 The Dashboard shows the cluster's **state**; AI Intelligence is where people **act**.
-No widget was removed or moved.
+No widget was removed or moved. The Needs you strip is on the classic Dashboard.
 
 | Change | What it does |
 |---|---|
-| One layout | The optional "new dashboard layout" (Settings → Appearance) is retired; everyone sees the same Dashboard. |
+| Layouts | The classic Dashboard stays the default. The optional "new dashboard layout" (Settings → Appearance) is kept as a per-browser choice; it shows the same cards underneath, with its own status strip and Needs attention list. |
 | Needs you strip | Top of the Dashboard: decisions waiting · fixes running (verifying n of 12) · predicted in 24 h · resolved today. Each part opens the AI Intelligence page where you act. Same data and selection as the Needs you tab, so counts match. One green line when all is calm. |
 | Card links | Active Alerts → AI Intelligence → Incidents → Signals → Alerts. Pods at Risk → Signals → Detected now. (Both were already summary cards.) App Change Watcher, Health Timeline and Emergency Actions are unchanged: they do not repeat AI Intelligence, and Emergency Actions only seeds AI Chat (guardrails and approval apply). |
 | Image Vulnerabilities | Already ranks by CISA KEV, FIRST EPSS and runtime exposure. Added: **trend** of "Fix now" vs last week, and the **owner** of each "Fix first" row (namespace label `owner` / `team` / `tcs.com/owner` / `app.kubernetes.io/owner` / `cost-center`, or annotation `openshift.io/requester`). |
