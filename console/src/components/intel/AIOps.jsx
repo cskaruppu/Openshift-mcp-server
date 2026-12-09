@@ -50,6 +50,7 @@ export const OPS_SUBS = {
       { key: "rules", label: "Automation rules", tab: "rules" },
       { key: "playbook", label: "Playbooks", tab: "playbook" },
       { key: "kb", label: "Knowledge base", tab: "kb" },
+      { key: "sop", label: "SOP library", tab: "soplibrary" },
     ] },
     { key: "performance", label: "Performance", inner: [
       { key: "overview", label: "Overview", tab: "performance" },

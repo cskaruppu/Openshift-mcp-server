@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback, Fragment } from "react";
 import { useDashLayout } from "../store/dashLayoutStore";
+import { KnowledgeSources } from "./intel/SopLibrary";
 import { useThemeStore } from "../store/themeStore";
 import { showToast } from "../store/toastStore";
 import { refreshCommandCenterEnabled } from "./commandcenter/CommandCenter";
@@ -819,6 +820,7 @@ function IntegrationsTab() {
       <button style={{ ...S.btnPrimary, width: "100%", ...(saving ? { opacity: 0.6 } : {}) }} onClick={saveAll} disabled={saving}>
         {saving ? "Saving..." : "Save All Integrations"}
       </button>
+      <div style={{ ...S.card, marginTop: 16 }}><KnowledgeSources /></div>
     </div>
   );
 }

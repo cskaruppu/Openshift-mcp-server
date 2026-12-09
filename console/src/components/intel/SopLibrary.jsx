@@ -1,0 +1,238 @@
+import { useEffect, useRef, useState } from "react";
+import { clusterUrl } from "../../api/client";
+import { showToast } from "../../store/toastStore";
+
+// SOP library (RAG): fixes grounded in your own SOPs and architecture documents.
+//  - SopFixPlan:       incident page → Fix: checked three ways, steps quoting the
+//                      SOP, confidence from parts, rollback, commands hidden
+//  - SopLibrary:       Automation → Playbooks & rules → SOP library
+//  - KnowledgeSources: Settings → Integrations (Git repository, ServiceNow knowledge)
+
+async function call(path, { method = "GET", body } = {}) {
+  const r = await fetch(path, { method, credentials: "same-origin", headers: { Accept: "application/json", ...(body ? { "Content-Type": "application/json" } : {}) }, body: body ? JSON.stringify(body) : undefined });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || `Request failed (${r.status})`);
+  return j;
+}
+const day = (iso) => (iso ? String(iso).slice(0, 10) : "—");
+const SRC = { git: "Git", servicenow: "ServiceNow KB", upload: "Upload", drafted: "Drafted by AI" };
+const PART = [["documented", "Documented"], ["proven", "Proven"], ["applies", "Applies now"], ["dryRun", "Dry run · Ops Twin"], ["reversible", "Reversible"]];
+
+/* ───────────── incident page → Fix ───────────── */
+
+export function SopFixPlan({ s, id, cluster }) {
+  const [plan, setPlan] = useState(s?.sopPlan || null);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => { setPlan(s?.sopPlan || null); }, [s?.sopPlan?.at]);
+  const replan = async () => {
+    setBusy(true);
+    try { setPlan(await call(clusterUrl(`/api/intelligence/incident-sessions/${id}/sop-plan`, cluster), { method: "POST" })); } catch (e) { showToast(e.message, "err"); }
+    setBusy(false);
+  };
+  if (!plan) return (
+    <section className="vc-card sop-empty"><b>Matching your SOPs…</b><span className="gr-muted">The fix plan is prepared from the SOP library in the background.</span>
+      <button className="vc-btn sm" disabled={busy} onClick={replan}>{busy ? "Reading the SOPs…" : "Prepare it now"}</button></section>
+  );
+  const c = plan.checks || {};
+  const cmds = plan.steps.filter((x) => x.command);
+  return (
+    <div className="sop-plan">
+      <div className="sop-h"><div className="ny-k">Checked three ways</div><span className="ny-sp" />
+        <span className="gr-muted">{plan.engine === "SOP" ? "plan from the SOP" : `plan by ${plan.engine === "private" ? "Private AI Factory" : plan.engine === "azure" ? "Azure OpenAI" : "AI"} from the SOP`} · {plan.retrieval?.method === "keyword" ? "keyword search" : `search by meaning (${plan.retrieval?.method})`}</span>
+        <button className="vc-btn ghost sm" disabled={busy} onClick={replan}>{busy ? "…" : "Re-check"}</button></div>
+      <div className="sop-agree">
+        {[["documented", "Documented"], ["proven", "Proven"], ["applies", "Applies now"]].map(([k, l]) => (
+          <div key={k} className={"sop-ag " + (c[k]?.ok ? "ok" : "no")}><b>{c[k]?.ok ? "✓" : "!"} {l}</b><span>{c[k]?.text}</span></div>
+        ))}
+      </div>
+      {plan.conflict && <p className="sop-conflict">⚠ {plan.conflict}</p>}
+      <div className="sop-g">
+        <section className="vc-card">
+          <div className="ny-k">Fix plan <span>{plan.steps.length} step{plan.steps.length === 1 ? "" : "s"}{plan.rollback?.length ? " · rollback ready" : ""}</span></div>
+          <p className="ny-big"><b>{plan.summary}</b></p>
+          <ol className="sop-steps">
+            {plan.steps.map((st, i) => (
+              <li key={i}><b>{st.title}</b>{st.detail ? <span className="gr-muted"> — {st.detail}</span> : null}
+                {st.quote ? <span className="sop-q">“{st.quote.text}” — {st.quote.docId} {st.quote.section}</span>
+                  : st.prepared ? <span className="sop-q ai">The prepared fix — sized from measured use{st.detail ? `, ${st.detail}` : ""}; not in any document</span>
+                    : <span className="sop-q ai">Not in any document — added by AI (−3 confidence)</span>}
+              </li>
+            ))}
+          </ol>
+          {cmds.length > 0 && <details className="ny-cmdh"><summary>Show commands ({cmds.length})</summary>{cmds.map((x, i) => <code key={i} className="ny-cmd">{x.command}</code>)}</details>}
+        </section>
+        <section className="vc-card">
+          <div className="ny-k">Confidence {plan.confidence.total} <span>how it is built</span></div>
+          {PART.map(([k, l]) => (
+            <div key={k} className="sop-cf"><span>{l}</span><span className="sop-cfb"><i style={{ width: `${(plan.confidence.parts[k] / 20) * 100}%` }} /></span><b>{plan.confidence.parts[k]}</b></div>
+          ))}
+          {plan.confidence.penalties.map((p, i) => <div key={i} className="gr-muted">−{p.points} {p.why}</div>)}
+          <div className="ny-k" style={{ marginTop: 12 }}>Rollback</div>
+          {plan.rollback?.length ? <ol className="sop-rb">{plan.rollback.map((r, i) => <li key={i}>{r.title} <span className="gr-muted">— {r.quote.docId} {r.quote.section}</span></li>)}</ol>
+            : <p className="gr-muted">Undo from the change ledger (kept 7 days){s?.remediation?.reversible ? "" : " — this change cannot be fully undone"}.</p>}
+          <div className="ny-k" style={{ marginTop: 12 }}>Sources</div>
+          <ul className="sop-srcs">{[...plan.sources.reduce((m, x) => { const g = m.get(x.docId) || { ...x, secs: [] }; g.secs.push(x.section); m.set(x.docId, g); return m; }, new Map()).values()].map((x) => (
+            <li key={x.docId}>{x.url ? <a href={x.url} target="_blank" rel="noreferrer">{x.docId}</a> : <b>{x.docId}</b>} {x.secs.join(" · ")} <span className="gr-muted">{x.kind === "service" ? "service card" : SRC[x.source] || x.source}{x.why?.length ? ` · ${x.why.join(", ")}` : ""}</span></li>
+          ))}{!plan.sources.length && <li className="gr-muted">No document matched — add an SOP for this problem, or approve the draft created after the fix.</li>}</ul>
+        </section>
+      </div>
+    </div>
+  );
+}
+
+/* ───────────── Automation → Playbooks & rules → SOP library ───────────── */
+
+function DocView({ id, cluster, canManage, onClose, onChanged }) {
+  const [d, setD] = useState(null);
+  const [drift, setDrift] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const base = `/api/sop-library/doc/${encodeURIComponent(id)}`;
+  useEffect(() => { call(clusterUrl(base, cluster)).then((j) => { setD(j); setDrift(j.drift); }).catch((e) => showToast(e.message, "err")); }, [id, cluster]);
+  const check = async () => { setBusy(true); try { setDrift(await call(clusterUrl(`${base}/check`, cluster), { method: "POST" })); onChanged?.(); } catch (e) { showToast(e.message, "err"); } setBusy(false); };
+  const decide = async (approve) => { setBusy(true); try { await call(clusterUrl(`${base}/decide`, cluster), { method: "POST", body: { approve } }); showToast(approve ? "Approved — it is now used for fixes" : "Draft removed", "ok"); onChanged?.(); onClose(); } catch (e) { showToast(e.message, "err"); } setBusy(false); };
+  if (!d) return <div className="vgf-empty">Reading the document…</div>;
+  return (
+    <div className="sop-doc">
+      <div className="sop-h"><button className="aio-link" onClick={onClose}>← SOP library</button></div>
+      <div className="sop-h"><h3>{d.id} · {d.title}</h3>
+        <span className={"ist-st " + (d.status === "draft" ? "archived" : drift?.status === "out of date" ? "escalated" : "resolved")}>{d.status === "draft" ? "draft · waiting for owner" : drift?.status || "not checked yet"}</span>
+        <span className="ny-sp" /><span className="gr-muted">{[d.owner && `owner ${d.owner}`, SRC[d.source], d.updatedAt && `updated ${day(d.updatedAt)}`].filter(Boolean).join(" · ")}</span></div>
+      <div className="kg-form">
+        {d.status !== "draft" && <button className="vc-btn sm" disabled={busy} onClick={check}>{busy ? "Checking…" : "Check against this cluster"}</button>}
+        {d.sourceRef?.url && <a className="vc-btn ghost sm" href={d.sourceRef.url} target="_blank" rel="noreferrer">Open in Git</a>}
+        <a className="vc-btn ghost sm" href={clusterUrl(`${base}.md`, cluster)}>Download .md</a>
+        {d.status === "draft" && canManage && <><button className="vc-btn primary sm" disabled={busy} onClick={() => decide(true)}>Approve SOP</button><button className="vc-btn ghost sm" disabled={busy} onClick={() => decide(false)}>Reject</button></>}
+      </div>
+      {drift?.findings?.length > 0 && (
+        <section className="vc-card" style={{ marginTop: 12 }}>
+          <div className="ny-k">Checked against {drift.version ? `OpenShift ${drift.version}` : "this cluster"} <span>{day(drift.at)}</span></div>
+          {drift.findings.map((f, i) => (
+            <div key={i} className="sop-find"><b>{f.section}{f.step ? ` step ${f.step}` : ""} · {f.kind === "renamed" ? "workload renamed" : f.kind === "removed" ? "flag removed" : "review due"}</b> <span className="gr-muted">{f.text}</span>
+              {f.before && <div className="sop-diff"><div className="m">- {f.before}</div>{f.after && <div className="p">+ {f.after}</div>}</div>}
+            </div>
+          ))}
+          <p className="gr-muted">Send the corrections to {d.owner || "the owner"} — they change the SOP in {SRC[d.source] || "its source"}, and the library picks it up at the next sync.</p>
+        </section>
+      )}
+      {drift && !drift.findings?.length && <p className="ny-ok" style={{ marginTop: 10 }}>✓ Every step matches this cluster.</p>}
+      <div className="sop-g" style={{ marginTop: 12 }}>
+        <section className="vc-card"><div className="ny-k">Sections</div>
+          {d.sections.filter((x) => x.heading).map((x) => <details key={x.id} className="sop-sec"><summary><b>{x.id}</b> {x.heading}</summary><pre>{x.text}</pre></details>)}
+        </section>
+        <section className="vc-card"><div className="ny-k">Used for</div>
+          <p>{d.appliesTo.length ? d.appliesTo.join(", ") : d.kind === "service" ? `service card · ${d.service}` : "matched by meaning (no applies_to)"}</p>
+          <div className="gr-muted">{[d.scope?.namespaces?.length && `namespaces ${d.scope.namespaces.join(" ")}`, d.scope?.openshift && `OpenShift ${d.scope.openshift}`, d.risk && `risk ${d.risk}`, d.reversible != null && (d.reversible ? "reversible" : "not reversible")].filter(Boolean).join(" · ")}</div>
+          <div className="ny-k" style={{ marginTop: 12 }}>Fix steps read</div>
+          <ol className="sop-rb">{d.steps.map((x, i) => <li key={i}>{x.title} <span className="gr-muted">{x.section}</span></li>)}{!d.steps.length && <li className="gr-muted">No numbered fix steps found</li>}</ol>
+        </section>
+      </div>
+    </div>
+  );
+}
+
+export default function SopLibrary({ cluster }) {
+  const [d, setD] = useState(null);
+  const [open, setOpen] = useState(null);
+  const [filter, setFilter] = useState("all");
+  const [busy, setBusy] = useState(false);
+  const fileRef = useRef(null);
+  const load = () => call(clusterUrl("/api/sop-library", cluster)).then(setD).catch((e) => showToast(e.message, "err"));
+  useEffect(() => { load(); }, [cluster]);
+  const upload = async (files) => {
+    setBusy(true);
+    for (const f of [...files]) {
+      try {
+        if (f.size > 5 * 1024 * 1024) throw new Error(`${f.name}: files up to 5 MB`);
+        const b64 = await new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(String(r.result).split(",")[1] || ""); r.onerror = rej; r.readAsDataURL(f); });
+        const j = await call("/api/sop-library/upload", { method: "POST", body: { name: f.name, contentBase64: b64 } });
+        showToast(`${j.id}: ${j.sections} sections, ${j.steps} fix steps read`, "ok");
+      } catch (e) { showToast(e.message, "err"); }
+    }
+    setBusy(false); load();
+  };
+  if (open) return <div className="intel-section"><DocView id={open} cluster={cluster} canManage={d?.canManage} onClose={() => setOpen(null)} onChanged={load} /></div>;
+  if (!d) return <div className="intel-section"><div className="vgf-empty">Reading the SOP library…</div></div>;
+  const rows = d.docs.filter((r) => filter === "all" || (filter === "draft" ? r.status === "draft" : filter === "stale" ? r.drift === "out of date" : r.kind === filter));
+  return (
+    <div className="intel-section sop-lib">
+      <div className="cu-h">
+        <div><div className="aq-title">SOP library</div>
+          <div className="kg-note">Your runbooks, SOPs and architecture documents, read for every incident. Fixes quote them; steps not in any document are marked.</div></div>
+        {d.canManage && <><input ref={fileRef} type="file" multiple accept=".md,.markdown,.txt,.docx,.pdf" hidden onChange={(e) => { upload(e.target.files); e.target.value = ""; }} />
+          <button className="vc-btn sm" disabled={busy} onClick={() => fileRef.current?.click()}>{busy ? "Reading…" : "Upload documents"}</button></>}
+      </div>
+      <div className="pf-kpis">
+        <div className="pf-kpi"><b>{d.stats.docs}</b><span>documents · {d.stats.sops} SOPs, {d.stats.cards} architecture cards</span></div>
+        <div className="pf-kpi"><b>{d.stats.coverage != null ? `${d.stats.coverage}%` : "—"}</b><span>of this cluster's incidents (30 days) had a matching SOP{d.stats.planned ? ` · ${d.stats.planned} planned` : ""}</span></div>
+        <div className="pf-kpi"><b className={d.stats.outOfDate ? "pf-warnc" : ""}>{d.stats.outOfDate}</b><span>SOPs out of date with this cluster</span></div>
+        <div className="pf-kpi"><b className={d.stats.drafts ? "pf-violet" : ""}>{d.stats.drafts}</b><span>new SOPs drafted from verified fixes</span></div>
+      </div>
+      <div className="sop-rag">
+        <b>Search</b> {d.rag.embeddings ? <>by meaning with <b>{d.rag.model}</b> on Private AI Factory ({d.rag.vectors} passages) + keywords</> : <>by keywords — set <code>PRIVATE_AI_EMBED_URL</code> for search by meaning (bge-m3)</>}
+        {d.rag.rerank ? " · re-ranked" : ""} · documents stay on your network
+        <span className="ny-sp" />
+        <span className="gr-muted">{d.sources.length ? `${d.sources.length} source${d.sources.length === 1 ? "" : "s"} · ${d.sources.map((x) => x.kind === "git" ? (x.repo || "").split("/").slice(-1)[0] : "ServiceNow").join(", ")}` : "No source connected"} — Settings → Integrations → Knowledge sources</span>
+      </div>
+      <div className="ist-flt">
+        {[["all", "All"], ["sop", "SOPs"], ["service", "Service cards"], ["cluster", "Cluster cards"], ["stale", "Out of date"], ["draft", "Drafts"]].map(([k, l]) => <button key={k} className={"ist-chip" + (filter === k ? " on" : "")} onClick={() => setFilter(k)}>{l}</button>)}
+      </div>
+      {!d.docs.length ? (
+        <div className="ny-calm"><b>No documents yet.</b><span>Connect your SOP repository in Settings → Integrations → Knowledge sources, or upload Markdown, Word or PDF files. Templates: docs/ops-knowledge-templates.</span></div>
+      ) : (
+        <div className="ist-tw"><table className="kg-t2 ist-t"><thead><tr><th>Document</th><th>Source</th><th>Covers</th><th>Used</th><th>Fix success</th><th>Status</th></tr></thead><tbody>
+          {rows.map((r) => (
+            <tr key={r.id} className="sop-row" onClick={() => setOpen(r.id)}>
+              <td><b>{r.id}</b> {r.title !== r.id && <span>{r.title}</span>}<div className="gr-muted">{[r.owner && `owner ${r.owner}`, r.updatedAt && `updated ${day(r.updatedAt)}`].filter(Boolean).join(" · ")}</div></td>
+              <td>{SRC[r.source] || r.source}</td>
+              <td>{r.kind === "sop" ? (r.appliesTo.join(", ") || "by meaning") : r.kind === "service" ? "service card" : "cluster card"}</td>
+              <td>{r.used ? `${r.used}×` : "—"}</td>
+              <td>{r.done ? `${r.ok} of ${r.done}` : "—"}</td>
+              <td><span className={"ist-st " + (r.status === "draft" ? "archived" : r.drift === "out of date" ? "escalated" : "resolved")}>{r.status === "draft" ? "draft · waiting for owner" : r.drift || "current"}</span></td>
+            </tr>
+          ))}
+        </tbody></table></div>
+      )}
+    </div>
+  );
+}
+
+/* ───────────── Settings → Integrations → Knowledge sources ───────────── */
+
+export function KnowledgeSources() {
+  const [d, setD] = useState(null);
+  const [form, setForm] = useState({ kind: "git", repo: "", branch: "", path: "", query: "workflow_state=published", limit: 200 });
+  const [busy, setBusy] = useState(null);
+  const load = () => call("/api/sop-library/sources").then(setD).catch(() => setD({ sources: [], git: [] }));
+  useEffect(() => { load(); }, []);
+  const save = async () => { setBusy("save"); try { await call("/api/sop-library/sources", { method: "POST", body: form }); showToast("Source saved — syncing", "ok"); await load(); } catch (e) { showToast(e.message, "err"); } setBusy(null); };
+  const sync = async (id) => { setBusy(id); try { const r = await call(`/api/sop-library/sources/${id}/sync`, { method: "POST" }); showToast(`${r.docs} documents · ${r.added} new or changed · ${r.removed} removed`, "ok"); } catch (e) { showToast(e.message, "err"); } setBusy(null); load(); };
+  const remove = async (id) => { if (!window.confirm("Remove this source? Its documents leave the SOP library.")) return; try { await call(`/api/sop-library/sources/${id}`, { method: "DELETE" }); load(); } catch (e) { showToast(e.message, "err"); } };
+  if (!d) return null;
+  return (
+    <div className="sop-ks">
+      <div className="sop-h"><b>Knowledge sources</b><span className="gr-muted">SOPs and architecture documents for AI Intelligence → SOP library. Tokens are never stored here: Git uses the GitHub / GitLab token in the cluster secret.</span></div>
+      {d.sources.map((x) => (
+        <div key={x.id} className="sop-ks-r">
+          <b>{x.kind === "git" ? "Git" : "ServiceNow KB"}</b>
+          <span className="sop-ks-t">{x.kind === "git" ? `${x.repo}${x.branch ? ` @ ${x.branch}` : ""}${x.path ? ` / ${x.path}` : ""}` : x.query}</span>
+          <span className="gr-muted">{x.lastError ? <span className="ins-bad">{x.lastError.message}</span> : x.lastSync ? `${x.lastSync.docs} documents · synced ${new Date(x.lastSync.at).toLocaleString()}` : "not synced yet"}</span>
+          <button className="vc-btn sm" disabled={busy === x.id} onClick={() => sync(x.id)}>{busy === x.id ? "Syncing…" : "Sync now"}</button>
+          <button className="vc-btn ghost sm" onClick={() => remove(x.id)}>Remove</button>
+        </div>
+      ))}
+      <div className="sop-ks-f">
+        <select value={form.kind} onChange={(e) => setForm({ ...form, kind: e.target.value })} aria-label="Source type"><option value="git">Git repository</option><option value="servicenow">ServiceNow knowledge base</option></select>
+        {form.kind === "git" ? <>
+          <input placeholder="https://github.com/org/ops-knowledge" value={form.repo} onChange={(e) => setForm({ ...form, repo: e.target.value })} aria-label="Repository URL" style={{ flex: 2 }} />
+          <input placeholder="branch (default)" value={form.branch} onChange={(e) => setForm({ ...form, branch: e.target.value })} aria-label="Branch" />
+          <input placeholder="folder, e.g. sops" value={form.path} onChange={(e) => setForm({ ...form, path: e.target.value })} aria-label="Folder" />
+        </> : <>
+          <input placeholder="workflow_state=published^kb_knowledge_base.title=Platform" value={form.query} onChange={(e) => setForm({ ...form, query: e.target.value })} aria-label="Encoded query" style={{ flex: 2 }} />
+          <input type="number" min="1" max="500" value={form.limit} onChange={(e) => setForm({ ...form, limit: e.target.value })} aria-label="Max articles" style={{ maxWidth: 90 }} />
+        </>}
+        <button className="vc-btn primary sm" disabled={busy === "save"} onClick={save}>Add source</button>
+      </div>
+      {form.kind === "git" && d.git?.length > 0 && <div className="gr-muted">Git tokens on the hub: {d.git.map((g) => `${g.host} ${g.configured ? "✓" : "✗"}`).join(" · ")}. Markdown and text files are read (Word and PDF: upload them in the SOP library); templates/ folders and README files are skipped. Synced every 30 minutes.</div>}
+    </div>
+  );
+}

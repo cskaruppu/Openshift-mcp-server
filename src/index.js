@@ -638,6 +638,82 @@ async function sloStatus(cluster) {
 }
 
 /** Every few minutes: a service burning its budget fast makes its open incident SEV-1 (war room opens). */
+/* ── SOP library + RAG: fixes grounded in your own SOPs and architecture documents ── */
+async function sopEmbedFn() {
+  const E = await import("./services/private-ai/embeddings.js");
+  if (!E.embeddingsConfigured()) return null;
+  const fn = (texts) => E.embedMany(texts);
+  fn.model = E.embeddingModel()?.model || E.embeddingModel()?.name || "embeddings";
+  return fn;
+}
+/** Optional re-ranker on the Private AI Factory (vLLM / TEI / Cohere-style /rerank). */
+function sopRerankFn() {
+  const url = process.env.PRIVATE_AI_RERANK_URL;
+  if (!url) return null;
+  return async (query, documents) => {
+    const r = await fetch(`${url.replace(/\/$/, "")}/v1/rerank`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ model: process.env.PRIVATE_AI_RERANK_MODEL || "BAAI/bge-reranker-v2-m3", query, documents }), signal: AbortSignal.timeout(15_000) });
+    if (!r.ok) throw new Error(`re-ranker ${r.status}`);
+    const j = await r.json();
+    const out = new Array(documents.length).fill(0);
+    for (const x of j.results || j.data || []) out[x.index] = Number(x.relevance_score ?? x.score ?? 0);
+    const mx = Math.max(...out, 1e-9);
+    return out.map((v) => v / mx);
+  };
+}
+const _ocpVersion = new Map();
+async function clusterVersionOf(cluster) {
+  const k = clusterKeyOf(cluster), hit = _ocpVersion.get(k);
+  if (hit && Date.now() - hit.at < 600_000) return hit.v;
+  const cv = await inCluster(cluster, () => ocpGet("/apis/config.openshift.io/v1/clusterversions/version").catch(() => null)).catch(() => null);
+  const v = cv?.status?.desired?.version || (cv?.status?.history || []).find((h) => h.state === "Completed")?.version || null;
+  _ocpVersion.set(k, { at: Date.now(), v });
+  return v;
+}
+/** Plan the fix for one incident from the SOP library (RAG), save it on the incident. */
+async function sopPlanFor(s, { ai = true } = {}) {
+  const LIB = await import("./services/sop-library.js");
+  const RAG = await import("./services/sop-rag.js");
+  const ORCH = await import("./services/incident-orchestrator.js");
+  const docs = await LIB.listDocuments();
+  const version = await clusterVersionOf(s.cluster).catch(() => null);
+  const deps = s.namespace && s.target ? await dependsCached(s.cluster, s.namespace, s.target).catch(() => null) : null;
+  const graphNames = [...(deps?.callers || []).map((c) => c.name), ...(deps?.calls || []).map((c) => c.name || c.workload), deps?.workload?.name].filter(Boolean);
+  const r = await RAG.retrieve(s, { docs, vectors: await LIB.vectorsOf(), embed: await sopEmbedFn(), rerank: sopRerankFn(), graph: { names: graphNames }, cluster: s.cluster, version });
+  const proven = RAG.provenOf(s, await ORCH.listSessions({}), sameCluster);
+  let workloadExists = null;
+  const plural = { deployment: "deployments", statefulset: "statefulsets", daemonset: "daemonsets" }[String(s.remediation?.workloadKind || "deployment").toLowerCase()];
+  if (s.namespace && s.target && plural) workloadExists = await inCluster(s.cluster, () => ocpGet(`/apis/apps/v1/namespaces/${s.namespace}/${plural}/${s.target}`).then(() => true).catch((e) => (/404|not found/i.test(e?.message || "") ? false : null))).catch(() => null);
+  let aiPlan = null, engine = null;
+  if (ai && r.hits.length) {
+    try {
+      const out = await engineJSON(s.cluster, { prompt: RAG.planPrompt(s, r.hits), system: "You are a senior SRE writing a fix plan from the organisation's own SOPs. Cite only the documents given. Never invent commands. Output JSON only.", maxTokens: 600 });
+      aiPlan = RAG.validateAiPlan(out, r.hits); engine = out?.engine || null;
+    } catch { /* plan from the SOP itself */ }
+  }
+  const plan = { ...RAG.planFix(s, { hits: r.hits, docs, proven, workloadExists, version, ai: aiPlan }), retrieval: { method: r.method, considered: r.considered, query: r.query.slice(0, 200) }, engine: aiPlan ? engine : "SOP", library: LIB.libraryVersion() };
+  await ORCH.saveInsights(s.id, { sopPlan: plan });
+  return plan;
+}
+/** A verified fix that no SOP covered → a draft SOP for its owner to approve. */
+async function sopDraftsFromFixes() {
+  const LIB = await import("./services/sop-library.js");
+  const RAG = await import("./services/sop-rag.js");
+  const ORCH = await import("./services/incident-orchestrator.js");
+  const week = Date.now() - 7 * 86400000;
+  const due = (await ORCH.listSessions({})).filter((x) => x.verification?.ok && !x.selfHealed && !x.sopDrafted && x.remediation?.command && Date.parse(x.resolvedAt || 0) > week && !(x.sopPlan?.checks?.documented?.ok)).slice(0, 3);
+  for (const x of due) {
+    const md = RAG.draftFromFix(x);
+    const doc = LIB.parseDocument({ name: `${x.id}.md`, text: md, source: "drafted", sourceRef: { sessionId: x.id, incident: x.incidentNumber || null } });
+    if (!(await LIB.getDocument(doc.id))) await LIB.saveDocument({ ...doc, raw: md }, { embed: await sopEmbedFn() });
+    await ORCH.saveInsights(x.id, { sopDrafted: true });
+  }
+}
+const _sopDrift = new Map(); // "docId|cluster" → drift result
+async function sopSyncAll() {
+  const LIB = await import("./services/sop-library.js");
+  for (const src of (await LIB.listSources()).filter((x) => x.enabled !== false)) await LIB.syncSource(src, { embed: await sopEmbedFn() }).catch((e) => console.error(`[sop] ${src.id}: ${e.message}`));
+}
+
 /* ── Page speed: shared caches for the AI Intelligence views ── */
 const _detectCache = new Map(), _detectInflight = new Map();
 const _forecastWarming = new Set();
@@ -2316,13 +2392,13 @@ function rewindRequestBody(req, buf) {
   req[Symbol.asyncIterator] = () => replay[Symbol.asyncIterator]();
 }
 
-async function readJsonBody(req) {
+async function readJsonBody(req, maxBytes = MAX_BODY_BYTES) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let size = 0;
     req.on("data", (c) => {
       size += c.length;
-      if (size > MAX_BODY_BYTES) {
+      if (size > maxBytes) {
         req.destroy();
         return reject(new Error("Request body too large"));
       }
@@ -2899,6 +2975,8 @@ async function startSSE() {
       if (MCP_MODE !== "spoke") { const tp = setInterval(() => problemsAndReports().catch((e) => console.error("[problems]", e.message)), 60 * 60_000); if (tp.unref) tp.unref(); }
       if (MCP_MODE !== "spoke") {
         const ts = setInterval(() => sloAutomation().catch((e) => console.error("[slo]", e.message)), 5 * 60_000); if (ts.unref) ts.unref();
+        const tsop = setInterval(() => sopSyncAll().catch((e) => console.error("[sop]", e.message)), Number(process.env.SOP_SYNC_MS) || 30 * 60_000); if (tsop.unref) tsop.unref();
+        setTimeout(() => sopSyncAll().catch(() => {}), 60_000).unref?.();
         const tf = setInterval(async () => { for (const c of ["local", ...Object.keys(getAllSpokes() || {})]) await forecastTick(c).catch((e) => console.error("[forecast]", c, e.message)); }, Number(process.env.FORECAST_TICK_MS) || 10 * 60_000); if (tf.unref) tf.unref();
         const tl = setInterval(async () => { for (const c of ["local", ...Object.keys(getAllSpokes() || {})]) await learningObserve(c).catch(() => {}); }, 30 * 60_000); if (tl.unref) tl.unref();
       }
@@ -4296,6 +4374,102 @@ async function startSSE() {
     // ── Autonomous incident sessions (Phase 2) ────────────────────────────
     // Managed lifecycle: promote a detection → RCA → ServiceNow INC → fix →
     // dry-run → AWAITING_APPROVAL → (human click) → apply → verify → close.
+    // ── SOP library (RAG): documents, sources, drafts, and the grounded fix plan per incident ──
+    if (url.pathname.startsWith("/api/sop-library") || /^\/api\/intelligence\/incident-sessions\/[\w-]+\/sop-plan$/.test(url.pathname)) {
+      try {
+        const LIB = await import("./services/sop-library.js");
+        const RAG = await import("./services/sop-rag.js");
+        const ORCH = await import("./services/incident-orchestrator.js");
+        const who = req.user?.name || (getAuthMode() === "none" ? "admin" : "operator");
+        const pm = url.pathname.match(/^\/api\/intelligence\/incident-sessions\/([\w-]+)\/sop-plan$/);
+        if (pm) {
+          const s = await ORCH.getIncidentSession(pm[1]);
+          if (!s) return sendJson(res, 404, { error: "Incident not found" });
+          if (req.method === "GET") return sendJson(res, 200, s.sopPlan || null);
+          if (req.method !== "POST") return sendJson(res, 405, { error: "Method not allowed" });
+          if (enforceRateLimit(req, res, { burst: 4, refillPerSec: 0.05 })) return;
+          return sendJson(res, 200, await sopPlanFor(s));
+        }
+        const cluster = requestedCluster(url);
+        if (req.method === "GET" && url.pathname === "/api/sop-library") {
+          const docs = await LIB.listDocuments();
+          const all = await ORCH.listSessions({});
+          const mine = all.filter((x) => sameCluster(x.cluster, cluster) && x.sopPlan && Date.now() - Date.parse(x.detectedAt || 0) < 30 * 86400000);
+          const use = new Map();
+          for (const x of all) for (const id of new Set((x.sopPlan?.sources || []).filter((y) => y.kind === "sop").slice(0, 1).map((y) => y.docId))) {
+            const u = use.get(id) || { used: 0, ok: 0, done: 0 }; u.used++;
+            if (x.resolvedAt || x.state === "escalated") { u.done++; if (x.verification?.ok && !x.selfHealed) u.ok++; }
+            use.set(id, u);
+          }
+          const E = await import("./services/private-ai/embeddings.js");
+          const rows = docs.map((d) => ({ id: d.id, title: d.title, kind: d.kind, source: d.source, url: d.sourceRef?.url || null, owner: d.owner, updatedAt: d.updatedAt, status: d.status,
+            appliesTo: d.appliesTo, sections: d.sections.length, steps: d.steps.length, ...(use.get(d.id) || { used: 0, ok: 0, done: 0 }), drift: _sopDrift.get(`${d.id}|${clusterKeyOf(cluster)}`)?.status || null }))
+            .sort((a, b) => (a.status === "draft") - (b.status === "draft") || b.used - a.used || a.title.localeCompare(b.title));
+          return sendJson(res, 200, {
+            docs: rows,
+            stats: { docs: docs.filter((d) => d.status !== "draft").length, sops: docs.filter((d) => d.kind === "sop" && d.status !== "draft").length, cards: docs.filter((d) => d.kind !== "sop").length,
+              coverage: mine.length ? Math.round((mine.filter((x) => x.sopPlan.checks?.documented?.ok).length / mine.length) * 100) : null, planned: mine.length,
+              outOfDate: rows.filter((r) => r.drift === "out of date").length, drafts: rows.filter((r) => r.status === "draft").length },
+            rag: { embeddings: E.embeddingsConfigured(), model: E.embeddingModel()?.model || null, vectors: (await LIB.vectorsOf()).size, rerank: !!process.env.PRIVATE_AI_RERANK_URL },
+            sources: await LIB.listSources(), canManage: checkPermission(req, "manage"),
+          });
+        }
+        if (url.pathname === "/api/sop-library/sources") {
+          if (req.method === "GET") return sendJson(res, 200, { sources: await LIB.listSources(), git: (await import("./services/remediation/git-providers.js")).gitStatus() });
+          if (!checkPermission(req, "manage")) return sendJson(res, 403, { error: "Knowledge sources need the Admin role" });
+          if (req.method === "POST") { const b = await readJsonBody(req).catch(() => ({})); return sendJson(res, 200, await LIB.saveSource(b)); }
+          return sendJson(res, 405, { error: "Method not allowed" });
+        }
+        const srcM = url.pathname.match(/^\/api\/sop-library\/sources\/([\w.-]+)(\/sync)?$/);
+        if (srcM) {
+          if (!checkPermission(req, "manage")) return sendJson(res, 403, { error: "Knowledge sources need the Admin role" });
+          const src = (await LIB.listSources()).find((x) => x.id === srcM[1]);
+          if (!src) return sendJson(res, 404, { error: "Source not found" });
+          if (srcM[2] && req.method === "POST") { if (enforceRateLimit(req, res, { burst: 3, refillPerSec: 0.02 })) return; return sendJson(res, 200, await LIB.syncSource(src, { embed: await sopEmbedFn() })); }
+          if (!srcM[2] && req.method === "DELETE") { await LIB.removeSource(src.id); return sendJson(res, 200, { ok: true }); }
+          return sendJson(res, 405, { error: "Method not allowed" });
+        }
+        if (url.pathname === "/api/sop-library/upload" && req.method === "POST") {
+          if (!checkPermission(req, "manage")) return sendJson(res, 403, { error: "Uploading documents needs the Admin role" });
+          if (enforceRateLimit(req, res, { burst: 10, refillPerSec: 0.2 })) return;
+          const b = await readJsonBody(req, 8 * 1024 * 1024).catch(() => null);
+          if (!b?.name || !b?.contentBase64) return sendJson(res, 400, { error: "name and contentBase64 are required" });
+          const buf = Buffer.from(String(b.contentBase64), "base64");
+          if (buf.length > 5 * 1024 * 1024) return sendJson(res, 413, { error: "Files up to 5 MB" });
+          const { text, format } = await LIB.extractText(String(b.name), buf);
+          const doc = LIB.parseDocument({ name: String(b.name).slice(0, 120), text, format, source: "upload", sourceRef: { by: who, file: String(b.name).slice(0, 120) } });
+          if (!doc.chunks.length) return sendJson(res, 400, { error: "No text found in the file" });
+          await LIB.saveDocument(doc, { embed: await sopEmbedFn() });
+          return sendJson(res, 200, { id: doc.id, title: doc.title, kind: doc.kind, sections: doc.sections.length, steps: doc.steps.length });
+        }
+        const dm = url.pathname.match(/^\/api\/sop-library\/doc\/([^/]+?)(\.md)?(\/check|\/decide)?$/);
+        if (dm) {
+          const id = decodeURIComponent(dm[1]);
+          const doc = await LIB.getDocument(id);
+          if (!doc) return sendJson(res, 404, { error: "Document not found" });
+          if (dm[2]) { res.writeHead(200, { "Content-Type": "text/markdown; charset=utf-8", "Content-Disposition": `attachment; filename=${id.replace(/[^\w.-]+/g, "_")}.md` }); return res.end(doc.raw || doc.sections.map((x) => `${x.level > 1 ? `${"#".repeat(x.level)} ${x.id.slice(1)}. ` : "# "}${x.heading}\n\n${x.text}`).join("\n\n")); }
+          if (dm[3] === "/check" && req.method === "POST") {
+            const version = await clusterVersionOf(cluster).catch(() => null);
+            const out = await inCluster(cluster, () => RAG.driftCheck(doc, { get: ocpGet, version }));
+            _sopDrift.set(`${id}|${clusterKeyOf(cluster)}`, out);
+            return sendJson(res, 200, out);
+          }
+          if (dm[3] === "/decide" && req.method === "POST") {
+            if (!checkPermission(req, "manage")) return sendJson(res, 403, { error: "Approving SOPs needs the Admin role" });
+            const b = await readJsonBody(req).catch(() => ({}));
+            return sendJson(res, 200, await LIB.decideDraft(id, { approve: !!b.approve, by: who }));
+          }
+          if (!dm[3] && req.method === "DELETE") {
+            if (!checkPermission(req, "manage")) return sendJson(res, 403, { error: "Removing documents needs the Admin role" });
+            if (doc.source === "git" || doc.source === "servicenow") return sendJson(res, 400, { error: "Remove it from its source; it leaves the library at the next sync" });
+            return sendJson(res, 200, { ok: await LIB.deleteDocument(id) });
+          }
+          if (!dm[3] && req.method === "GET") return sendJson(res, 200, { ...doc, chunks: undefined, raw: undefined, drift: _sopDrift.get(`${id}|${clusterKeyOf(cluster)}`) || null });
+          return sendJson(res, 405, { error: "Method not allowed" });
+        }
+        return sendJson(res, 404, { error: "Not found" });
+      } catch (e) { return sendJson(res, e.status || 500, { error: e.message }); }
+    }
     // ── Automation → Performance ──
     if (url.pathname === "/api/intelligence/performance" && req.method === "GET") {
       try {
@@ -4442,7 +4616,7 @@ async function startSSE() {
             session: { id: s.id, namespace: s.namespace, target: s.target, rca: s.rca || null, rcaFeedback: s.rcaFeedback || null, rootCauseRejected: s.rootCauseRejected || null,
               gitops: s.gitops || null, remediation: s.remediation || null, dryRunOk: !!s.dryRunOk, verification: s.verification || null, stability: s.stability || null,
               beforeSnapshot: s.beforeSnapshot || null, afterSnapshot: s.afterSnapshot || null, approvedBy: s.approvedBy || null, autoApproved: !!s.autoApproved,
-              changeId: s.changeId || null, escalationReason: s.escalationReason || null, terminal: s.terminal || null, policyDecision: s.policyDecision || null },
+              changeId: s.changeId || null, escalationReason: s.escalationReason || null, terminal: s.terminal || null, policyDecision: s.policyDecision || null, sopPlan: s.sopPlan || null, simulation: s.simulation || null },
           });
         } catch (e) { return sendJson(res, e.status || 500, { error: e.message }); }
       }
@@ -13187,6 +13361,11 @@ spec:
           const { listSessions: LS } = await import("./services/incident-orchestrator.js");
           const due = (await LS({ cluster: "all" })).filter((x) => ["awaiting_approval", "escalated"].includes(x.state) && (!x.investigation || Date.now() - Date.parse(x.investigation.at) > 30 * 60_000)).slice(0, 2);
           for (const x of due) await runInvestigation(x).catch((e) => console.error(`[investigation] ${x.id}: ${e.message}`));
+          // Fix plan from the SOP library (RAG): new incidents, and again when the library changed.
+          const LIBV = (await import("./services/sop-library.js")).libraryVersion();
+          const toPlan = (await LS({ cluster: "all" })).filter((x) => ["awaiting_approval", "escalated"].includes(x.state) && (!x.sopPlan || x.sopPlan.library !== LIBV || Date.now() - Date.parse(x.sopPlan.at) > 6 * 3600_000)).slice(0, 2);
+          for (const x of toPlan) await sopPlanFor(x).catch((e) => console.error(`[sop-plan] ${x.id}: ${e.message}`));
+          await sopDraftsFromFixes().catch((e) => console.error("[sop-draft]", e.message));
         }
       } catch (e) { console.error("[incident-loop] duplicate merge:", e.message); }
       const extClosed = await reconcileExternalClosures();

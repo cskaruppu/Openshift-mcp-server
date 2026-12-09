@@ -58,6 +58,7 @@ function Card({ s, cluster, busy, onAct, onInsights }) {
   const [open, setOpen] = useState(false);
   const r = s.rca || {};
   const rem = s.remediation || {};
+  const plan = s.sopPlan || null;
   const sev = s.severity || "SEV-3";
   const rows = s.beforeSnapshot?.rows || [];
   const notReady = rows.filter((x) => !x.healthy).length;
@@ -111,18 +112,31 @@ function Card({ s, cluster, busy, onAct, onInsights }) {
           </div>
         </section>
         <section>
-          <div className="ny-k">Fix {rem.command && <span>risk {rem.risk || "—"} · {rem.reversible ? "reversible" : "not reversible"}</span>}</div>
-          {rem.command ? <>
-            <code className="ny-cmd">{rem.command}</code>
-            <div className="ny-mini">
-              {s.dryRunOk ? <span className="ny-ok">✓ dry run passed</span> : <span>dry run not run yet</span>}
-              {rem.reversible && <span>undo kept for 7 days</span>}
+          <div className="ny-k">Fix {plan ? <span>confidence {plan.confidence.total}{rem.command ? ` · ${rem.reversible ? "reversible" : "not reversible"}` : ""}</span> : rem.command && <span>risk {rem.risk || "—"} · {rem.reversible ? "reversible" : "not reversible"}</span>}</div>
+          {rem.command || plan ? <>
+            <p className="ny-big ny-fix">{plan?.summary || (rem.description ? `${rem.description}.` : "Apply the prepared fix.")}</p>
+            <div className="ny-src">
+              {plan?.checks?.documented?.ok && plan.sources.filter((x) => x.kind === "sop").slice(0, 1).map((x) => (
+                <span key={x.docId} className="ny-chip doc" title={`${x.title} — ${x.heading || ""}\n“${x.quote}”`}>📄 {x.docId} {x.section}{x.heading ? ` · ${x.heading}` : ""}</span>
+              ))}
+              {plan && !plan.checks?.documented?.ok && <span className="ny-chip none" title="No SOP covers this problem yet; a draft SOP is created once the fix is verified">no SOP yet</span>}
+              {plan?.checks?.proven?.ok && <span className="ny-chip ok">✓ {plan.checks.proven.text}</span>}
+              {s.dryRunOk ? <span className="ny-chip ok">✓ dry run passed</span> : rem.command && <span className="ny-chip">dry run not run yet</span>}
+              {!plan && <span className="ny-chip">matching your SOPs…</span>}
             </div>
-            {rem.sizing && (
-              <details className="ny-size">
-                <summary>Why {rem.afterMemory}{rem.afterRequest ? ` (request ${rem.afterRequest})` : ""}? <span className="gr-muted">{rem.sizing.ai?.used ? "measured · AI-reviewed" : rem.sizing.measured?.peakMi != null ? "measured use" : "no usage history"} · confidence {rem.sizing.confidence}</span></summary>
-                <ul>{rem.sizing.basis.map((b, i) => <li key={i}>{b}</li>)}</ul>
-                {rem.sizing.ai && <p>{rem.sizing.ai.used ? <><b>AI review:</b> {rem.sizing.ai.reasoning}</> : <><b>AI suggested {rem.sizing.ai.limitMi} Mi</b> — not used: {rem.sizing.ai.why}.</>}</p>}
+            {plan?.conflict && <p className="ny-warn ny-conflict">⚠ {plan.conflict}</p>}
+            {rem.command && (
+              <details className="ny-cmdh">
+                <summary>Show command</summary>
+                <code className="ny-cmd">{rem.command}</code>
+                {rem.reversible && <div className="gr-muted">undo kept for 7 days</div>}
+                {rem.sizing && (
+                  <details className="ny-size">
+                    <summary>Why {rem.afterMemory}{rem.afterRequest ? ` (request ${rem.afterRequest})` : ""}? <span className="gr-muted">{rem.sizing.ai?.used ? "measured · AI-reviewed" : rem.sizing.measured?.peakMi != null ? "measured use" : "no usage history"} · confidence {rem.sizing.confidence}</span></summary>
+                    <ul>{rem.sizing.basis.map((b, i) => <li key={i}>{b}</li>)}</ul>
+                    {rem.sizing.ai && <p>{rem.sizing.ai.used ? <><b>AI review:</b> {rem.sizing.ai.reasoning}</> : <><b>AI suggested {rem.sizing.ai.limitMi} Mi</b> — not used: {rem.sizing.ai.why}.</>}</p>}
+                  </details>
+                )}
               </details>
             )}
           </> : <p className="ny-big">No safe automatic fix. {s.escalationReason || "A person needs to look at this."}</p>}

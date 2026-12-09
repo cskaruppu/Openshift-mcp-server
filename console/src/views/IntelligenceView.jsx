@@ -18,6 +18,7 @@ import NeedsYou, { RcaEngineSettings, problemOf as needsProblemOf } from "../com
 import IncidentInsights, { RcaButtons, RecurringProblems } from "../components/intel/Insights";
 import { ChangeRisk, ServiceLevels, LearningLoop, AgentNetwork } from "../components/intel/Autonomy";
 import { AllIncidents } from "../components/intel/IncidentStatus";
+import SopLibrary from "../components/intel/SopLibrary";
 
 const SEV = { critical: "#ef4444", warning: "#f59e0b", info: "#3b82f6" };
 // How long a closed incident keeps its card — and therefore its CLI transcript
@@ -2047,6 +2048,7 @@ export function IntelligenceView() {
       {activeTab === "allincidents" && <AllIncidents cluster={cluster} onInsights={setInsightsId} />}
       {activeTab === "comingup" && <ComingUp cluster={cluster} onIncident={setInsightsId} onChanged={() => refetchForecast()} />}
       {activeTab === "performance" && <Performance cluster={cluster} onIncident={setInsightsId} />}
+      {activeTab === "soplibrary" && <SopLibrary cluster={cluster} />}
 
       {activeTab === "playbook" && (
         <div className="intel-section">

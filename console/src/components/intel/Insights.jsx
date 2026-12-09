@@ -4,6 +4,7 @@ import { showToast } from "../../store/toastStore";
 import { WarRoom } from "./Autonomy";
 import { StatusTimeline } from "./IncidentStatus";
 import { RcaEvidence } from "./AutoRemediation";
+import { SopFixPlan } from "./SopLibrary";
 import { ColumnGraph } from "../graph/GraphView";
 
 // Incident insights (opened from a Needs you card or a recurring problem):
@@ -137,7 +138,8 @@ export default function IncidentInsights({ id, cluster, onClose }) {
           {tab === "root" && <RootCause s={d.session} cluster={cluster} />}
           {tab === "investigation" && <Investigation id={id} cluster={cluster} initial={d.investigation} state={d.state} />}
           {tab === "fix" && <>
-            <FixDetail s={d.session} />
+            <SopFixPlan s={d.session} id={id} cluster={cluster} />
+            <div style={{ marginTop: 12 }}><FixDetail s={d.session} /></div>
             <section className="vc-card" style={{ marginTop: 12 }}><div className="ny-k">Permanent fix <span>so it stops coming back</span></div>
               {aiBusy && !pf ? <p className="gr-muted">AI is working out a permanent fix…</p> : pf ? <>
                 <p className="ny-big"><b>{pf.title}</b></p><p className="ny-big">{pf.detail}</p>
@@ -214,8 +216,8 @@ function FixDetail({ s }) {
   const rows = (snap) => snap?.rows || [];
   return (
     <section className="vc-card">
-      <div className="ny-k">Fix {m.command && <span>risk {m.risk || "—"} · {m.reversible ? "reversible" : "not reversible"}{s.dryRunOk ? " · dry run passed" : ""}</span>}</div>
-      {m.command ? <code className="ny-cmd">{m.command}</code> : <p className="ny-big">No safe automatic fix. {s.escalationReason || "A person needs to look at this."}</p>}
+      <div className="ny-k">What was prepared {m.command && <span>risk {m.risk || "—"} · {m.reversible ? "reversible" : "not reversible"}{s.dryRunOk ? " · dry run passed" : ""}</span>}</div>
+      {m.command ? <details className="ny-cmdh"><summary>Show command</summary><code className="ny-cmd">{m.command}</code></details> : <p className="ny-big">No safe automatic fix. {s.escalationReason || "A person needs to look at this."}</p>}
       {m.description && <p className="gr-muted">{m.description}</p>}
       {(s.approvedBy || s.autoApproved) && <p className="gr-muted">Approved by {s.autoApproved ? "the auto-remediation policy" : s.approvedBy}</p>}
       {s.verification && <p className={s.verification.ok ? "ny-ok" : "ins-bad"}>{s.verification.ok ? "✓ Verified" : "✗ Not verified"}: {s.verification.summary}{s.stability ? ` · ${s.stability.summary}` : ""}</p>}
