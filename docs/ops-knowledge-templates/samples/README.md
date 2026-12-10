@@ -9,7 +9,7 @@ sources**, or upload the files in **AI Intelligence → Automation → Playbooks
 
 | Folder | Documents |
 |---|---|
-| `sops/platform/` | Pod: CrashLoopBackOff (SOP-POD-001), ImagePullBackOff (SOP-POD-002), Pending (SOP-POD-003), not ready / probes (SOP-POD-004) · Deployment rollout / replicas (SOP-DEP-001) · Service / Route 503 (SOP-SVC-001) · Namespace quota, LimitRange, Terminating (SOP-NS-001) · PVC Pending / full (SOP-STO-001) · ConfigMap / Secret errors (SOP-CFG-001) · NetworkPolicy, DNS, egress (SOP-NET-001) · Cluster: node NotReady (SOP-CLU-001), node pressure (SOP-CLU-002), cluster operator degraded (SOP-CLU-003), certificate expiry (SOP-CLU-004). Memory / OOMKilled is `../examples/SOP-OCP-014-memory-limits.md`. |
+| `sops/platform/` | Pod: CrashLoopBackOff (SOP-POD-001), ImagePullBackOff (SOP-POD-002), Pending (SOP-POD-003), not ready / probes (SOP-POD-004) · Deployment rollout / replicas (SOP-DEP-001) · Service / Route 503 (SOP-SVC-001) · Namespace quota, LimitRange, Terminating (SOP-NS-001) · PVC Pending / full (SOP-STO-001) · ConfigMap / Secret errors (SOP-CFG-001) · NetworkPolicy, DNS, egress (SOP-NET-001) · Init container failure (SOP-POD-005) · Pod stuck Terminating (SOP-POD-006) · Memory / OOMKilled incl. traffic spikes (SOP-OCP-014) · SCC / permission denied / CreateContainerError (SOP-SEC-001) · Volume mount failed / ContainerCreating (SOP-STO-002) · Job / CronJob failed (SOP-JOB-001) · Cluster: node NotReady (SOP-CLU-001), node pressure (SOP-CLU-002), cluster operator degraded (SOP-CLU-003), certificate expiry (SOP-CLU-004). |
 | `architecture/` | ARCH-APP-001 online store (shop) · ARCH-APP-002 ML platform (mlflow, training, notebooks) · ARCH-PLAT-001 OpenShift platform (hub, spokes, ingress, DNS, monitoring, GitOps, identity, storage, egress) |
 | `services/` | Service cards: checkout, redis-cart |
 | `clusters/` | Cluster card: cluster01 |
@@ -20,7 +20,8 @@ When a pod fails, the incident is matched against the whole library and the best
 used for the fix plan (Needs you → Fix, incident page → Fix):
 
 1. **SOPs by alert** — an SOP whose `applies_to` lists the incident's signal (for example
-   `crashLoop`, `oomKilled`, `nodeNotReady`, `pvcFilling`) ranks first. SOPs with an empty
+   `crashLoop`, `oomKilled`, `configError`, `containerStartError`, `containerCreating`,
+   `initFailure`, `podTerminating`, `jobFailed`, `nodeNotReady`, `pvcFilling`) ranks first. SOPs with an empty
    `applies_to` (Service/Route, network, quota, certificates) are found by meaning.
 2. **Architecture by workload** — an architecture document whose `services:` lists the failing
    workload is pulled in ("architecture of this application"), so the plan sees what depends on

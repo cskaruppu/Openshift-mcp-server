@@ -2,7 +2,7 @@
 id: SOP-CFG-001
 title: Container cannot start because of ConfigMap or Secret errors
 owner: team-platform
-applies_to: []
+applies_to: [configError, CreateContainerConfigError]
 scope:
   clusters: ["*"]
   namespaces: ["*", "!openshift-*", "!kube-*"]
@@ -10,7 +10,7 @@ scope:
 risk: low
 reversible: true
 gitops: required
-last_reviewed: 2026-12-09
+last_reviewed: 2026-12-10
 review_every: 6 months
 related: [SOP-POD-001]
 ---

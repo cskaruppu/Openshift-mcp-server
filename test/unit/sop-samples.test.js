@@ -8,7 +8,7 @@ import { retrieve } from "../../src/services/sop-rag.js";
 
 const ROOT = fileURLToPath(new URL("../../docs/ops-knowledge-templates/", import.meta.url));
 const walk = (d) => readdirSync(d).flatMap((f) => (statSync(join(d, f)).isDirectory() ? walk(join(d, f)) : f.endsWith(".md") && f !== "README.md" ? [join(d, f)] : []));
-const files = [...walk(join(ROOT, "samples")), join(ROOT, "examples/SOP-OCP-014-memory-limits.md")];
+const files = walk(join(ROOT, "samples")); // SOP-OCP-014 lives in samples/ too (same file as examples/)
 const docs = files.map((f) => parseDocument({ name: f.split("/").pop(), text: readFileSync(f, "utf8"), source: "git" }));
 const byId = new Map(docs.map((d) => [d.id, d]));
 
@@ -43,6 +43,22 @@ describe("sample knowledge set", () => {
     const r = await retrieve({ cluster: "cluster01", rule: "nodeNotReady", signal: "NodeNotReady", signature: "nodeNotReady:-:worker-3", node: "worker-3", target: "worker-3", title: "Node worker-3 NotReady" }, { docs });
     assert.equal(r.hits.find((h) => h.kind === "sop").docId, "SOP-CLU-001");
   });
+  it("the copy of SOP-OCP-014 in samples/ is the same as the example", () => {
+    assert.equal(readFileSync(join(ROOT, "samples/sops/platform/SOP-OCP-014-memory-limits.md"), "utf8"), readFileSync(join(ROOT, "examples/SOP-OCP-014-memory-limits.md"), "utf8"));
+  });
+  const top = async (inc) => (await retrieve({ cluster: "cluster01", ...inc }, { docs })).hits.find((h) => h.kind === "sop")?.docId;
+  const pod = (rule, signal, ns = "shop", target = "checkout") => ({ rule, signal, signature: `${rule}:${ns}:${target}`, namespace: ns, target, title: `${signal} — ${ns}/${target}` });
+  for (const [rule, signal, want, ns, target] of [
+    ["configError", "CreateContainerConfigError", "SOP-CFG-001"],
+    ["containerStartError", "CreateContainerError", "SOP-SEC-001"],
+    ["containerCreating", "ContainerCreating", "SOP-STO-002"],
+    ["initFailure", "Init:CrashLoopBackOff", "SOP-POD-005"],
+    ["jobFailed", "BackoffLimitExceeded", "SOP-JOB-001", "batch", "report-job"],
+    ["podTerminating", "Terminating", "SOP-POD-006"],
+    ["oomKilled", "OOMKilled", "SOP-OCP-014"],
+  ]) {
+    it(`${rule} finds ${want}`, async () => assert.equal(await top(pod(rule, signal, ns, target)), want));
+  }
   it("a filling volume finds the storage SOP", async () => {
     const r = await retrieve({ cluster: "cluster01", rule: "pvcFilling", signal: "PVCFillingUp", signature: "pvcFilling:shop:data-postgres-0", namespace: "shop", target: "data-postgres-0", title: "PVC shop/data-postgres-0 filling up" }, { docs });
     assert.equal(r.hits.find((h) => h.kind === "sop").docId, "SOP-STO-001");
