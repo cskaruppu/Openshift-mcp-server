@@ -36,6 +36,13 @@ export const DEFAULT_THRESHOLDS = {
   imagePull:        { enabled: true, dwellMinutes: 10, severity: "SEV-3", standard: "KubeContainerWaiting" },
   podNotReady:      { enabled: true, dwellMinutes: 15, severity: "SEV-3", standard: "KubePodNotReady" },
   podPending:       { enabled: true, dwellMinutes: 15, severity: "SEV-3", standard: "KubePodNotScheduled" },
+  // Scheduled pods that cannot start — each its own signal, so each finds its own SOP.
+  configError:      { enabled: true, dwellMinutes: 5,  severity: "SEV-2", standard: "KubeContainerWaiting (CreateContainerConfigError)" },
+  containerStartError: { enabled: true, dwellMinutes: 5, severity: "SEV-2", standard: "KubeContainerWaiting (CreateContainerError / RunContainerError)" },
+  containerCreating: { enabled: true, dwellMinutes: 10, severity: "SEV-3", standard: "KubeContainerWaiting (ContainerCreating — FailedMount / FailedAttachVolume)" },
+  initFailure:      { enabled: true, dwellMinutes: 10, minRestarts: 3, severity: "SEV-2", standard: "KubePodNotReady (Init:CrashLoopBackOff / Init:Error)" },
+  podTerminating:   { enabled: true, dwellMinutes: 15, severity: "SEV-3", standard: "pod stuck Terminating (past its grace period)" },
+  jobFailed:        { enabled: true, windowMinutes: 120, severity: "SEV-3", standard: "KubeJobFailed (BackoffLimitExceeded / DeadlineExceeded)" },
   zeroReady:        { enabled: true, dwellMinutes: 5,  severity: "SEV-1", standard: "KubeDeploymentReplicasMismatch (0 ready)" },
   replicaMismatch:  { enabled: true, dwellMinutes: 15, severity: "SEV-3", standard: "KubeDeploymentReplicasMismatch" },
   nodeNotReady:     { enabled: true, dwellMinutes: 5,  severity: "SEV-1", standard: "KubeNodeNotReady" },
@@ -239,11 +246,23 @@ async function fetchAlertmanager() {
 // ---------------------------------------------------------------------------
 // Symptom collection — one raw finding per breached threshold
 // ---------------------------------------------------------------------------
-function collectPodSymptoms(pods, T, symptoms, seenKeys = new Set()) {
+export function collectPodSymptoms(pods, T, symptoms, seenKeys = new Set()) {
   for (const pod of pods) {
     const ns = pod.metadata?.namespace || "";
     if (NOISE_NAMESPACES.some((re) => re.test(ns))) continue;
-    if (pod.metadata?.deletionTimestamp) continue; // terminating — not an incident
+    // Terminating is normal for its grace period; stuck well past it is an incident
+    // (finalizers, an unreachable node, or a volume that will not detach).
+    if (pod.metadata?.deletionTimestamp) {
+      const grace = Math.ceil((pod.metadata.deletionGracePeriodSeconds ?? pod.spec?.terminationGracePeriodSeconds ?? 30) / 60);
+      const stuck = (minutesSince(pod.metadata.deletionTimestamp) ?? 0) - grace;
+      if (T.podTerminating?.enabled && stuck >= T.podTerminating.dwellMinutes) {
+        const fin = pod.metadata.finalizers || [];
+        symptoms.push({ namespace: ns, pod: pod.metadata.name, node: pod.spec?.nodeName || null, owner: ownerOf(pod), kind: "pod",
+          signal: "Terminating", severity: T.podTerminating.severity, dwellMinutes: stuck, rule: "podTerminating", standard: T.podTerminating.standard,
+          evidence: `stuck Terminating ${stuck}m past its grace period${fin.length ? ` — finalizers: ${fin.join(", ").slice(0, 120)}` : ""}${pod.spec?.nodeName ? ` · node ${pod.spec.nodeName}` : ""}` });
+      }
+      continue;
+    }
     const name = pod.metadata.name;
     const node = pod.spec?.nodeName || null;
     const phase = pod.status?.phase;
@@ -325,6 +344,26 @@ function collectPodSymptoms(pods, T, symptoms, seenKeys = new Set()) {
         }
       }
 
+      // Config the container needs is missing (Secret / ConfigMap / key / env).
+      const waitMsg = String(cs.state?.waiting?.message || "").replace(/\s+/g, " ").slice(0, 160);
+      const waitedFor = minutesSince(pod.status?.startTime || pod.metadata?.creationTimestamp) ?? 0;
+      if (T.configError?.enabled && waitReason === "CreateContainerConfigError" && waitedFor >= T.configError.dwellMinutes) {
+        symptoms.push({ ...base, signal: "CreateContainerConfigError", container: cs.name, severity: T.configError.severity, dwellMinutes: waitedFor,
+          rule: "configError", standard: T.configError.standard, evidence: `container "${cs.name}" cannot be created: ${waitMsg || "missing Secret / ConfigMap / key"}` });
+      }
+      // The runtime refused to create or start it (often permissions / SCC, a bad command or mount).
+      if (T.containerStartError?.enabled && /^(CreateContainerError|RunContainerError)$/.test(waitReason) && waitedFor >= T.containerStartError.dwellMinutes) {
+        symptoms.push({ ...base, signal: waitReason, container: cs.name, severity: T.containerStartError.severity, dwellMinutes: waitedFor,
+          rule: "containerStartError", standard: T.containerStartError.standard, evidence: `container "${cs.name}": ${waitReason}${waitMsg ? ` — ${waitMsg}` : ""}` });
+      }
+      // Scheduled but never got past ContainerCreating: almost always a volume that will not mount.
+      if (T.containerCreating?.enabled && waitReason === "ContainerCreating" && waitedFor >= T.containerCreating.dwellMinutes) {
+        const pvcs = (pod.spec?.volumes || []).filter((v) => v.persistentVolumeClaim).map((v) => v.persistentVolumeClaim.claimName);
+        symptoms.push({ ...base, signal: "ContainerCreating", container: cs.name, severity: T.containerCreating.severity, dwellMinutes: waitedFor,
+          rule: "containerCreating", standard: T.containerCreating.standard,
+          evidence: `stuck in ContainerCreating for ${waitedFor}m — usually a volume that cannot mount or attach (FailedMount)${pvcs.length ? `; PVCs: ${pvcs.join(", ").slice(0, 100)}` : ""}` });
+      }
+
       if (T.imagePull.enabled && /^(ImagePullBackOff|ErrImagePull|InvalidImageName)$/.test(waitReason)) {
         if ((dwell ?? 0) >= T.imagePull.dwellMinutes) {
           symptoms.push({ ...base, signal: waitReason, container: cs.name, severity: T.imagePull.severity,
@@ -334,7 +373,28 @@ function collectPodSymptoms(pods, T, symptoms, seenKeys = new Set()) {
       }
     }
 
-    if (T.podPending.enabled && phase === "Pending") {
+    // Init containers run before the app: a failing one keeps the pod at Init:… forever.
+    if (T.initFailure?.enabled) {
+      for (const ic of pod.status?.initContainerStatuses || []) {
+        const wr = ic.state?.waiting?.reason || "";
+        const term = ic.state?.terminated || ic.lastState?.terminated;
+        const failing = wr === "CrashLoopBackOff" || (term && term.exitCode !== 0 && (ic.restartCount || 0) >= (T.initFailure.minRestarts || 3));
+        const waited = minutesSince(pod.status?.startTime || pod.metadata?.creationTimestamp) ?? 0;
+        if (wr === "CreateContainerConfigError" && T.configError?.enabled && waited >= T.configError.dwellMinutes) {
+          symptoms.push({ ...base, signal: "CreateContainerConfigError", container: ic.name, severity: T.configError.severity, dwellMinutes: waited,
+            rule: "configError", standard: T.configError.standard, evidence: `init container "${ic.name}" cannot be created: ${String(ic.state?.waiting?.message || "missing Secret / ConfigMap / key").slice(0, 160)}` });
+        } else if (failing && waited >= T.initFailure.dwellMinutes) {
+          symptoms.push({ ...base, signal: `Init:${wr || "Error"}`, container: ic.name, severity: T.initFailure.severity, dwellMinutes: waited,
+            rule: "initFailure", standard: T.initFailure.standard,
+            evidence: `init container "${ic.name}" ${wr === "CrashLoopBackOff" ? "crash looping" : "failed"}${term ? ` (exit ${term.exitCode}${term.reason ? `, ${term.reason}` : ""})` : ""} · restarts ${ic.restartCount || 0}` });
+        }
+        if (failing || wr) break; // later init containers have not run yet
+      }
+    }
+
+    // Pending means NOT SCHEDULED. A scheduled pod that cannot start is reported
+    // by the specific rules above (config error, start error, ContainerCreating, init).
+    if (T.podPending.enabled && phase === "Pending" && !(pod.status?.conditions || []).some((c) => c.type === "PodScheduled" && c.status === "True")) {
       const sched = (pod.status?.conditions || []).find((c) => c.type === "PodScheduled");
       const pendFor = sched && sched.status !== "True" ? minutesSince(sched.lastTransitionTime) : dwell;
       if ((pendFor ?? 0) >= T.podPending.dwellMinutes) {
@@ -355,6 +415,32 @@ function collectPodSymptoms(pods, T, symptoms, seenKeys = new Set()) {
           evidence: `running but not Ready for ${dwell}m — likely failing readiness probe` });
       }
     }
+  }
+}
+
+/**
+ * Failed Jobs (BackoffLimitExceeded / DeadlineExceeded). For a CronJob only its
+ * latest run counts: a failure followed by a successful run is history, not an incident.
+ */
+export function collectJobSymptoms(jobs, T, symptoms) {
+  if (!T.jobFailed?.enabled) return;
+  const latest = new Map();
+  for (const j of jobs) {
+    const ns = j.metadata?.namespace || "";
+    if (NOISE_NAMESPACES.some((re) => re.test(ns))) continue;
+    const cron = (j.metadata?.ownerReferences || []).find((o) => o.kind === "CronJob")?.name || null;
+    const key = `${ns}/${cron || j.metadata.name}`;
+    const prev = latest.get(key);
+    if (!prev || Date.parse(j.metadata.creationTimestamp) > Date.parse(prev.job.metadata.creationTimestamp)) latest.set(key, { job: j, cron });
+  }
+  for (const { job: j, cron } of latest.values()) {
+    const failed = (j.status?.conditions || []).find((c) => c.type === "Failed" && c.status === "True");
+    if (!failed) continue;
+    const ago = minutesSince(failed.lastTransitionTime);
+    if (ago != null && ago > (T.jobFailed.windowMinutes || 120)) continue;
+    symptoms.push({ namespace: j.metadata.namespace, pod: null, node: null, owner: cron || j.metadata.name, kind: "job",
+      signal: failed.reason || "JobFailed", severity: T.jobFailed.severity, dwellMinutes: ago, rule: "jobFailed", standard: T.jobFailed.standard,
+      evidence: `${cron ? `CronJob ${cron}: latest run ${j.metadata.name}` : `Job ${j.metadata.name}`} failed — ${failed.reason || "Failed"}${failed.message ? `: ${String(failed.message).slice(0, 140)}` : ""} · ${j.status?.failed || 0} failed pod(s)` });
   }
 }
 
@@ -617,6 +703,7 @@ export async function detectIncidents({ cluster = "local" } = {}) {
     ocpGet("/api/v1/persistentvolumeclaims?limit=1000").catch(() => ({ items: [] })),
     fetchAlertmanager(),
   ]);
+  const jobs = T.jobFailed?.enabled ? await ocpGet("/apis/batch/v1/jobs?limit=2000").catch(() => ({ items: [] })) : { items: [] };
 
   const symptoms = [];
   collectNodeSymptoms(nodes.items || [], T, symptoms);
@@ -625,6 +712,7 @@ export async function detectIncidents({ cluster = "local" } = {}) {
   collectWorkloadSymptoms(deploys.items || [], T, symptoms);
   collectOperatorSymptoms(operators.items || [], T, symptoms);
   collectPvcSymptoms(pvcs.items || [], T, symptoms);
+  collectJobSymptoms(jobs.items || [], T, symptoms);
   await collectPvcFillingSymptoms(T, symptoms);
   await collectVMSymptoms(T, symptoms);
 

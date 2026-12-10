@@ -31,6 +31,7 @@ const pct = (a, b) => (b ? Math.round((a / b) * 100) : null);
 export const KIND_OF_RULE = {
   oomKilled: "oom", crashLoop: "crash", podNotReady: "notready", zeroReady: "replicas", replicaMismatch: "replicas",
   podPending: "pending", pvcPending: "pending", imagePull: "image", nodeNotReady: "node", nodePressure: "node", pvcFilling: "volume",
+  containerCreating: "volume", initFailure: "crash",
 };
 
 /* ───────────── facts (cluster reads) ───────────── */
