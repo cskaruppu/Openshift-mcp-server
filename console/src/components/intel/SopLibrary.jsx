@@ -17,6 +17,7 @@ async function call(path, { method = "GET", body } = {}) {
 const day = (iso) => (iso ? String(iso).slice(0, 10) : "—");
 const SRC = { git: "Git", servicenow: "ServiceNow KB", upload: "Upload", drafted: "Drafted by AI" };
 const ENG = { private: "Private AI Factory", azure: "Azure OpenAI", default: "AI" };
+const MATCH = { declared: "SOP declares this alert", strong: "matched by content", weak: "only a weak match — not used", none: "no SOP matched" };
 const PART = [["documented", "Documented"], ["proven", "Proven"], ["applies", "Applies now"], ["dryRun", "Dry run · Ops Twin"], ["reversible", "Reversible"]];
 
 /* ───────────── incident page → Fix ───────────── */
@@ -39,7 +40,7 @@ export function SopFixPlan({ s, id, cluster }) {
   return (
     <div className="sop-plan">
       <div className="sop-h"><div className="ny-k">Checked three ways</div><span className="ny-sp" />
-        <span className="gr-muted">{plan.engine === "SOP" ? "plan from the SOP (no AI model answered)" : `plan by ${ENG[plan.engine] || "AI"}${plan.model ? ` (${plan.model})` : ""} from the SOP`} · {plan.retrieval?.method === "keyword" ? "keyword search" : `search by meaning (${plan.retrieval?.method})`}{plan.restricted ? " · 🔒 PCI / restricted: Private AI Factory only" : ""}</span>
+        <span className="gr-muted">{plan.engine === "SOP" ? "plan from the SOP (no AI model answered)" : `plan by ${ENG[plan.engine] || "AI"}${plan.model ? ` (${plan.model})` : ""} from the SOP`} · {/^keyword/.test(plan.retrieval?.method || "") ? "keyword search" : `search by meaning (${plan.retrieval?.method})`}{plan.retrieval?.match ? ` · ${MATCH[plan.retrieval.match.strength] || ""}${plan.retrieval.match.strength === "strong" ? ` (${Math.round(plan.retrieval.match.coverage * 100)}% of the problem's words)` : ""}` : ""}{plan.retrieval?.requeried ? " · searched again with the incident's evidence" : ""}{plan.restricted ? " · 🔒 PCI / restricted: Private AI Factory only" : ""}</span>
         <button className="vc-btn ghost sm" disabled={busy} onClick={replan}>{busy ? "…" : "Re-check"}</button></div>
       <div className="sop-agree">
         {[["documented", "Documented"], ["proven", "Proven"], ["applies", "Applies now"]].map(([k, l]) => (
@@ -140,14 +141,102 @@ function DocView({ id, cluster, canManage, onClose, onChanged }) {
   );
 }
 
+/* ───────────── SOP library → Search quality ───────────── */
+
+const GL = { detector: "Detected by the product", alert: "Prometheus alerts", ticket: "Tickets and questions", none: "Nothing covers it", yours: "Your cases", real: "Your verified fixes" };
+const pc = (x) => (x == null ? "—" : `${x}%`);
+
+/** Change against the previous run: ▲ / ▼ in points (lower is better for "confidently wrong"). */
+function Delta({ now, prev, lowerBetter = false }) {
+  if (now == null || prev == null || now === prev) return null;
+  const up = now > prev, good = lowerBetter ? !up : up;
+  return <em className={good ? "pf-good" : "pf-bad"}> {up ? "▲" : "▼"} {Math.abs(Math.round((now - prev) * 10) / 10)}</em>;
+}
+
+function QualityStrip({ q, onRun, onOpen, busy }) {
+  const o = q?.last?.overall;
+  const prev = q?.history?.length > 1 ? q.history[q.history.length - 2] : null;
+  return (
+    <section className="vc-card sq-strip">
+      <div className="sop-h"><div className="ny-k">Search quality <span>{o ? `tested ${day(q.last.at)} · ${o.cases} cases · ${q.last.method}` : "not tested yet"}</span></div><span className="ny-sp" />
+        <button className="vc-btn ghost sm" disabled={busy || q?.running} onClick={onRun}>{busy || q?.running ? "Testing…" : "Run test"}</button>
+        {o && <button className="vc-btn ghost sm" onClick={onOpen}>Details</button>}
+        {o && <a className="vc-btn ghost sm" href="/api/sop-library/quality/report.md">Download report</a>}</div>
+      {o ? (
+        <div className="pf-kpis">
+          <div className="pf-kpi"><b>{pc(o.top1)}<Delta now={o.top1} prev={prev?.top1} /></b><span>right SOP used first</span></div>
+          <div className="pf-kpi"><b>{pc(o.top5)}<Delta now={o.top5} prev={prev?.top5} /></b><span>right SOP among what the AI reads (top 5)</span></div>
+          <div className="pf-kpi"><b>{o.noSop ? pc(o.noSop.correct) : "—"}<Delta now={o.noSop?.correct} prev={prev?.noSop} /></b><span>says "no SOP" when nothing fits</span></div>
+          <div className="pf-kpi"><b className={o.confidentlyWrong > 5 ? "pf-bad" : ""}>{pc(o.confidentlyWrong)}<Delta now={o.confidentlyWrong} prev={prev?.confidentlyWrong} lowerBetter /></b><span>confidently wrong — lower is better</span></div>
+        </div>
+      ) : <p className="gr-muted">Checks that the right SOP comes back for known incidents, and that it says "no SOP" when nothing fits. Runs daily and after the library changes.</p>}
+    </section>
+  );
+}
+
+function QualityView({ q, docs, canManage, onClose, onChanged }) {
+  const [cases, setCases] = useState(null);
+  const [form, setForm] = useState({ title: "", expect: "" });
+  const loadCases = () => call("/api/sop-library/quality/cases").then((j) => setCases(j.cases)).catch(() => setCases([]));
+  useEffect(() => { loadCases(); }, []);
+  const add = async () => {
+    try {
+      await call("/api/sop-library/quality/cases", { method: "POST", body: { incident: { title: form.title }, expect: form.expect === "none" ? { none: true } : { doc: form.expect } } });
+      setForm({ title: "", expect: "" }); loadCases(); onChanged?.(); showToast("Case added — it is used from the next run", "ok");
+    } catch (e) { showToast(e.message, "err"); }
+  };
+  const del = async (id) => { try { await call(`/api/sop-library/quality/cases/${id}`, { method: "DELETE" }); loadCases(); } catch (e) { showToast(e.message, "err"); } };
+  const r = q.last;
+  return (
+    <div className="sop-doc">
+      <div className="sop-h"><button className="aio-link" onClick={onClose}>← SOP library</button><span className="ny-sp" /><a className="vc-btn ghost sm" href="/api/sop-library/quality/report.md">Download report</a></div>
+      <div className="sop-h"><h3>Search quality</h3><span className="gr-muted">{day(r.at)} · {r.overall.cases} cases · {r.counts ? `${r.counts.sample} sample, ${r.counts.admin} yours, ${r.counts.learned} learned from verified fixes` : ""} · {r.library ? `${r.library.docs} documents` : ""}</span></div>
+      <div className="sop-g">
+        <section className="vc-card"><div className="ny-k">By kind of incident</div>
+          <table className="kg-t2 ist-t"><thead><tr><th>Kind</th><th>Cases</th><th>Right first</th><th>Top 5</th><th>"No SOP" right</th><th>Confidently wrong</th></tr></thead><tbody>
+            {Object.entries(r.byGroup).map(([g, x]) => <tr key={g}><td>{GL[g] || g}</td><td>{x.cases}</td><td>{pc(x.top1)}</td><td>{pc(x.top5)}</td><td>{x.noSop ? pc(x.noSop.correct) : "—"}</td><td>{pc(x.confidentlyWrong)}</td></tr>)}
+          </tbody></table>
+          <div className="ny-k" style={{ marginTop: 12 }}>Misses <span>{r.failures.length}</span></div>
+          {r.failures.length ? <ul className="sop-srcs">{r.failures.map((f) => <li key={f.id}><b>{f.title}</b> <span className="gr-muted">— expected {f.expect}, got {f.chosen || (f.weak ? "no SOP (weak match)" : "no SOP")}{f.weak && f.rank === 1 ? " · it was the closest match, but too weak to use" : f.rank ? ` · right SOP ranked ${f.rank}` : ""}</span></li>)}</ul>
+            : <p className="ny-ok">✓ Every case answered correctly.</p>}
+        </section>
+        <section className="vc-card"><div className="ny-k">History <span>last {q.history.length} runs</span></div>
+          <table className="kg-t2 ist-t"><thead><tr><th>Run</th><th>Right first</th><th>"No SOP" right</th><th>Confidently wrong</th></tr></thead><tbody>
+            {[...q.history].reverse().slice(0, 8).map((h, i) => <tr key={i}><td>{day(h.at)} <span className="gr-muted">{h.by === "schedule" ? "daily" : h.by}</span></td><td>{pc(h.top1)}</td><td>{pc(h.noSop)}</td><td>{pc(h.confidentlyWrong)}</td></tr>)}
+          </tbody></table>
+          <div className="ny-k" style={{ marginTop: 12 }}>Your test cases <span>{cases?.length ?? "…"}</span></div>
+          <p className="gr-muted">An incident as people describe it, and the SOP that should answer it. Verified fixes are added on their own.</p>
+          {canManage && <div className="kg-form">
+            <input className="aq-in" style={{ flex: 1, minWidth: 220 }} aria-label="Incident as people describe it" placeholder="e.g. payments returns 502 after the release" value={form.title} onChange={(e) => setForm({ ...form, title: e.target.value })} />
+            <select className="aq-in" aria-label="SOP that should answer it" value={form.expect} onChange={(e) => setForm({ ...form, expect: e.target.value })}>
+              <option value="">Should be answered by…</option><option value="none">Nothing covers it (no SOP)</option>
+              {docs.filter((d) => d.kind === "sop" && d.status !== "draft").map((d) => <option key={d.id} value={d.id}>{d.id} · {d.title}</option>)}
+            </select>
+            <button className="vc-btn sm" disabled={!form.title.trim() || !form.expect} onClick={add}>Add case</button></div>}
+          <ul className="sop-srcs">{(cases || []).map((c) => <li key={c.id}><b>{c.incident.title}</b> <span className="gr-muted">→ {c.expect.none ? "no SOP" : c.expect.doc}</span>{canManage && <button className="aio-link" style={{ marginLeft: 8 }} onClick={() => del(c.id)}>remove</button>}</li>)}</ul>
+        </section>
+      </div>
+      <p className="gr-muted" style={{ marginTop: 10 }}>The test runs the same search used for every incident. "Confidently wrong" counts a wrong SOP used without a weak-match warning — the case that misleads people most.</p>
+    </div>
+  );
+}
+
 export default function SopLibrary({ cluster }) {
   const [d, setD] = useState(null);
   const [open, setOpen] = useState(null);
   const [filter, setFilter] = useState("all");
   const [busy, setBusy] = useState(false);
   const fileRef = useRef(null);
+  const [q, setQ] = useState(null);
+  const [qBusy, setQBusy] = useState(false);
   const load = () => call(clusterUrl("/api/sop-library", cluster)).then(setD).catch((e) => showToast(e.message, "err"));
-  useEffect(() => { load(); }, [cluster]);
+  const loadQ = () => call("/api/sop-library/quality").then(setQ).catch(() => setQ(null));
+  useEffect(() => { load(); loadQ(); }, [cluster]);
+  const runQ = async () => {
+    setQBusy(true);
+    try { const r = await call("/api/sop-library/quality/run", { method: "POST" }); if (r.empty) showToast("No test cases match this library yet — add SOPs or your own cases", "warn"); await loadQ(); } catch (e) { showToast(e.message, "err"); }
+    setQBusy(false);
+  };
   const upload = async (files) => {
     setBusy(true);
     for (const f of [...files]) {
@@ -160,6 +249,7 @@ export default function SopLibrary({ cluster }) {
     }
     setBusy(false); load();
   };
+  if (open === "__quality" && q?.last) return <div className="intel-section"><QualityView q={q} docs={d?.docs || []} canManage={d?.canManage} onClose={() => setOpen(null)} onChanged={loadQ} /></div>;
   if (open) return <div className="intel-section"><DocView id={open} cluster={cluster} canManage={d?.canManage} onClose={() => setOpen(null)} onChanged={load} /></div>;
   if (!d) return <div className="intel-section"><div className="vgf-empty">Reading the SOP library…</div></div>;
   const rows = d.docs.filter((r) => filter === "all" || (filter === "draft" ? r.status === "draft" : filter === "stale" ? r.drift === "out of date" : r.kind === filter));
@@ -183,6 +273,7 @@ export default function SopLibrary({ cluster }) {
         <span className="ny-sp" />
         <span className="gr-muted">{d.sources.length ? `${d.sources.length} source${d.sources.length === 1 ? "" : "s"} · ${d.sources.map((x) => x.kind === "git" ? (x.repo || "").split("/").slice(-1)[0] : "ServiceNow").join(", ")}` : "No source connected"} — Settings → Integrations → Knowledge sources</span>
       </div>
+      {d.docs.length > 0 && <QualityStrip q={q} busy={qBusy} onRun={runQ} onOpen={() => setOpen("__quality")} />}
       <div className="ist-flt">
         {[["all", "All"], ["sop", "SOPs"], ["architecture", "Architecture"], ["service", "Service cards"], ["cluster", "Cluster cards"], ["stale", "Out of date"], ["draft", "Drafts"]].map(([k, l]) => <button key={k} className={"ist-chip" + (filter === k ? " on" : "")} onClick={() => setFilter(k)}>{l}</button>)}
       </div>

@@ -1,0 +1,70 @@
+# SOP retrieval (RAG): design and quality test
+
+The fix plan for every incident is grounded in the organisation's own SOPs,
+architecture documents and service cards. This page describes how the right
+document is found, and how we prove it is the right one.
+
+## Pipeline
+
+| Stage | What it does | Where |
+|---|---|---|
+| Chunking | By SOP section (§3, §3.2); each chunk keeps its section number | `sop-library.js` `chunksOf` |
+| Query | Incident title, signal, rule, root cause, prepared fix, plus an operations vocabulary (`OPS_TERMS`: "exit 137" → OOMKilled, "x509" → certificate…) | `sop-rag.js` `queryOf`, `expandQuery` |
+| Filter | Scope (cluster, namespace, OpenShift version). `applies_to` is strict only when some SOP declares the alert; otherwise every SOP competes on content (Prometheus alert names and ticket text) | `docApplies` |
+| Keyword search | BM25 | `search` |
+| Meaning search | bge-m3 embeddings on the Private AI Factory (`PRIVATE_AI_EMBED_URL`) | `search` |
+| Fusion | Reciprocal Rank Fusion (k = 60) when both are available | `search` |
+| Graph boost | Service card of the workload, architecture of the application, documents naming its neighbours | `search` |
+| Re-rank | Optional cross-encoder (`PRIVATE_AI_RERANK_URL`) | `search` |
+| Match strength | `declared` (applies_to), `strong` (≥ 35% of the problem's distinctive words, or close meaning match), `weak` | `search` → `match` |
+| Corrective search | When weak, search again with the incident's own evidence (events, log lines, exit codes) | `retrieve` |
+| Abstain | A weak SOP is shown for reference, marked "weak match", and never used for the plan | `planFix` |
+| Parent section | Passages are given to the AI as their whole section; the chosen SOP's fix section is always included | `search` |
+| Grounding | The AI must cite sections it was given, or its plan is discarded | `validateAiPlan` |
+
+No LangChain / LangGraph / LlamaIndex: the pipeline is small, auditable, and
+runs air-gapped. The incident orchestrator already provides the agent graph
+(states, approvals, rollback).
+
+## Quality test
+
+Each case is an incident and the SOP that should answer it, or "none".
+
+- **Sample set:** `docs/ops-knowledge-templates/samples/golden/rag-cases.json` (41 cases: detector rules, Prometheus alerts, ticket text, nothing-covers-it). A copy ships in the image (`src/services/rag-sample-cases.json`).
+- **Your cases:** added in SOP library → Search quality → Details.
+- **Learned cases:** incidents whose SOP-based fix was verified and held.
+
+Measures: right SOP first, right SOP in the top 5, MRR, fix section found,
+correct "no SOP", and confidently wrong (a wrong SOP used without a warning).
+
+Runs daily on the hub, after the library changes, and on demand (Run test).
+Download report gives a Markdown report for customers or auditors.
+
+```bash
+npm run eval:rag          # sample set, keyword search
+npm run eval:rag -- --json
+```
+
+`test/unit/rag-eval.test.js` is the release gate: right SOP first ≥ 90%, top 5
+= 100%, correct "no SOP" = 100%, confidently wrong ≤ 5%.
+
+### Results on the sample set (keyword search, no embeddings)
+
+| | Before | After |
+|---|---|---|
+| Right SOP first | 70.3% | 94.6% |
+| Right SOP in top 5 | 70.3% | 100% |
+| Fix section found | 21.6% | 100% |
+| Correct "no SOP" | 0% | 100% |
+| Confidently wrong | 36.6% | 2.4% |
+
+The sample set was also used to tune the vocabulary and the match threshold, so
+the numbers that matter for a customer are those on their own cases and
+learned cases.
+
+## API
+
+- `GET /api/sop-library/quality` — last run, history, case count
+- `POST /api/sop-library/quality/run`
+- `GET /api/sop-library/quality/report.md`
+- `GET|POST /api/sop-library/quality/cases`, `DELETE /api/sop-library/quality/cases/:id` (Admin)

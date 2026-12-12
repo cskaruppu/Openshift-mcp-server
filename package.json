@@ -9,6 +9,7 @@
     "dev": "node --watch src/index.js",
     "test": "node --test test/unit/*.test.js",
     "evals": "node test/evals/run-evals.js",
+    "eval:rag": "node scripts/rag-eval.mjs",
     "test:smoke": "node test/smoke/mcp-smoke-test.mjs",
     "build:dashboard": "npm --prefix console ci && npm --prefix console run build",
     "lint": "node --test test/unit/no-undefined-calls.test.js test/unit/no-hooks-after-return.test.js",

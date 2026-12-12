@@ -11605,3 +11605,9 @@ select.ist-chip { padding-right: 8px; }
 .iv-checks span { font: 700 .68rem Inter, sans-serif; padding: 2px 8px; border-radius: 999px; }
 .iv-checks .ok { background: color-mix(in srgb, #22a05a 14%, transparent); color: #16884a; } .iv-checks .no { background: color-mix(in srgb, #dea02e 16%, transparent); color: #9a6a10; }
 .iv-note { margin: 8px 0 0; padding: 7px 10px; border-radius: 8px; background: color-mix(in srgb, #dea02e 10%, transparent); font-size: .76rem; }
+
+/* SOP library → Search quality (additive) */
+.sq-strip { margin-bottom: 10px; }
+.sq-strip .pf-kpis { margin: 8px 0 0; }
+.sq-strip .pf-kpi em { font-size: .8rem; margin-left: 4px; }
+@media (max-width: 900px) { .sq-strip .pf-kpis { grid-template-columns: repeat(2, 1fr); } }

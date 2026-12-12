@@ -50,10 +50,15 @@ export function incidentKeys(s = {}) {
   return [s.rule, s.signal, ...(s.signals || []), String(s.signature || "").split(":")[0]].filter(Boolean).map((x) => String(x).toLowerCase());
 }
 
-/** May this document be used for this incident? Returns { ok, why }. */
-export function docApplies(doc, s, { cluster = null, version = null } = {}) {
+/**
+ * May this document be used for this incident? Returns { ok, why }.
+ * strict: an SOP whose applies_to names other alerts is left out. Off when no
+ * SOP in the library declares this alert (an alert name or a ticket we have
+ * no declaration for): then every SOP competes on its content.
+ */
+export function docApplies(doc, s, { cluster = null, version = null, strict = true } = {}) {
   if (doc.status === "draft") return { ok: false, why: "draft" };
-  if (doc.kind === "sop" && doc.appliesTo.length && !doc.appliesTo.some((a) => incidentKeys(s).includes(a))) return { ok: false, why: "covers other problems" };
+  if (strict && doc.kind === "sop" && doc.appliesTo.length && !doc.appliesTo.some((a) => incidentKeys(s).includes(a))) return { ok: false, why: "covers other problems" };
   if (!allows(doc.scope?.clusters, cluster || s.cluster || "local")) return { ok: false, why: "not for this cluster" };
   if (s.namespace && !allows(doc.scope?.namespaces, s.namespace)) return { ok: false, why: "not for this namespace" };
   if (!versionOk(doc.scope?.openshift, version)) return { ok: false, why: `written for OpenShift ${doc.scope.openshift}` };
@@ -68,20 +73,80 @@ export function queryOf(s = {}) {
   return [s.title, s.signal, s.rule, r.rootCause, r.impact, s.remediation?.description, s.remediation?.action, s.namespace, s.target].filter(Boolean).join(" ").slice(0, 1200);
 }
 
+/** The incident's own evidence (events, log lines, exit codes), for a second search. */
+export function evidenceOf(s = {}) {
+  const bits = [s.evidence, s.rca?.evidence, ...(s.affected || []).flatMap((a) => [a.evidence, a.reason, a.message]), ...(s.symptoms || []).map((x) => x.evidence || x)];
+  return [...new Set(bits.filter((x) => typeof x === "string" && x.trim()))].join(" ").slice(0, 800);
+}
+
 /**
- * Hybrid search over the library.
- * deps: { docs, vectors (Map chunkId→{vec}), embed?(texts)→vecs, rerank?(query, texts)→scores, graph?: { names: [...] } }
+ * Operations vocabulary: how people describe a problem → the words SOPs use.
+ * Query expansion only (it adds words, never removes them). Add your own
+ * terms in the same shape.
  */
-export async function retrieve(s, { docs = [], vectors = new Map(), embed = null, rerank = null, graph = null, cluster = null, version = null, k = 8 } = {}) {
-  const q = queryOf(s);
-  const qt = tokens(q);
-  const usable = docs.filter((d) => docApplies(d, s, { cluster, version }).ok);
+export const OPS_TERMS = [
+  [/\b137\b|out of memory|\boom\b|memory limit/i, "oomkilled memory limit"],
+  [/no space left|disk (is )?full|volume (is )?full|filling up/i, "volume full storage pvc"],
+  [/x509|certificate|\btls\b|\bssl\b/i, "certificate expired tls"],
+  [/permission denied|security context|\bscc\b|runasuser/i, "scc permission denied security context constraint"],
+  [/cron ?job|nightly job|batch job|backofflimit/i, "job cronjob failed"],
+  [/\b50[234]\b|service unavailable|no endpoints|bad gateway/i, "service route unavailable endpoints"],
+  [/resolve|\bdns\b|nxdomain|connection timed out|network ?polic|egress|can'?t connect/i, "dns networkpolicy egress reach"],
+  [/evict|memorypressure|diskpressure|pidpressure/i, "node pressure eviction"],
+  [/errimagepull|imagepull|manifest unknown|pull access denied/i, "image pull imagepullbackoff"],
+  [/insufficient (cpu|memory)|unschedulable|didn'?t match|taint/i, "pending unschedulable scheduling"],
+  [/readiness|liveness|probe failed|not ?ready/i, "readiness probe not ready"],
+  [/rollout|progressdeadline|replicas? (mismatch|unavailable)/i, "rollout stuck replicas"],
+  [/quota|limitrange|exceeded quota/i, "quota exceeded limitrange namespace"],
+  [/namespace .*terminating|terminating namespace/i, "namespace stuck terminating finalizers"],
+  [/mountvolume|failedmount|failedattach|multi-attach|already attached/i, "volume mount attach containercreating"],
+  [/secret .*not found|configmap .*not found|couldn'?t find key/i, "secret configmap createcontainerconfigerror"],
+  [/restarting|crash ?loop|back-off restarting|exit code [1-9]/i, "crashloopbackoff restarting"],
+];
+export function expandQuery(q = "") {
+  const add = OPS_TERMS.filter(([re]) => re.test(q)).map(([, w]) => w);
+  return add.length ? `${q} ${add.join(" ")}` : q;
+}
+
+/** How well the best SOP matches: the share of the problem's distinctive words it contains. */
+const MATCH_MIN = 0.35;
+// Words that describe time, people or grammar, not the problem: left out of the match share.
+const GENERIC = new Set("has have been longer than for minutes minute hours hour days day two three last night after before since keeps keep still again our users customers page get gets got won't can't cannot didn't doesn't when while state using being more less".split(" "));
+
+/**
+ * Hybrid search over the library, with a second, corrective search when the
+ * first match is weak, and an honest "no SOP covers this" when both are.
+ * deps: { docs, vectors (Map chunkId→{vec}), embed?(texts)→vecs, rerank?(query, texts)→scores, graph?: { names: [...] } }
+ * Returns { query, hits, method, considered, match: { strength, coverage, sop }, weak }.
+ */
+export async function retrieve(s, opts = {}) {
+  const first = await search(s, queryOf(s), opts);
+  if (!first.weak || opts.requery === false) return first;
+  const ev = evidenceOf(s);
+  if (!ev) return first;
+  const second = await search(s, `${queryOf(s)} ${ev}`, opts);
+  const better = (second.match.coverage || 0) > (first.match.coverage || 0) ? second : first;
+  return { ...better, method: `${better.method}+requery`, requeried: true };
+}
+
+async function search(s, rawQuery, { docs = [], vectors = new Map(), embed = null, rerank = null, graph = null, cluster = null, version = null, k = 8 } = {}) {
+  const q = expandQuery(rawQuery);
+  const keys = incidentKeys(s);
+  const live = docs.filter((d) => d.status !== "draft");
+  const declared = live.some((d) => d.kind === "sop" && d.appliesTo.some((a) => keys.includes(a)));
+  const usable = docs.filter((d) => docApplies(d, s, { cluster, version, strict: declared }).ok);
   const chunks = usable.flatMap((d) => d.chunks.map((c) => ({ ...c, doc: d })));
-  if (!chunks.length) return { query: q, hits: [], method: "none", considered: docs.length };
+  const none = { strength: "none", coverage: 0, sop: null };
+  if (!chunks.length) return { query: q, hits: [], method: "none", considered: docs.length, match: none, weak: true };
+  // Names (workload, namespace, neighbours) steer ranking but say nothing about the problem.
+  const names = new Set([s.target, s.namespace, s.cluster, s.node, ...(graph?.names || [])].filter(Boolean).map((x) => String(x).toLowerCase()));
+  const nameTok = new Set([...names].flatMap((n) => tokens(n)));
+  const qt = tokens(q);
   // BM25
-  const N = chunks.length, avg = chunks.reduce((a, c) => a + tokens(c.text).length, 0) / N || 1;
+  const N = chunks.length;
   const df = new Map();
   const toks = chunks.map((c) => { const t = tokens(`${c.doc.title} ${c.heading || ""} ${c.text}`); for (const w of new Set(t)) df.set(w, (df.get(w) || 0) + 1); return t; });
+  const avg = toks.reduce((a, t) => a + t.length, 0) / N || 1;
   const bm = chunks.map((c, i) => {
     const tf = new Map(); for (const w of toks[i]) tf.set(w, (tf.get(w) || 0) + 1);
     let sc = 0;
@@ -101,19 +166,27 @@ export async function retrieve(s, { docs = [], vectors = new Map(), embed = null
       }
     } catch { dense = null; }
   }
-  // Knowledge graph: the workload, its service card and its neighbours.
-  const names = new Set([s.target, s.namespace, ...(graph?.names || [])].filter(Boolean).map((x) => String(x).toLowerCase()));
+  // Fusion. Hybrid: Reciprocal Rank Fusion (rank-based, so keyword and meaning
+  // scores need no tuning against each other), scaled to 0..1.
+  let base = bm.map((x) => x / bmMax);
+  if (dense) {
+    const rankOf = (vals) => { const r = new Array(vals.length).fill(null); vals.map((v, i) => [v, i]).filter(([v]) => v != null && v > 0).sort((a, b) => b[0] - a[0]).forEach(([, i], n) => { r[i] = n + 1; }); return r; };
+    const rb = rankOf(bm), rd = rankOf(dense), K = 60;
+    const rrf = chunks.map((_, i) => (rb[i] ? 1 / (K + rb[i]) : 0) + (rd[i] ? 1 / (K + rd[i]) : 0));
+    const hi = Math.max(...rrf), lo = Math.min(...rrf);
+    base = rrf.map((x) => (hi > lo ? (x - lo) / (hi - lo) : 0));
+  }
   const scored = chunks.map((c, i) => {
-    let sc = dense ? 0.45 * (bm[i] / bmMax) + 0.55 * Math.max(0, dense[i] ?? 0) : bm[i] / bmMax;
+    let sc = base[i];
     const why = [];
-    if (c.doc.kind === "sop" && c.doc.appliesTo.some((a) => incidentKeys(s).includes(a))) { sc += 0.6; why.push("covers this alert"); }
+    if (c.doc.kind === "sop" && c.doc.appliesTo.some((a) => keys.includes(a))) { sc += 0.6; why.push("covers this alert"); }
     const low = `${c.doc.title} ${c.text}`.toLowerCase();
     const hitNames = [...names].filter((n) => n.length > 2 && low.includes(n));
     if (c.doc.service && names.has(String(c.doc.service).toLowerCase())) { sc += 0.2; why.push("service card of this workload"); }
     else if (c.doc.kind === "architecture" && (c.doc.services || []).some((x) => names.has(x))) { sc += 0.25; why.push("architecture of this application"); }
     else if (hitNames.length) { sc += Math.min(0.25, 0.1 * hitNames.length); why.push(`mentions ${hitNames.slice(0, 2).join(", ")}`); }
     if (/^§3|fix|steps|procedure|resolution/i.test(`${c.section} ${c.heading || ""}`) && c.doc.kind === "sop") sc += 0.05;
-    return { chunk: c, score: sc, why };
+    return { chunk: c, score: sc, why, dense: dense ? dense[i] : null };
   }).sort((a, b) => b.score - a.score);
   let top = scored.slice(0, Math.max(k * 3, 12));
   if (rerank) {
@@ -122,14 +195,50 @@ export async function retrieve(s, { docs = [], vectors = new Map(), embed = null
       if (Array.isArray(r) && r.length === top.length) { top = top.map((x, i) => ({ ...x, score: 0.5 * x.score + 0.5 * r[i] })).sort((a, b) => b.score - a.score); method += "+rerank"; }
     } catch { /* keep the hybrid order */ }
   }
+
+  // How strong is the best SOP? Declared (applies_to) beats everything; otherwise
+  // the share of the problem's distinctive words (not names) the SOP contains,
+  // or a close meaning match. Below that, no SOP is used.
+  const bestSop = top.find((x) => x.chunk.doc.kind === "sop")?.chunk.doc || null;
+  const match = { ...none };
+  if (bestSop) {
+    match.sop = bestSop.id;
+    if (bestSop.appliesTo.some((a) => keys.includes(a))) { match.strength = "declared"; match.coverage = 1; }
+    else {
+      const sopDocs = usable.filter((d) => d.kind === "sop");
+      const docTok = new Map(sopDocs.map((d) => [d.id, new Set(tokens(`${d.title} ${d.sections.map((x) => `${x.heading} ${x.text}`).join(" ")}`))]));
+      const terms = [...new Set(tokens(q))].filter((w) => !nameTok.has(w) && !GENERIC.has(w) && !/^\d{1,2}$/.test(w));
+      const idf = (w) => { const n = [...docTok.values()].filter((t) => t.has(w)).length; return Math.log(1 + (sopDocs.length + 1) / (n + 0.5)); };
+      const mine = docTok.get(bestSop.id);
+      const all = terms.reduce((a, w) => a + idf(w), 0);
+      match.coverage = all ? Math.round((terms.filter((w) => mine.has(w)).reduce((a, w) => a + idf(w), 0) / all) * 100) / 100 : 0;
+      const denseBest = Math.max(...top.filter((x) => x.chunk.doc.id === bestSop.id).map((x) => x.dense ?? 0), 0);
+      match.strength = match.coverage >= MATCH_MIN || denseBest >= 0.62 ? "strong" : "weak";
+    }
+  }
+  const weak = match.strength !== "declared" && match.strength !== "strong";
+
   const perDoc = new Map();
   const diverse = top.filter((x) => { const n = perDoc.get(x.chunk.doc.id) || 0; perDoc.set(x.chunk.doc.id, n + 1); return n < 3; });
-  const hits = diverse.slice(0, k).filter((x) => x.score > 0.12).map((x) => ({
+  // A weak SOP is kept for reference but marked, and never ranked as the answer.
+  const kept = diverse.slice(0, k).filter((x) => x.score > 0.12).map((x) => (weak && x.chunk.doc.kind === "sop" ? { ...x, why: [...x.why, "weak match"] } : x));
+  // Parent section: the model sees the whole section a passage comes from, and
+  // the chosen SOP's fix section is always included.
+  const sectionText = (d, id, fallback) => { const sec = d.sections.find((x) => x.id === id); return (sec ? `${sec.heading}\n${sec.text}` : fallback).slice(0, 1500); };
+  if (!weak && bestSop && !kept.some((x) => x.chunk.doc.id === bestSop.id && /^§3/.test(x.chunk.section))) {
+    const fixSec = bestSop.sections.find((x) => /fix|resolution|remediation|procedure/i.test(x.heading || "")) || bestSop.sections.find((x) => x.id === "§3");
+    const ch = fixSec && bestSop.chunks.find((c) => c.section === fixSec.id);
+    if (ch) {
+      const at = kept.findIndex((x) => x.chunk.doc.id === bestSop.id);
+      kept.splice(at + 1, 0, { chunk: { ...ch, doc: bestSop }, score: (kept[at]?.score || 0.5) - 0.01, why: [`fix section of ${bestSop.id}`] });
+    }
+  }
+  const hits = kept.map((x) => ({
     chunkId: x.chunk.id, docId: x.chunk.doc.id, title: x.chunk.doc.title, kind: x.chunk.doc.kind, section: x.chunk.section, heading: x.chunk.heading,
-    text: x.chunk.text.slice(0, 900), score: Math.round(x.score * 100) / 100, why: x.why,
+    text: sectionText(x.chunk.doc, x.chunk.section, x.chunk.text), score: Math.round(x.score * 100) / 100, why: x.why,
     source: x.chunk.doc.source, sourceRef: x.chunk.doc.sourceRef, owner: x.chunk.doc.owner, updatedAt: x.chunk.doc.updatedAt,
   }));
-  return { query: q, hits, method, considered: usable.length };
+  return { query: q, hits, method, considered: usable.length, match, weak };
 }
 
 /* ───────────── the fix plan ───────────── */
@@ -181,7 +290,8 @@ export function provenOf(s, all = [], sameCluster = (a, b) => a === b) {
 export function planFix(s = {}, { hits = [], docs = [], proven = { here: 0, elsewhere: 0, failed: 0 }, workloadExists = null, version = null, ai = null } = {}) {
   const rem = s.remediation || {};
   const byId = new Map(docs.map((d) => [d.id, d]));
-  const sopHits = hits.filter((h) => h.kind === "sop");
+  const sopHits = hits.filter((h) => h.kind === "sop" && !(h.why || []).includes("weak match"));
+  const closest = hits.find((h) => h.kind === "sop" && (h.why || []).includes("weak match"));
   const best = sopHits[0] ? byId.get(sopHits[0].docId) : null;
   const card = hits.find((h) => h.kind === "service") || hits.find((h) => h.kind === "architecture");
   // Steps: from the best SOP's fix section; each step quotes it.
@@ -205,7 +315,7 @@ export function planFix(s = {}, { hits = [], docs = [], proven = { here: 0, else
     ? `${best.id} says to ${sopAction.replace(/_/g, " ")}${proven.failed >= 2 ? `, which did not hold ${proven.failed} times here` : ""}; the prepared fix (${prepared.replace(/_/g, " ")}) is recommended instead`
     : null;
   const documented = best ? { ok: true, text: `${best.id} ${sopHits[0].section}${best.updatedAt ? ` (updated ${String(best.updatedAt).slice(0, 10)})` : ""}${best.owner ? `, owner ${best.owner}` : ""}${sopHits.slice(1).map((h) => h.docId).filter((x, i, a) => x !== best.id && a.indexOf(x) === i).slice(0, 2).map((x) => ` · ${x}`).join("")}` }
-    : { ok: false, text: "No SOP covers this problem yet — the fix comes from the evidence and past fixes" };
+    : { ok: false, text: closest ? `No SOP clearly covers this problem — the closest, ${closest.docId}, is only a weak match, so it is shown for reference and not used` : "No SOP covers this problem yet — the fix comes from the evidence and past fixes" };
   const provenC = { ok: proven.here + proven.elsewhere > 0 && proven.failed < 2, text: proven.here + proven.elsewhere ? `worked ${proven.here}× here${proven.elsewhere ? `, ${proven.elsewhere}× on ${proven.clusters?.join(", ") || "other clusters"}` : ""}${proven.failed ? ` · ${proven.failed} rolled back` : ", never rolled back"}` : "Not used on this cluster before" };
   const checks = [];
   if (workloadExists != null) checks.push(workloadExists ? `${rem.workloadKind || "workload"}/${s.target} exists` : `${s.target} not found`);

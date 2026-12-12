@@ -204,6 +204,7 @@ async function db() {
     if (!(await isEnabled())) return (_ready = false);
     await query(`CREATE TABLE IF NOT EXISTS sop_documents (id TEXT PRIMARY KEY, data JSONB NOT NULL, updated_at TIMESTAMPTZ DEFAULT NOW())`);
     await query(`CREATE TABLE IF NOT EXISTS sop_vectors (chunk_id TEXT PRIMARY KEY, doc_id TEXT NOT NULL, model TEXT, vec REAL[])`);
+    await query(`CREATE TABLE IF NOT EXISTS sop_eval (key TEXT PRIMARY KEY, data JSONB NOT NULL, updated_at TIMESTAMPTZ DEFAULT NOW())`);
     return (_ready = query);
   } catch { return (_ready = false); }
 }
@@ -217,7 +218,22 @@ async function hydrate() {
     for (const r of (await q(`SELECT chunk_id, model, vec FROM sop_vectors`))?.rows || []) _vectors.set(r.chunk_id, { model: r.model, vec: r.vec });
   } catch { /* memory only */ }
 }
-export function _resetSopLibrary() { _docs.clear(); _vectors.clear(); _hydrated = true; _ready = false; _version = 0; }
+export function _resetSopLibrary() { _docs.clear(); _vectors.clear(); _eval.clear(); _hydrated = true; _ready = false; _version = 0; }
+
+/* Retrieval quality test: admin cases ("cases") and past runs ("runs"). */
+const _eval = new Map();
+export async function getEval(key, fallback = null) {
+  if (_eval.has(key)) return _eval.get(key);
+  const q = await db();
+  if (q) { try { const r = (await q(`SELECT data FROM sop_eval WHERE key = $1`, [key]))?.rows?.[0]; if (r) { _eval.set(key, r.data); return r.data; } } catch { /* memory */ } }
+  return fallback;
+}
+export async function setEval(key, data) {
+  _eval.set(key, data);
+  const q = await db();
+  if (q) { try { await q(`INSERT INTO sop_eval (key, data, updated_at) VALUES ($1, $2, NOW()) ON CONFLICT (key) DO UPDATE SET data = $2, updated_at = NOW()`, [key, JSON.stringify(data)]); } catch { /* memory */ } }
+  return data;
+}
 export const libraryVersion = () => _version;
 
 /** Add or replace a document (and its vectors when an embedding model is configured). */

@@ -737,7 +737,7 @@ async function sopPlanFor(s, { ai = true } = {}) {
     else if (p2) { aiPlan = p2; engine = other.engine; model = other.model; }
     if (p1 && p2) { const c = RAG.comparePlans(p1, p2); second = { engine: other.engine, model: other.model, ...c, summary: p2.summary }; }
   }
-  const plan = { ...RAG.planFix(s, { hits: r.hits, docs, proven, workloadExists, version, ai: aiPlan }), retrieval: { method: r.method, considered: r.considered, query: r.query.slice(0, 200) },
+  const plan = { ...RAG.planFix(s, { hits: r.hits, docs, proven, workloadExists, version, ai: aiPlan }), retrieval: { method: r.method, considered: r.considered, query: r.query.slice(0, 200), match: r.match, requeried: !!r.requeried },
     engine: aiPlan ? engine : "SOP", model, secondOpinion: second, restricted: ctx.restricted, library: LIB.libraryVersion() };
   if (second && !second.agrees) { plan.confidence.penalties.push({ points: 5, why: `${second.engine === "azure" ? "Azure OpenAI" : "the second model"} planned it differently` }); plan.confidence.total = Math.max(0, plan.confidence.total - 5); }
   await ORCH.saveInsights(s.id, { sopPlan: plan });
@@ -756,6 +756,28 @@ async function sopDraftsFromFixes() {
     if (!(await LIB.getDocument(doc.id))) await LIB.saveDocument({ ...doc, raw: md }, { embed: await sopEmbedFn() });
     await ORCH.saveInsights(x.id, { sopDrafted: true });
   }
+}
+/** Retrieval quality test over the SOP library: sample + admin + learned cases. Kept: last 30 runs. */
+let _sopQualityRunning = null, _sopQualityTried = 0;
+async function sopQualityRun({ by = "schedule" } = {}) {
+  if (_sopQualityRunning) return _sopQualityRunning;
+  _sopQualityTried = Date.now();
+  _sopQualityRunning = (async () => {
+    const LIB = await import("./services/sop-library.js");
+    const EV = await import("./services/rag-eval.js");
+    const ORCH = await import("./services/incident-orchestrator.js");
+    const { readFile } = await import("node:fs/promises");
+    const sample = JSON.parse(await readFile(new URL("./services/rag-sample-cases.json", import.meta.url), "utf8").catch(() => '{"cases":[]}')).cases || [];
+    const docs = await LIB.listDocuments();
+    const { cases, counts } = EV.assembleCases({ docs, sample, admin: await LIB.getEval("cases", []), sessions: await ORCH.listSessions({}) });
+    if (!cases.length) return { at: new Date().toISOString(), empty: true, counts };
+    const r = await EV.runEval(cases, { docs, vectors: await LIB.vectorsOf(), embed: await sopEmbedFn(), rerank: sopRerankFn() }, { cluster: "local" });
+    const run = { ...r, by, counts, library: { version: LIB.libraryVersion(), docs: docs.filter((d) => d.status !== "draft").length, sops: docs.filter((d) => d.kind === "sop" && d.status !== "draft").length } };
+    const runs = (await LIB.getEval("runs", [])) || [];
+    await LIB.setEval("runs", [...runs.map((x) => ({ ...x, results: undefined })), run].slice(-30));
+    return run;
+  })().finally(() => { _sopQualityRunning = null; });
+  return _sopQualityRunning;
 }
 const _sopDrift = new Map(); // "docId|cluster" → drift result
 async function sopSyncAll() {
@@ -4581,6 +4603,43 @@ async function startSSE() {
           if (!doc.chunks.length) return sendJson(res, 400, { error: "No text found in the file" });
           await LIB.saveDocument(doc, { embed: await sopEmbedFn() });
           return sendJson(res, 200, { id: doc.id, title: doc.title, kind: doc.kind, sections: doc.sections.length, steps: doc.steps.length });
+        }
+        // Retrieval quality test: results, history, the report, and the admin's own cases.
+        if (url.pathname.startsWith("/api/sop-library/quality")) {
+          const EV = await import("./services/rag-eval.js");
+          const runs = (await LIB.getEval("runs", [])) || [];
+          const last = runs[runs.length - 1] || null;
+          if (url.pathname === "/api/sop-library/quality" && req.method === "GET") {
+            return sendJson(res, 200, { last, history: runs.map((x) => ({ at: x.at, by: x.by, top1: x.overall?.top1, top5: x.overall?.top5, noSop: x.overall?.noSop?.correct ?? null, confidentlyWrong: x.overall?.confidentlyWrong, cases: x.overall?.cases, method: x.method })),
+              cases: ((await LIB.getEval("cases", [])) || []).length, groups: EV.GROUP_LABEL, running: !!_sopQualityRunning, canManage: checkPermission(req, "manage") });
+          }
+          if (url.pathname === "/api/sop-library/quality/run" && req.method === "POST") {
+            if (enforceRateLimit(req, res, { burst: 2, refillPerSec: 0.01 })) return;
+            return sendJson(res, 200, await sopQualityRun({ by: who }));
+          }
+          if (url.pathname === "/api/sop-library/quality/report.md" && req.method === "GET") {
+            if (!last) return sendJson(res, 404, { error: "No test run yet" });
+            res.writeHead(200, { "Content-Type": "text/markdown; charset=utf-8", "Content-Disposition": `attachment; filename=sop-retrieval-quality-${String(last.at).slice(0, 10)}.md` });
+            return res.end(EV.reportMarkdown(last, { library: last.library }));
+          }
+          const cm = url.pathname.match(/^\/api\/sop-library\/quality\/cases(?:\/([\w.-]+))?$/);
+          if (cm) {
+            const list = (await LIB.getEval("cases", [])) || [];
+            if (req.method === "GET" && !cm[1]) return sendJson(res, 200, { cases: list });
+            if (!checkPermission(req, "manage")) return sendJson(res, 403, { error: "Test cases need the Admin role" });
+            if (req.method === "POST" && !cm[1]) {
+              const b = await readJsonBody(req).catch(() => null);
+              const err = EV.validCase(b);
+              if (err) return sendJson(res, 400, { error: err });
+              const c = { id: `c${Date.now().toString(36)}`, group: "yours", incident: { title: String(b.incident.title || "").slice(0, 300), rule: b.incident.rule || undefined, signal: b.incident.signal || undefined, namespace: b.incident.namespace || undefined, target: b.incident.target || undefined },
+                expect: b.expect.none ? { none: true } : { doc: String(b.expect.doc).slice(0, 120) }, by: who, at: new Date().toISOString() };
+              await LIB.setEval("cases", [...list, c].slice(-500));
+              return sendJson(res, 200, c);
+            }
+            if (req.method === "DELETE" && cm[1]) { await LIB.setEval("cases", list.filter((x) => x.id !== cm[1])); return sendJson(res, 200, { ok: true }); }
+            return sendJson(res, 405, { error: "Method not allowed" });
+          }
+          return sendJson(res, 404, { error: "Not found" });
         }
         const dm = url.pathname.match(/^\/api\/sop-library\/doc\/([^/]+?)(\.md)?(\/check|\/decide)?$/);
         if (dm) {
@@ -13506,6 +13565,12 @@ spec:
           const toPlan = (await LS({ cluster: "all" })).filter((x) => ["awaiting_approval", "escalated"].includes(x.state) && (!x.sopPlan || x.sopPlan.library !== LIBV || Date.now() - Date.parse(x.sopPlan.at) > 6 * 3600_000)).slice(0, 2);
           for (const x of toPlan) await sopPlanFor(x).catch((e) => console.error(`[sop-plan] ${x.id}: ${e.message}`));
           await sopDraftsFromFixes().catch((e) => console.error("[sop-draft]", e.message));
+          // Retrieval quality test: daily, and after the library changes.
+          const runsQ = await (await import("./services/sop-library.js")).getEval("runs", []).catch(() => []);
+          const lastQ = runsQ?.[runsQ.length - 1];
+          if (Date.now() - _sopQualityTried > 3600_000 && (!lastQ || Date.now() - Date.parse(lastQ.at) > 24 * 3600_000 || (lastQ.library && lastQ.library.version !== LIBV && Date.now() - Date.parse(lastQ.at) > 10 * 60_000))) {
+            await sopQualityRun().catch((e) => console.error("[sop-quality]", e.message));
+          }
         }
       } catch (e) { console.error("[incident-loop] duplicate merge:", e.message); }
       const extClosed = await reconcileExternalClosures();
