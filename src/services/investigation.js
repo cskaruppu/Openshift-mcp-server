@@ -11,6 +11,7 @@
  *
  * Step status: confirmed | problem | degraded | ruled_out | has_room | unknown
  */
+import { fence, FENCE_RULE } from "./sop-guard.js";
 
 /* ───────────── units ───────────── */
 export function memMi(q) {
@@ -478,8 +479,8 @@ Checks done, in order (status: confirmed / problem / degraded / ruled_out / has_
 ${steps}
 Options compared:
 ${opts}
-${k?.steps?.length ? `What the organisation's SOPs say (cite as [docId §n]):
-${k.steps.map((x) => `[${x.ref}] ${x.text}`).join("\n")}
+${k?.steps?.length ? `What the organisation's SOPs say (cite as [docId §n]). ${FENCE_RULE}
+${k.steps.map((x) => fence(x.ref, x.text)).join("\n")}
 ` : ""}Write the conclusion an experienced SRE would give: 2-3 sentences. Say what is wrong and why (citing the evidence ids already shown in brackets${k?.steps?.length ? ", and the SOP section that supports the fix" : ""}), what was ruled out, and which option to take. Use only the facts above.
 JSON: {"conclusion": "..."}`;
 }

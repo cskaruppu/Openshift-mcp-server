@@ -17,6 +17,9 @@ async function call(path, { method = "GET", body } = {}) {
 const day = (iso) => (iso ? String(iso).slice(0, 10) : "—");
 const SRC = { git: "Git", servicenow: "ServiceNow KB", upload: "Upload", drafted: "Drafted by AI" };
 const ENG = { private: "Private AI Factory", azure: "Azure OpenAI", default: "AI" };
+const ACCESS = { restricted: "🔒 restricted", confidential: "🔒 confidential · private AI only" };
+const stLabel = (r) => (r.status === "draft" ? "draft · waiting for owner" : r.status === "quarantined" ? "needs review · not used" : r.drift || "current");
+const stClass = (r) => (r.status === "draft" ? "archived" : r.status === "quarantined" || r.drift === "out of date" ? "escalated" : "resolved");
 const MATCH = { declared: "SOP declares this alert", strong: "matched by content", weak: "only a weak match — not used", none: "no SOP matched" };
 const PART = [["documented", "Documented"], ["proven", "Proven"], ["applies", "Applies now"], ["dryRun", "Dry run · Ops Twin"], ["reversible", "Reversible"]];
 
@@ -48,6 +51,8 @@ export function SopFixPlan({ s, id, cluster }) {
         ))}
       </div>
       {plan.conflict && <p className="sop-conflict">⚠ {plan.conflict}</p>}
+      {plan.guard?.rejected && <p className="sop-conflict">🛡 The AI-written plan was discarded: it added {plan.guard.why.join(", ")}, which no SOP contains. The plan below uses the SOP's own steps.</p>}
+      {plan.confidential?.length > 0 && <p className="gr-muted">🔒 Uses confidential {plan.confidential.join(", ")}: planned on Private AI Factory only.</p>}
       {plan.secondOpinion && (
         <div className={"sop-second " + (plan.secondOpinion.agrees ? "ok" : "no")}>
           <b>{plan.secondOpinion.agrees ? "✓" : "⚠"} Second opinion · {ENG[plan.secondOpinion.engine] || "second model"}{plan.secondOpinion.model ? ` (${plan.secondOpinion.model})` : ""}</b>
@@ -106,14 +111,26 @@ function DocView({ id, cluster, canManage, onClose, onChanged }) {
     <div className="sop-doc">
       <div className="sop-h"><button className="aio-link" onClick={onClose}>← SOP library</button></div>
       <div className="sop-h"><h3>{d.id} · {d.title}</h3>
-        <span className={"ist-st " + (d.status === "draft" ? "archived" : drift?.status === "out of date" ? "escalated" : "resolved")}>{d.status === "draft" ? "draft · waiting for owner" : drift?.status || "not checked yet"}</span>
+        <span className={"ist-st " + stClass({ status: d.status, drift: drift?.status })}>{d.status === "draft" || d.status === "quarantined" ? stLabel(d) : drift?.status || "not checked yet"}</span>
+        {ACCESS[d.access?.level] && <span className="ist-st archived">{ACCESS[d.access.level]}</span>}
         <span className="ny-sp" /><span className="gr-muted">{[d.owner && `owner ${d.owner}`, SRC[d.source], d.updatedAt && `updated ${day(d.updatedAt)}`].filter(Boolean).join(" · ")}</span></div>
       <div className="kg-form">
-        {d.status !== "draft" && <button className="vc-btn sm" disabled={busy} onClick={check}>{busy ? "Checking…" : "Check against this cluster"}</button>}
+        {d.status === "current" && <button className="vc-btn sm" disabled={busy} onClick={check}>{busy ? "Checking…" : "Check against this cluster"}</button>}
         {d.sourceRef?.url && <a className="vc-btn ghost sm" href={d.sourceRef.url} target="_blank" rel="noreferrer">Open in Git</a>}
         <a className="vc-btn ghost sm" href={clusterUrl(`${base}.md`, cluster)}>Download .md</a>
-        {d.status === "draft" && canManage && <><button className="vc-btn primary sm" disabled={busy} onClick={() => decide(true)}>Approve SOP</button><button className="vc-btn ghost sm" disabled={busy} onClick={() => decide(false)}>Reject</button></>}
+        {(d.status === "draft" || d.status === "quarantined") && canManage && <><button className="vc-btn primary sm" disabled={busy} onClick={() => decide(true)}>{d.status === "quarantined" ? "Reviewed — safe to use" : "Approve SOP"}</button><button className="vc-btn ghost sm" disabled={busy} onClick={() => decide(false)}>Reject</button></>}
       </div>
+      {d.status === "quarantined" && (
+        <section className="vc-card sop-guard" style={{ marginTop: 12 }}>
+          <div className="ny-k">Safety review <span>not used for any fix or search until an admin reviews it</span></div>
+          {(d.safety?.findings || []).filter((f) => f.kind !== "hidden").map((f, i) => (
+            <div key={i} className="sop-find"><b>{f.section ? `${f.section} · ` : ""}{f.kind === "command" ? "dangerous command" : f.kind === "exfiltration" ? "data could leak" : f.kind === "encoded" ? "hidden content" : "instructions aimed at an AI"}</b> <span className="gr-muted">— {f.text}</span>
+              {f.sample && <div className="sop-diff"><div className="m">{f.sample}</div></div>}</div>
+          ))}
+          <p className="gr-muted">If this text is intended, approve it — the approval holds until the document changes. Otherwise ask {d.owner || "the owner"} to fix it in {SRC[d.source] || "its source"}.</p>
+        </section>
+      )}
+      {(d.safety?.findings || []).some((f) => f.kind === "hidden") && <p className="gr-muted" style={{ marginTop: 8 }}>🛡 {(d.safety.findings.filter((f) => f.kind === "hidden").map((f) => f.text)).join(" · ")} at intake (text people cannot see is never given to AI).</p>}
       {drift?.findings?.length > 0 && (
         <section className="vc-card" style={{ marginTop: 12 }}>
           <div className="ny-k">Checked against {drift.version ? `OpenShift ${drift.version}` : "this cluster"} <span>{day(drift.at)}</span></div>
@@ -132,6 +149,7 @@ function DocView({ id, cluster, canManage, onClose, onChanged }) {
         </section>
         <section className="vc-card"><div className="ny-k">Used for</div>
           <p>{d.appliesTo.length ? d.appliesTo.join(", ") : d.kind === "service" ? `service card · ${d.service}` : "matched by meaning (no applies_to)"}</p>
+          {ACCESS[d.access?.level] && <div className="gr-muted">Who can read it: admins{d.access.namespaces?.length ? `, people with access to ${d.access.namespaces.join(", ")}` : ""}{d.access.groups?.length ? `, groups ${d.access.groups.join(", ")}` : ""}{d.access.roles?.length ? `, roles ${d.access.roles.join(", ")}` : ""}{d.access.users?.length ? `, ${d.access.users.join(", ")}` : ""}. Used only for incidents in its namespaces.</div>}
           <div className="gr-muted">{[d.scope?.namespaces?.length && `namespaces ${d.scope.namespaces.join(" ")}`, d.scope?.openshift && `OpenShift ${d.scope.openshift}`, d.risk && `risk ${d.risk}`, d.reversible != null && (d.reversible ? "reversible" : "not reversible")].filter(Boolean).join(" · ")}</div>
           <div className="ny-k" style={{ marginTop: 12 }}>Fix steps read</div>
           <ol className="sop-rb">{d.steps.map((x, i) => <li key={i}>{x.title} <span className="gr-muted">{x.section}</span></li>)}{!d.steps.length && <li className="gr-muted">No numbered fix steps found</li>}</ol>
@@ -252,7 +270,7 @@ export default function SopLibrary({ cluster }) {
   if (open === "__quality" && q?.last) return <div className="intel-section"><QualityView q={q} docs={d?.docs || []} canManage={d?.canManage} onClose={() => setOpen(null)} onChanged={loadQ} /></div>;
   if (open) return <div className="intel-section"><DocView id={open} cluster={cluster} canManage={d?.canManage} onClose={() => setOpen(null)} onChanged={load} /></div>;
   if (!d) return <div className="intel-section"><div className="vgf-empty">Reading the SOP library…</div></div>;
-  const rows = d.docs.filter((r) => filter === "all" || (filter === "draft" ? r.status === "draft" : filter === "stale" ? r.drift === "out of date" : r.kind === filter));
+  const rows = d.docs.filter((r) => filter === "all" || (filter === "draft" ? r.status === "draft" : filter === "review" ? r.status === "quarantined" : filter === "restricted" ? !!ACCESS[r.access] : filter === "stale" ? r.drift === "out of date" : r.kind === filter));
   return (
     <div className="intel-section sop-lib">
       <div className="cu-h">
@@ -265,7 +283,7 @@ export default function SopLibrary({ cluster }) {
         <div className="pf-kpi"><b>{d.stats.docs}</b><span>documents · {d.stats.sops} SOPs, {d.stats.cards} architecture cards</span></div>
         <div className="pf-kpi"><b>{d.stats.coverage != null ? `${d.stats.coverage}%` : "—"}</b><span>of this cluster's incidents (30 days) had a matching SOP{d.stats.planned ? ` · ${d.stats.planned} planned` : ""}</span></div>
         <div className="pf-kpi"><b className={d.stats.outOfDate ? "pf-warnc" : ""}>{d.stats.outOfDate}</b><span>SOPs out of date with this cluster</span></div>
-        <div className="pf-kpi"><b className={d.stats.drafts ? "pf-violet" : ""}>{d.stats.drafts}</b><span>new SOPs drafted from verified fixes</span></div>
+        <div className="pf-kpi"><b className={d.stats.review ? "pf-bad" : d.stats.drafts ? "pf-violet" : ""}>{d.stats.review ? d.stats.review : d.stats.drafts}</b><span>{d.stats.review ? `need a safety review (possible prompt injection or dangerous command)${d.stats.drafts ? ` · ${d.stats.drafts} draft${d.stats.drafts === 1 ? "" : "s"}` : ""}` : "new SOPs drafted from verified fixes"}</span></div>
       </div>
       <div className="sop-rag">
         <b>Search</b> {d.rag.embeddings ? <>by meaning with <b>{d.rag.model}</b> on Private AI Factory ({d.rag.vectors} passages) + keywords</> : <>by keywords — set <code>PRIVATE_AI_EMBED_URL</code> for search by meaning (bge-m3)</>}
@@ -275,7 +293,7 @@ export default function SopLibrary({ cluster }) {
       </div>
       {d.docs.length > 0 && <QualityStrip q={q} busy={qBusy} onRun={runQ} onOpen={() => setOpen("__quality")} />}
       <div className="ist-flt">
-        {[["all", "All"], ["sop", "SOPs"], ["architecture", "Architecture"], ["service", "Service cards"], ["cluster", "Cluster cards"], ["stale", "Out of date"], ["draft", "Drafts"]].map(([k, l]) => <button key={k} className={"ist-chip" + (filter === k ? " on" : "")} onClick={() => setFilter(k)}>{l}</button>)}
+        {[["all", "All"], ["sop", "SOPs"], ["architecture", "Architecture"], ["service", "Service cards"], ["cluster", "Cluster cards"], ["restricted", "Restricted"], ["stale", "Out of date"], ["review", `Needs review${d.stats.review ? ` (${d.stats.review})` : ""}`], ["draft", "Drafts"]].map(([k, l]) => <button key={k} className={"ist-chip" + (filter === k ? " on" : "")} onClick={() => setFilter(k)}>{l}</button>)}
       </div>
       {!d.docs.length ? (
         <div className="ny-calm"><b>No documents yet.</b><span>Connect your SOP repository in Settings → Integrations → Knowledge sources, or upload Markdown, Word or PDF files. Templates: docs/ops-knowledge-templates.</span></div>
@@ -283,12 +301,12 @@ export default function SopLibrary({ cluster }) {
         <div className="ist-tw"><table className="kg-t2 ist-t"><thead><tr><th>Document</th><th>Source</th><th>Covers</th><th>Used</th><th>Fix success</th><th>Status</th></tr></thead><tbody>
           {rows.map((r) => (
             <tr key={r.id} className="sop-row" onClick={() => setOpen(r.id)}>
-              <td><b>{r.id}</b> {r.title !== r.id && <span>{r.title}</span>}<div className="gr-muted">{[r.owner && `owner ${r.owner}`, r.updatedAt && `updated ${day(r.updatedAt)}`].filter(Boolean).join(" · ")}</div></td>
+              <td><b>{r.id}</b> {r.title !== r.id && <span>{r.title}</span>}{ACCESS[r.access] && <span className="gr-muted"> · {ACCESS[r.access]}</span>}<div className="gr-muted">{[r.owner && `owner ${r.owner}`, r.updatedAt && `updated ${day(r.updatedAt)}`].filter(Boolean).join(" · ")}</div></td>
               <td>{SRC[r.source] || r.source}</td>
               <td>{r.kind === "sop" ? (r.appliesTo.join(", ") || "by meaning") : r.kind === "service" ? "service card" : r.kind === "architecture" ? "architecture" : "cluster card"}</td>
               <td>{r.used ? `${r.used}×` : "—"}</td>
               <td>{r.done ? `${r.ok} of ${r.done}` : "—"}</td>
-              <td><span className={"ist-st " + (r.status === "draft" ? "archived" : r.drift === "out of date" ? "escalated" : "resolved")}>{r.status === "draft" ? "draft · waiting for owner" : r.drift || "current"}</span></td>
+              <td><span className={"ist-st " + stClass(r)}>{stLabel(r)}</span></td>
             </tr>
           ))}
         </tbody></table></div>

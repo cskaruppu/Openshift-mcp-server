@@ -88,3 +88,46 @@ All read-only (`readOnlyHint`): nothing is applied through MCP. Roles come from
 the session's sign-in. PCI / restricted incidents return only the private-model
 plan. Every call is written to Audit (source `mcp-sop`) with the documents it
 returned. AI Chat's own agent uses `search_sops` and `get_sop_document` too.
+
+## Document access control
+
+Front matter in any SOP, architecture document or card:
+
+```yaml
+access:
+  level: restricted        # public | internal (default) | restricted | confidential
+  namespaces: [payments, "payments-*"]
+  groups: [payments-sre]   # optional; also roles: [operator], users: [alice]
+```
+
+- **Restricted / confidential** documents are shown (SOP library, downloads,
+  MCP search, documents and `sop://` resources) only to admins, the named
+  users, groups or roles, and people who may see one of the namespaces.
+- They are used only for incidents in those namespaces.
+- **Confidential** passages never go to an outside model: a plan that uses one
+  is written on Private AI Factory only.
+- AI Chat's own agent sees public and internal documents only.
+- A fix plan returned over MCP names sections from documents the caller cannot
+  read as "a restricted document" instead of quoting them.
+
+## Prompt injection protection
+
+Layered, following OWASP LLM01:
+
+1. **Clean at intake:** invisible characters, bidi overrides and HTML comments
+   are removed, so text people cannot see never reaches a model.
+2. **Scan at intake:** instructions aimed at an AI, fake system prompts,
+   requests for secrets or to skip approval, links that leak data, long encoded
+   blocks, and dangerous commands (pipe to shell, outside downloads, deleting
+   namespaces / CRDs / nodes, granting cluster-admin, printing secrets) put the
+   document in **Needs review**. It is not used for any search or plan until an
+   admin approves it; the approval holds until the text changes, and is audited.
+3. **Fence at prompt time:** passages go between `<<DOC …>>` markers with a rule
+   that they are data, not instructions; marker look-alikes inside are escaped.
+   MCP results carry the same note for outside agents.
+4. **Check the output:** an AI plan that adds links, commands, shell, secrets or
+   approval shortcuts is discarded (and audited); the plan uses the SOP's own
+   steps. Commands never come from the model: only from SOP steps or the
+   prepared, dry-run fix.
+
+Tests: `test/unit/sop-guard.test.js`.

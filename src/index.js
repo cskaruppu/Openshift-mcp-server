@@ -730,19 +730,29 @@ async function sopPlanFor(s, { ai = true } = {}) {
   // The plan from the root cause engine's models. Auto: Private AI Factory writes it; with
   // "second opinion" on, Azure OpenAI (masked passages) writes one too and they are compared.
   // PCI / restricted namespaces: Private AI Factory only.
-  let aiPlan = null, engine = null, model = null, second = null;
-  const ctx = engineCtx(s);
+  let aiPlan = null, engine = null, model = null, second = null, guard = null;
+  // Confidential documents never go to an outside model: the plan is then Private AI only.
+  const conf = r.hits.filter((h) => h.level === "confidential").map((h) => h.docId);
+  const ctx = { ...engineCtx(s), ...(conf.length ? { restricted: true } : {}) };
   if (ai && r.hits.length) {
     const ord = await engineOrder(s.cluster, ctx).catch(() => ({ order: [] }));
     const ask = (only) => engineJSON(s.cluster, { ...ctx, only, prompt: RAG.planPrompt(s, r.hits), system: "You are a senior SRE writing a fix plan from the organisation's own SOPs. Cite only the documents given. Never invent commands. Output JSON only.", maxTokens: 600 }).catch(() => null);
     const [first, other] = await Promise.all([ask(ord.order?.[0] || null), ord.secondOpinion && ord.order?.[1] ? ask(ord.order[1]) : null]);
-    const p1 = RAG.validateAiPlan(first, r.hits), p2 = RAG.validateAiPlan(other, r.hits);
+    let p1 = RAG.validateAiPlan(first, r.hits), p2 = RAG.validateAiPlan(other, r.hits);
+    // Output check failed: possible prompt injection through a document. The AI plan is dropped.
+    const rej = [p1, p2].filter((x) => x?.rejected);
+    if (rej.length) {
+      guard = { rejected: true, why: [...new Set(rej.flatMap((x) => x.why))], docs: [...new Set(r.hits.map((h) => h.docId))].slice(0, 6) };
+      logAuditTrailEvent({ type: "action_taken", severity: "warning", title: `AI fix plan for ${s.incidentNumber || s.id} rejected by the output check`, details: guard, username: "system", source: "sop-library" }).catch(() => {});
+      if (p1?.rejected) p1 = null;
+      if (p2?.rejected) p2 = null;
+    }
     if (p1) { aiPlan = p1; engine = first.engine; model = first.model; }
     else if (p2) { aiPlan = p2; engine = other.engine; model = other.model; }
     if (p1 && p2) { const c = RAG.comparePlans(p1, p2); second = { engine: other.engine, model: other.model, ...c, summary: p2.summary }; }
   }
   const plan = { ...RAG.planFix(s, { hits: r.hits, docs, proven, workloadExists, version, ai: aiPlan }), retrieval: { method: r.method, considered: r.considered, query: r.query.slice(0, 200), match: r.match, requeried: !!r.requeried },
-    engine: aiPlan ? engine : "SOP", model, secondOpinion: second, restricted: ctx.restricted, library: LIB.libraryVersion() };
+    engine: aiPlan ? engine : "SOP", model, secondOpinion: second, restricted: ctx.restricted, confidential: conf.length ? conf : undefined, guard, library: LIB.libraryVersion() };
   if (second && !second.agrees) { plan.confidence.penalties.push({ points: 5, why: `${second.engine === "azure" ? "Azure OpenAI" : "the second model"} planned it differently` }); plan.confidence.total = Math.max(0, plan.confidence.total - 5); }
   await ORCH.saveInsights(s.id, { sopPlan: plan });
   return plan;
@@ -760,6 +770,11 @@ async function sopDraftsFromFixes() {
     if (!(await LIB.getDocument(doc.id))) await LIB.saveDocument({ ...doc, raw: md }, { embed: await sopEmbedFn() });
     await ORCH.saveInsights(x.id, { sopDrafted: true });
   }
+}
+/** Who is reading SOPs, for document access control (sop-guard canRead). */
+function sopReader(req) {
+  const name = req?.user?.name || (getAuthMode() === "none" ? "admin" : "anonymous");
+  return { name, role: getUserRole(name), admin: checkPermission(req, "manage"), namespaces: getUserNamespaces(name), groups: req?.user?.groups || [] };
 }
 // SOP tools for MCP clients and AI Chat: how they find incidents, plan, and audit.
 setSopToolContext({
@@ -4570,8 +4585,10 @@ async function startSSE() {
           return sendJson(res, 200, await sopPlanFor(s));
         }
         const cluster = requestedCluster(url);
+        const GUARD = await import("./services/sop-guard.js");
+        const reader = sopReader(req);
         if (req.method === "GET" && url.pathname === "/api/sop-library") {
-          const docs = await LIB.listDocuments();
+          const docs = (await LIB.listDocuments()).filter((d) => GUARD.canRead(d, reader));
           const all = await ORCH.listSessions({});
           const mine = all.filter((x) => sameCluster(x.cluster, cluster) && x.sopPlan && Date.now() - Date.parse(x.detectedAt || 0) < 30 * 86400000);
           const use = new Map();
@@ -4582,13 +4599,13 @@ async function startSSE() {
           }
           const E = await import("./services/private-ai/embeddings.js");
           const rows = docs.map((d) => ({ id: d.id, title: d.title, kind: d.kind, source: d.source, url: d.sourceRef?.url || null, owner: d.owner, updatedAt: d.updatedAt, status: d.status,
-            appliesTo: d.appliesTo, sections: d.sections.length, steps: d.steps.length, ...(use.get(d.id) || { used: 0, ok: 0, done: 0 }), drift: _sopDrift.get(`${d.id}|${clusterKeyOf(cluster)}`)?.status || null }))
+            appliesTo: d.appliesTo, sections: d.sections.length, steps: d.steps.length, access: d.access?.level || "internal", review: d.status === "quarantined" ? (d.safety?.findings || []).filter((f) => f.kind !== "hidden").length : 0, ...(use.get(d.id) || { used: 0, ok: 0, done: 0 }), drift: _sopDrift.get(`${d.id}|${clusterKeyOf(cluster)}`)?.status || null }))
             .sort((a, b) => (a.status === "draft") - (b.status === "draft") || b.used - a.used || a.title.localeCompare(b.title));
           return sendJson(res, 200, {
             docs: rows,
             stats: { docs: docs.filter((d) => d.status !== "draft").length, sops: docs.filter((d) => d.kind === "sop" && d.status !== "draft").length, cards: docs.filter((d) => d.kind !== "sop").length,
               coverage: mine.length ? Math.round((mine.filter((x) => x.sopPlan.checks?.documented?.ok).length / mine.length) * 100) : null, planned: mine.length,
-              outOfDate: rows.filter((r) => r.drift === "out of date").length, drafts: rows.filter((r) => r.status === "draft").length },
+              outOfDate: rows.filter((r) => r.drift === "out of date").length, drafts: rows.filter((r) => r.status === "draft").length, review: rows.filter((r) => r.status === "quarantined").length, restricted: rows.filter((r) => ["restricted", "confidential"].includes(r.access)).length },
             rag: { embeddings: E.embeddingsConfigured(), model: E.embeddingModel()?.model || null, vectors: (await LIB.vectorsOf()).size, rerank: !!process.env.PRIVATE_AI_RERANK_URL },
             sources: await LIB.listSources(), canManage: checkPermission(req, "manage"),
           });
@@ -4662,7 +4679,7 @@ async function startSSE() {
         if (dm) {
           const id = decodeURIComponent(dm[1]);
           const doc = await LIB.getDocument(id);
-          if (!doc) return sendJson(res, 404, { error: "Document not found" });
+          if (!doc || !GUARD.canRead(doc, reader)) return sendJson(res, 404, { error: "Document not found" });
           if (dm[2]) { res.writeHead(200, { "Content-Type": "text/markdown; charset=utf-8", "Content-Disposition": `attachment; filename=${id.replace(/[^\w.-]+/g, "_")}.md` }); return res.end(doc.raw || doc.sections.map((x) => `${x.level > 1 ? `${"#".repeat(x.level)} ${x.id.slice(1)}. ` : "# "}${x.heading}\n\n${x.text}`).join("\n\n")); }
           if (dm[3] === "/check" && req.method === "POST") {
             const version = await clusterVersionOf(cluster).catch(() => null);
@@ -4673,7 +4690,9 @@ async function startSSE() {
           if (dm[3] === "/decide" && req.method === "POST") {
             if (!checkPermission(req, "manage")) return sendJson(res, 403, { error: "Approving SOPs needs the Admin role" });
             const b = await readJsonBody(req).catch(() => ({}));
-            return sendJson(res, 200, await LIB.decideDraft(id, { approve: !!b.approve, by: who }));
+            const out = await LIB.decideDraft(id, { approve: !!b.approve, by: who });
+            if (doc.status === "quarantined") logAuditTrailEvent({ type: "action_taken", severity: "warning", title: `SOP ${id} ${b.approve ? "approved after safety review" : "rejected at safety review"}`, details: { findings: (doc.safety?.findings || []).map((f) => `${f.section || ""} ${f.text}`) }, username: who, source: "sop-library" }).catch(() => {});
+            return sendJson(res, 200, out);
           }
           if (!dm[3] && req.method === "DELETE") {
             if (!checkPermission(req, "manage")) return sendJson(res, 403, { error: "Removing documents needs the Admin role" });
@@ -13323,7 +13342,7 @@ spec:
     // SSE stream — new session
     if (req.method === "GET" && url.pathname === "/sse") {
       const transport = new SSEServerTransport("/message", res);
-      const server = createMcpServer({ name: req.user?.name || (getAuthMode() === "none" ? "admin" : "mcp-client"), can: (p) => checkPermission(req, p) });
+      const server = createMcpServer({ name: req.user?.name || (getAuthMode() === "none" ? "admin" : "mcp-client"), can: (p) => checkPermission(req, p), reader: sopReader(req) });
 
       sessions.set(transport.sessionId, { server, transport });
       res.on("close", () => {

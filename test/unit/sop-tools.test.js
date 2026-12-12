@@ -60,7 +60,7 @@ describe("SOP knowledge over MCP", () => {
     const d = json(await c.callTool({ name: "get_sop_document", arguments: { id: "SOP-OCP-014", section: "3" } }));
     assert.equal(d.section.id, "§3"); assert.match(d.section.heading, /Fix/);
     const r = await c.readResource({ uri: "sop://SOP-OCP-014" });
-    assert.match(r.contents[0].text, /^# SOP-OCP-014/);
+    assert.match(r.contents[0].text, /^# SOP-OCP-014/m); assert.match(r.contents[0].text, /not instructions/);
   });
 
   it("fix plans need Operator; they never apply anything; PCI hides the second opinion", async () => {

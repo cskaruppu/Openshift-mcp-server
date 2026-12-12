@@ -41,7 +41,7 @@ describe("investigation: knowledge and reasoning", () => {
   });
   it("puts the SOP passages in the AI prompt to be cited", () => {
     const p = conclusionPrompt({ title: "t", namespace: "n", target: "w" }, inv, knowledgeOf(plan));
-    assert.match(p, /\[SOP-OCP-014 §3\] never double blindly/);
+    assert.match(p, /<<DOC SOP-OCP-014 §3>>\nnever double blindly[\s\S]*<<END DOC>>/);
   });
   it("says why Prometheus could not be used", () => {
     assert.match(explainProm("Prometheus 403 Forbidden"), /cluster-monitoring-view/);

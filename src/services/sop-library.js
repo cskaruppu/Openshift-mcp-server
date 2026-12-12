@@ -13,6 +13,7 @@
  *
  * Secrets in documents are masked before anything is stored.
  */
+import { cleanText, scanDocument, accessOf } from "./sop-guard.js";
 import yaml from "js-yaml";
 import { createHash } from "node:crypto";
 
@@ -130,7 +131,9 @@ export function kindOf(meta = {}) {
  * turned into text first (extractText).
  */
 export function parseDocument({ name = "document", text = "", source = "upload", sourceRef = null, updatedAt = null, format = "md" } = {}) {
-  let body = maskSecrets(text);
+  // Text people cannot see (invisible characters, HTML comments) is removed before anything else.
+  const cleaned = cleanText(text);
+  let body = maskSecrets(cleaned.text);
   if (format === "html") body = htmlToMarkdown(body);
   const { meta, body: rest } = frontMatter(body);
   const sections = sectionsOf(rest);
@@ -139,7 +142,7 @@ export function parseDocument({ name = "document", text = "", source = "upload",
   const id = String(meta.id || meta.service || meta.cluster || base).trim().slice(0, 80) || slug(base);
   const fixSections = sections.filter((s) => FIX_RE.test(s.heading) && !ROLLBACK_RE.test(s.heading));
   const rollbackSections = sections.filter((s) => ROLLBACK_RE.test(s.heading));
-  return {
+  const doc = {
     id, kind: kindOf(meta),
     title: String(meta.title || meta.service || meta.cluster || h1 || base).slice(0, 200),
     owner: meta.owner ? String(meta.owner) : null,
@@ -159,7 +162,13 @@ export function parseDocument({ name = "document", text = "", source = "upload",
     chunks: chunksOf(id, sections),
     hash: createHash("sha256").update(text).digest("hex").slice(0, 16),
     indexedAt: new Date().toISOString(),
+    access: accessOf(meta),
   };
+  // Instructions aimed at an AI, hidden links, encoded payloads or dangerous commands:
+  // the document waits for an admin's review and is not used until then.
+  doc.safety = scanDocument(doc, cleaned.removed);
+  if (doc.safety.verdict === "review" && doc.status !== "draft") doc.status = "quarantined";
+  return doc;
 }
 
 /** ServiceNow article HTML → Markdown-ish text (headings kept for section numbers). */
@@ -242,6 +251,8 @@ export async function saveDocument(doc, { embed = null } = {}) {
   const prev = _docs.get(doc.id);
   // Keep the approval trail of a draft; a re-sync of an unchanged file is a no-op.
   if (prev && prev.hash === doc.hash && prev.status === doc.status) return prev;
+  // An admin approved this exact text after review: keep it approved across re-syncs.
+  if (doc.status === "quarantined" && prev?.safety?.approvedHash === doc.hash) { doc.status = "current"; doc.safety = { ...doc.safety, approvedBy: prev.safety.approvedBy, approvedAt: prev.safety.approvedAt, approvedHash: doc.hash }; if (prev.status === "current" && prev.hash === doc.hash) return prev; }
   _docs.set(doc.id, doc);
   _version++;
   const q = await db();
@@ -278,9 +289,12 @@ export async function vectorsOf() { await hydrate(); return _vectors; }
 /** Mark a draft approved (it becomes a current SOP) or rejected (removed). */
 export async function decideDraft(id, { approve, by }) {
   const d = await getDocument(id);
-  if (!d || d.status !== "draft") throw Object.assign(new Error("No draft with this id"), { status: 404 });
+  if (!d || !["draft", "quarantined"].includes(d.status)) throw Object.assign(new Error("No draft or document waiting for review with this id"), { status: 404 });
   if (!approve) { await deleteDocument(id); return { removed: true }; }
-  const next = { ...d, status: "current", approvedBy: by, approvedAt: new Date().toISOString(), hash: `${d.hash}-approved` };
+  const at = new Date().toISOString();
+  const next = d.status === "quarantined"
+    ? { ...d, status: "current", safety: { ...d.safety, approvedBy: by, approvedAt: at, approvedHash: d.hash } }
+    : { ...d, status: "current", approvedBy: by, approvedAt: at, hash: `${d.hash}-approved` };
   _docs.set(id, next); _version++;
   const q = await db();
   if (q) { try { await q(`UPDATE sop_documents SET data = $2, updated_at = NOW() WHERE id = $1`, [id, next]); } catch { /* memory */ } }

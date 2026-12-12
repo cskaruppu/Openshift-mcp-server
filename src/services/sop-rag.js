@@ -16,6 +16,8 @@
  *   draftFromFix() a new SOP drafted from a verified fix no document covered.
  */
 
+import { usableFor, fence, FENCE_RULE, checkAiText } from "./sop-guard.js";
+
 const STOP = new Set("a an the and or of to in on for is are was be by with as at it this that from if not no do does can will its into your you we our".split(" "));
 export const tokens = (t = "") => String(t).toLowerCase().replace(/[^a-z0-9.\-_/]+/g, " ").split(/\s+/).filter((w) => w.length > 1 && !STOP.has(w));
 
@@ -58,6 +60,8 @@ export function incidentKeys(s = {}) {
  */
 export function docApplies(doc, s, { cluster = null, version = null, strict = true } = {}) {
   if (doc.status === "draft") return { ok: false, why: "draft" };
+  if (doc.status === "quarantined") return { ok: false, why: "waiting for review (possible prompt injection or dangerous command)" };
+  if (!usableFor(doc, s.namespace)) return { ok: false, why: "restricted to other namespaces" };
   if (strict && doc.kind === "sop" && doc.appliesTo.length && !doc.appliesTo.some((a) => incidentKeys(s).includes(a))) return { ok: false, why: "covers other problems" };
   if (!allows(doc.scope?.clusters, cluster || s.cluster || "local")) return { ok: false, why: "not for this cluster" };
   if (s.namespace && !allows(doc.scope?.namespaces, s.namespace)) return { ok: false, why: "not for this namespace" };
@@ -132,7 +136,7 @@ export async function retrieve(s, opts = {}) {
 async function search(s, rawQuery, { docs = [], vectors = new Map(), embed = null, rerank = null, graph = null, cluster = null, version = null, k = 8 } = {}) {
   const q = expandQuery(rawQuery);
   const keys = incidentKeys(s);
-  const live = docs.filter((d) => d.status !== "draft");
+  const live = docs.filter((d) => d.status !== "draft" && d.status !== "quarantined");
   const declared = live.some((d) => d.kind === "sop" && d.appliesTo.some((a) => keys.includes(a)));
   const usable = docs.filter((d) => docApplies(d, s, { cluster, version, strict: declared }).ok);
   const chunks = usable.flatMap((d) => d.chunks.map((c) => ({ ...c, doc: d })));
@@ -237,6 +241,7 @@ async function search(s, rawQuery, { docs = [], vectors = new Map(), embed = nul
     chunkId: x.chunk.id, docId: x.chunk.doc.id, title: x.chunk.doc.title, kind: x.chunk.doc.kind, section: x.chunk.section, heading: x.chunk.heading,
     text: sectionText(x.chunk.doc, x.chunk.section, x.chunk.text), score: Math.round(x.score * 100) / 100, why: x.why,
     source: x.chunk.doc.source, sourceRef: x.chunk.doc.sourceRef, owner: x.chunk.doc.owner, updatedAt: x.chunk.doc.updatedAt,
+    level: x.chunk.doc.access?.level || "internal",
   }));
   return { query: q, hits, method, considered: usable.length, match, weak };
 }
@@ -375,10 +380,10 @@ export function planPrompt(s, hits) {
 Root cause: ${s.rca?.rootCause || "unknown"}
 Prepared fix (sized from measurements, dry run ${s.dryRunOk ? "passed" : "not run"}): ${s.remediation?.description || ""} — ${s.remediation?.command || "none"}
 
-Documents (cite by [docId section]):
-${hits.map((h) => `[${h.docId} ${h.section}] ${h.title} — ${h.heading || ""}\n${h.text.slice(0, 700)}`).join("\n\n")}
+Documents (cite by [docId section]). ${FENCE_RULE}
+${hits.map((h) => fence(`${h.docId} ${h.section}`, `${h.title} — ${h.heading || ""}\n${h.text.slice(0, 700)}`)).join("\n\n")}
 
-Write the fix plan for a person approving it. Use ONLY the documents and the prepared fix; do not invent commands.
+Write the fix plan for a person approving it. Use ONLY the documents and the prepared fix; do not invent commands, links or steps that skip approval.
 Return JSON: {"summary": "one sentence, plain words, what will change", "steps": [{"title": "...", "detail": "short", "cite": "docId §n" or null}]}
 Max 6 steps. A step not supported by a document must have cite null.`;
 }
@@ -392,6 +397,10 @@ export function validateAiPlan(ai, hits) {
     const h = c ? known.get(c) || [...known.entries()].find(([k]) => c.startsWith(k) || k.startsWith(c))?.[1] : null;
     return { title: String(st.title || "").slice(0, 160), detail: st.detail ? String(st.detail).slice(0, 240) : null, command: null, quote: h ? { docId: h.docId, title: h.title, section: h.section, text: h.text.slice(0, 220) } : null, aiAdded: !h };
   }).filter((x) => x.title);
+  // Output check: AI text that adds links, commands or approval shortcuts is a sign the
+  // documents steered it. Then the whole AI plan is dropped and the SOP's own steps are used.
+  const bad = [ai.summary, ...steps.flatMap((x) => [x.title, x.detail])].flatMap((t) => checkAiText(t));
+  if (bad.length) return { rejected: true, why: [...new Set(bad)] };
   return steps.length ? { summary: ai.summary ? String(ai.summary).slice(0, 300) : null, steps } : null;
 }
 

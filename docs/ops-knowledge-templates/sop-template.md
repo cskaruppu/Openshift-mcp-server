@@ -13,6 +13,11 @@ gitops: check                    # check | required | not-used — must the chan
 last_reviewed: YYYY-MM-DD
 review_every: 6 months
 related: []                      # other SOP ids, ServiceNow KB numbers
+access:
+  level: internal                # public | internal (everyone signed in) | restricted | confidential
+  namespaces: []                 # restricted/confidential: readers who may see these namespaces, e.g. [payments, "payments-*"]
+  groups: []                     # optional: OpenShift groups that may read it, e.g. [payments-sre]
+  # confidential also means the text never goes to an outside AI model (Private AI Factory only)
 ---
 
 # {title}
