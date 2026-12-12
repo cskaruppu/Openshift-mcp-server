@@ -697,9 +697,24 @@ function McpEndpointSection() {
         <code style={{ flex: 1, fontFamily: "var(--tcs-font-mono)", fontSize: 12.5, padding: "6px 10px", borderRadius: 8, background: "color-mix(in srgb, var(--text2) 10%, transparent)", wordBreak: "break-all" }}>{url}</code>
         <button className="btn btn-secondary" onClick={() => navigator.clipboard?.writeText(url)}>Copy</button>
       </div>
+      <div style={{ fontWeight: 700, margin: "14px 0 4px", fontSize: 13 }}>SOP knowledge <span style={{ fontSize: 11, fontWeight: 600, color: "#16884a", border: "1px solid #16884a55", borderRadius: 999, padding: "1px 7px", marginLeft: 6 }}>read-only</span></div>
+      <div style={{ fontSize: 12.5, color: "var(--text2)", marginBottom: 6 }}>Agents can search your SOPs and read fix plans with the same search, roles and data rules as the console. Nothing is applied through these tools, and every call is recorded in Audit.</div>
+      <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12.5 }}>
+        <thead><tr>{["Tool", "What it returns", "Who can use it", "Data rules"].map((h) => <th key={h} style={{ textAlign: "left", fontSize: 11, textTransform: "uppercase", letterSpacing: ".05em", color: "var(--text2)", padding: "6px 6px", borderBottom: "1px solid var(--border)" }}>{h}</th>)}</tr></thead>
+        <tbody>{SOP_MCP_TOOLS.map(([t, w, r, d]) => (
+          <tr key={t}>{[t, w, r, d].map((v, i) => <td key={i} style={{ padding: "7px 6px", borderBottom: "1px solid var(--border)", verticalAlign: "top", fontFamily: i === 0 ? "var(--tcs-font-mono)" : undefined }}>{v}</td>)}</tr>
+        ))}</tbody>
+      </table>
+      <div style={{ fontSize: 12, color: "var(--text2)", marginTop: 6 }}>Resources: <code style={{ fontFamily: "var(--tcs-font-mono)" }}>sop://&lt;id&gt;</code>, <code style={{ fontFamily: "var(--tcs-font-mono)" }}>sop://&lt;id&gt;/§3</code>, <code style={{ fontFamily: "var(--tcs-font-mono)" }}>sop://quality/latest</code></div>
     </div>
   );
 }
+const SOP_MCP_TOOLS = [
+  ["search_sops", "Ranked SOP sections, architecture and service cards for a problem, with match strength and citations; says \"no SOP\" when nothing fits", "Viewer and above", "Secrets masked; cluster and namespace scope"],
+  ["get_sop_fix_plan", "The checked fix plan for an incident: steps citing SOP sections, three checks, confidence, rollback", "Operator and above", "Never applies anything; PCI incidents: private-model plan only"],
+  ["get_sop_document", "One document or one section (§3), with owner, source link and last review", "Viewer and above", "Drafts hidden until approved"],
+  ["sop_search_quality", "The latest accuracy report: right SOP first, correct \"no SOP\", confidently wrong", "Viewer and above", "—"],
+];
 
 function IntegrationsTab() {
   const [integrations, setIntegrations] = useState(() => {

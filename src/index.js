@@ -105,6 +105,7 @@ import { getGpuOverview, getGpuHistory, registerGpuTools } from "./tools/gpu-met
 import { registerOpsTwinTools } from "./tools/ops-twin-tools.js";
 import { registerAccessTools } from "./tools/access-tools.js";
 import { registerGraphTools } from "./tools/graph-tools.js";
+import { registerSopTools, setSopToolContext } from "./tools/sop-tools.js";
 import { remember as fleetRemember, recall as fleetRecall, memoryStats as fleetMemoryStats } from "./services/fleet-memory.js";
 import {
   listActions,
@@ -271,7 +272,8 @@ const silencedAlerts = new Map(); // key: "cluster|name|namespace"
 let _liveState = null; // Local cluster only — never served for remote cluster requests
 const _parseJobs = new Map();
 
-function createMcpServer() {
+/** caller: { name, can(permission) } for an authenticated /sse session; null for stdio. */
+function createMcpServer(caller = null) {
   const server = new McpServer({
     name: "tcs-agentic-ai",
     version: "1.0.0",
@@ -341,6 +343,8 @@ function createMcpServer() {
 
   // Multi-cluster is always registered (not component-gated)
   registerMultiClusterTools(server);
+  // SOP knowledge (read-only, role-checked, audited): tools/sop-tools.js.
+  registerSopTools(server, caller);
 
   if (skipped > 0) {
     console.log(`[components] registered ${registered} tool groups, skipped ${skipped} (disabled)`);
@@ -757,6 +761,19 @@ async function sopDraftsFromFixes() {
     await ORCH.saveInsights(x.id, { sopDrafted: true });
   }
 }
+// SOP tools for MCP clients and AI Chat: how they find incidents, plan, and audit.
+setSopToolContext({
+  findIncident: async (key) => {
+    const ORCH = await import("./services/incident-orchestrator.js");
+    return (await ORCH.getIncidentSession(key).catch(() => null)) || (await ORCH.listSessions({})).find((x) => x.incidentNumber === key || x.id === key) || null;
+  },
+  planFor: (s) => sopPlanFor(s, { ai: false }),
+  embed: () => sopEmbedFn(),
+  rerank: () => sopRerankFn(),
+  consoleUrl: (s) => `${(process.env.PUBLIC_BASE_URL || process.env.CONSOLE_URL || "").replace(/\/$/, "")}/?intel=incident&session=${encodeURIComponent(s.id)}`,
+  audit: (e) => logAuditTrailEvent({ type: "action_taken", severity: e.denied ? "warning" : "info", title: `MCP ${e.tool}${e.ok ? "" : e.denied ? " denied" : " failed"}${e.returned?.length ? ` → ${e.returned.slice(0, 4).join(", ")}` : ""}`,
+    details: { tool: e.tool, args: e.args ? JSON.stringify(e.args).slice(0, 400) : null, returned: e.returned || [], ms: e.ms ?? null, error: e.error || null }, username: e.by, source: "mcp-sop" }).catch(() => {}),
+});
 /** Retrieval quality test over the SOP library: sample + admin + learned cases. Kept: last 30 runs. */
 let _sopQualityRunning = null, _sopQualityTried = 0;
 async function sopQualityRun({ by = "schedule" } = {}) {
@@ -13306,7 +13323,7 @@ spec:
     // SSE stream — new session
     if (req.method === "GET" && url.pathname === "/sse") {
       const transport = new SSEServerTransport("/message", res);
-      const server = createMcpServer();
+      const server = createMcpServer({ name: req.user?.name || (getAuthMode() === "none" ? "admin" : "mcp-client"), can: (p) => checkPermission(req, p) });
 
       sessions.set(transport.sessionId, { server, transport });
       res.on("close", () => {

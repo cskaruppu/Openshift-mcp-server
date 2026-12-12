@@ -314,7 +314,10 @@ export function planFix(s = {}, { hits = [], docs = [], proven = { here: 0, else
   const conflict = best && sopAction && prepared && sopAction !== prepared && sopAction !== "scale"
     ? `${best.id} says to ${sopAction.replace(/_/g, " ")}${proven.failed >= 2 ? `, which did not hold ${proven.failed} times here` : ""}; the prepared fix (${prepared.replace(/_/g, " ")}) is recommended instead`
     : null;
-  const documented = best ? { ok: true, text: `${best.id} ${sopHits[0].section}${best.updatedAt ? ` (updated ${String(best.updatedAt).slice(0, 10)})` : ""}${best.owner ? `, owner ${best.owner}` : ""}${sopHits.slice(1).map((h) => h.docId).filter((x, i, a) => x !== best.id && a.indexOf(x) === i).slice(0, 2).map((x) => ` · ${x}`).join("")}` }
+  // Cite the fix section when it was retrieved; list other SOPs only when they rank close to the best.
+  const citeSec = (sopHits.find((h) => h.docId === best?.id && /^§3/.test(h.section)) || sopHits[0])?.section;
+  const others = sopHits.filter((h) => h.docId !== best?.id && h.score >= 0.8 * sopHits[0].score).map((h) => h.docId).filter((x, i, a) => a.indexOf(x) === i).slice(0, 2);
+  const documented = best ? { ok: true, text: `${best.id} ${citeSec}${best.updatedAt ? ` (updated ${String(best.updatedAt).slice(0, 10)})` : ""}${best.owner ? `, owner ${best.owner}` : ""}${others.map((x) => ` · ${x}`).join("")}` }
     : { ok: false, text: closest ? `No SOP clearly covers this problem — the closest, ${closest.docId}, is only a weak match, so it is shown for reference and not used` : "No SOP covers this problem yet — the fix comes from the evidence and past fixes" };
   const provenC = { ok: proven.here + proven.elsewhere > 0 && proven.failed < 2, text: proven.here + proven.elsewhere ? `worked ${proven.here}× here${proven.elsewhere ? `, ${proven.elsewhere}× on ${proven.clusters?.join(", ") || "other clusters"}` : ""}${proven.failed ? ` · ${proven.failed} rolled back` : ", never rolled back"}` : "Not used on this cluster before" };
   const checks = [];

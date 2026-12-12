@@ -10,6 +10,7 @@ import { ocpGet, ocpFetch } from "../utils/openshift-client.js";
 import { AGENT_TOOLS as OPS_TWIN_TOOLS } from "../tools/ops-twin-tools.js";
 import { AGENT_TOOLS as ACCESS_TOOLS } from "../tools/access-tools.js";
 import { AGENT_TOOLS as GRAPH_TOOLS } from "../tools/graph-tools.js";
+import { AGENT_TOOLS as SOP_TOOLS } from "../tools/sop-tools.js";
 
 const MAX_ITEMS = 40;
 
@@ -264,6 +265,8 @@ export const TOOLS = [
   ...ACCESS_TOOLS,
   // Fleet knowledge graph (read-only): tools/graph-tools.js.
   ...GRAPH_TOOLS,
+  // SOP library search and documents (read-only): tools/sop-tools.js.
+  ...SOP_TOOLS,
 ];
 
 /**

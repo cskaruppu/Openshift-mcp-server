@@ -68,3 +68,23 @@ learned cases.
 - `POST /api/sop-library/quality/run`
 - `GET /api/sop-library/quality/report.md`
 - `GET|POST /api/sop-library/quality/cases`, `DELETE /api/sop-library/quality/cases/:id` (Admin)
+
+## SOP knowledge over MCP
+
+The same search is available to any MCP client on the endpoint (`/sse`):
+Claude, Copilot, ServiceNow agents, or a customer's own LangGraph / LangChain
+agent (for example through `langchain-mcp-adapters`).
+
+| Tool | Returns | Role |
+|---|---|---|
+| `search_sops` | Ranked sections with match strength and citations; `answer: "no_sop"` when nothing fits | Viewer+ |
+| `get_sop_fix_plan` | The checked plan for an incident: steps citing sections, three checks, confidence, rollback, link to approve in the console | Operator+ |
+| `get_sop_document` | One document, or one section (`section: "3"`) | Viewer+ |
+| `sop_search_quality` | The latest quality test | Viewer+ |
+
+Resources: `sop://{id}`, `sop://{id}/{section}`, `sop://quality/latest`.
+
+All read-only (`readOnlyHint`): nothing is applied through MCP. Roles come from
+the session's sign-in. PCI / restricted incidents return only the private-model
+plan. Every call is written to Audit (source `mcp-sop`) with the documents it
+returned. AI Chat's own agent uses `search_sops` and `get_sop_document` too.
