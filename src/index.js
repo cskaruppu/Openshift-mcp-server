@@ -532,19 +532,36 @@ async function runInvestigation(s) {
   const ORCH = await import("./services/incident-orchestrator.js");
   const kc = sameCluster(s.cluster, "local") ? "local" : s.cluster;
   const rec = INS.recurrence(await ORCH.allSessionsOf(s.cluster), s, { sameCluster });
-  const dep = s.namespace && s.target ? await graphAsk(kc, `/api/graph/depends?ns=${encodeURIComponent(s.namespace)}&name=${encodeURIComponent(s.target)}`).catch((e) => ({ error: e.message })) : null;
+  void kc;
+  // Read in parallel: dependencies (graph, cached), fresh memory use (Prometheus), the SOP plan.
+  const [dep, live, plan0] = await Promise.all([
+    s.namespace && s.target ? dependsCached(s.cluster, s.namespace, s.target).catch((e) => ({ error: e.message })) : null,
+    s.namespace && s.target ? Promise.race([ORCH.sizingCheck({ cluster: s.cluster, namespace: s.namespace, workload: s.target, container: s.remediation?.container || null }).catch((e) => ({ measured: { error: e.message } })), new Promise((r) => setTimeout(() => r({ measured: { error: "timed out" } }), 25_000))]) : null,
+    s.sopPlan ? s.sopPlan : sopPlanFor(s, { ai: false }).catch(() => null),
+  ]);
   const elsewhere = dep?.image ? await imageAcrossFleet(s, dep.image).catch(() => null) : null;
-  const facts = await inCluster(s.cluster, () => IV.gatherFacts(s, { get: ocpGet, depends: async () => dep, elsewhere: async () => elsewhere, recurrence: rec }));
+  const facts = await inCluster(s.cluster, () => IV.gatherFacts(s, { get: ocpGet, depends: async () => (dep?.pending ? null : dep), elsewhere: async () => elsewhere, usage: async () => live, recurrence: rec }));
   if (!facts) throw Object.assign(new Error("The cluster is not reachable"), { status: 502 });
   const inv = IV.investigate(facts);
+  inv.history = rec;
+  const knowledge = IV.knowledgeOf(plan0);
   let conclusion = null, by = "rules";
   try {
-    const r = await engineJSON(s.cluster, { ...engineCtx(s), prompt: IV.conclusionPrompt(s, inv), system: "You are a senior SRE concluding an investigation. Use only the checks given; cite evidence ids already shown. No new facts. Output JSON only.", maxTokens: 350 });
+    const r = await engineJSON(s.cluster, { ...engineCtx(s), prompt: IV.conclusionPrompt(s, inv, knowledge), system: "You are a senior SRE concluding an investigation. Use only the checks and the SOP passages given; cite evidence ids and SOP sections already shown. No new facts. Output JSON only.", maxTokens: 400 });
     const ids = new Set((s.rca?.evidenceItems || []).map((e) => e.id));
-    const bad = (String(r?.conclusion || "").match(/\[([A-Z]\d{1,3})\]/g) || []).some((x) => !ids.has(x.slice(1, -1)));
-    if (r?.conclusion && !bad) { conclusion = r.conclusion; by = r.engine; }
+    const refs = new Set((knowledge?.steps || []).map((x) => x.ref.toLowerCase()));
+    const text = String(r?.conclusion || "");
+    const badEv = (text.match(/\[([A-Z]\d{1,3})\]/g) || []).some((x) => !ids.has(x.slice(1, -1)));
+    const badSop = (text.match(/\[([A-Za-z][\w.-]*-\d[\w.-]* §[\d.]+)\]/g) || []).some((x) => !refs.has(x.slice(1, -1).toLowerCase()));
+    if (text && !badEv && !badSop) { conclusion = text; by = r.engine; }
   } catch { /* plain conclusion below */ }
-  const out = { ...inv, conclusion: conclusion || IV.plainConclusion(s, inv), conclusionBy: by, confidence: s.rca?.confidenceScore ?? null, at: new Date().toISOString(), ms: Date.now() - t0 };
+  const out = { ...inv, history: undefined, conclusion: conclusion || IV.plainConclusion(s, inv), conclusionBy: by,
+    // The fix's confidence (documented · proven · applies · dry run · reversible) when there is a plan; else the root cause's.
+    confidence: knowledge?.confidence ?? s.rca?.confidenceScore ?? null, rootCauseConfidence: s.rca?.confidenceScore ?? null,
+    knowledge, reasoning: IV.reasoningOf(s, inv, knowledge),
+    usage: { measured: facts.usage?.peakMi != null, why: facts.usageWhy || null, nowMi: facts.usageNowMi ?? null },
+    graph: dep?.pending ? "building" : dep?.error ? dep.error : "ok",
+    at: new Date().toISOString(), ms: Date.now() - t0 };
   await ORCH.saveInsights(s.id, { investigation: out });
   return out;
 }
@@ -553,7 +570,12 @@ function investigationMd(s, v) {
   for (const x of v.steps) L.push(`${x.n}. **${x.title}** — ${x.status.replace("_", " ")}: ${x.detail}${x.evidence?.length ? ` [${x.evidence.join(", ")}]` : ""}`);
   L.push("", "## Capacity after the fix", ...v.capacity.map((c) => `- ${c.name}: ${c.text}`), "", "## Options");
   for (const o of v.options) L.push(`- **${o.id} · ${o.title}**${o.recommended ? " (recommended)" : ""}${o.label ? ` — ${o.label}` : ""}: ${o.sub}${o.command ? `\n  \`${o.command}\`` : ""}`);
-  L.push("", "## What would change this conclusion", ...v.changeMind.map((c) => `- ${c}`), "", `## Conclusion${v.confidence != null ? ` (confidence ${v.confidence})` : ""}`, v.conclusion, "", `_Conclusion by ${v.conclusionBy}; checks are queries to the cluster._`);
+  if (v.reasoning?.length) L.push("", "## How the conclusion was reached", ...v.reasoning.map((r, i) => `${i + 1}. **${r.stage}** — ${r.text}${r.refs?.length ? ` [${r.refs.join(", ")}]` : ""}`));
+  if (v.knowledge?.docs?.length) {
+    L.push("", "## Knowledge used");
+    for (const d of v.knowledge.docs) L.push(`- **${d.docId}** ${d.title} (${d.kind}${d.owner ? `, owner ${d.owner}` : ""}) — ${d.sections.join(", ")}${d.why?.length ? ` · ${d.why.join(", ")}` : ""}${d.url ? ` · ${d.url}` : ""}`);
+  }
+  L.push("", "## What would change this conclusion", ...v.changeMind.map((c) => `- ${c}`), "", `## Conclusion${v.confidence != null ? ` (confidence ${v.confidence})` : ""}`, v.conclusion, "", `_Conclusion by ${v.conclusionBy}; checks are queries to the cluster; documents from the SOP library._`);
   return L.join("\n");
 }
 
@@ -756,7 +778,7 @@ async function dependsCached(cluster, ns, name) {
   const run = graphAsk(kc, `/api/graph/depends?ns=${encodeURIComponent(ns)}&name=${encodeURIComponent(name)}`)
     .then((d) => { _dependsCache.set(key, { at: Date.now(), data: d }); return d; })
     .catch((e) => ({ error: e.message }));
-  return Promise.race([run, new Promise((r) => setTimeout(() => r({ pending: true, error: "The knowledge graph is still answering — reopen in a moment" }), 6000))]);
+  return Promise.race([run, new Promise((r) => setTimeout(() => r({ pending: true, error: "Building this cluster's knowledge graph — it refreshes here by itself" }), 6000))]);
 }
 /** An incident for the lists (Needs you, All incidents): without what only the incident page shows. */
 function lightSession(s) {
@@ -2944,6 +2966,13 @@ async function startSSE() {
         scans: async () => Object.values(getScanResults() || {}).flatMap((r) => r?.results || []),
         kev: getKevSet,
       });
+      // Keep this cluster's graph built, so Dependencies / Investigation answer at once
+      // instead of waiting for a full read of the cluster (KNOWLEDGE_GRAPH_WARM_MS, default 2 min).
+      if (KG.enabled() && MCP_MODE !== "control") {
+        const warm = () => KG.warm("local").catch((e) => console.error("[knowledge-graph] warm:", e.message));
+        const w0 = setTimeout(warm, 20_000); if (w0.unref) w0.unref();
+        const w1 = setInterval(warm, Math.max(60_000, Number(process.env.KNOWLEDGE_GRAPH_WARM_MS) || 120_000)); if (w1.unref) w1.unref();
+      }
       if (KG.enabled() && MCP_MODE !== "spoke") {
         KG.stores({ dbQuery: dbEnabled() ? dbQuery : null });
         const neo = KG.storeOf("neo4j");

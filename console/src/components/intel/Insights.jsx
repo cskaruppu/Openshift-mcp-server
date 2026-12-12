@@ -92,6 +92,13 @@ export default function IncidentInsights({ id, cluster, onClose }) {
     const k = (e) => e.key === "Escape" && onClose();
     window.addEventListener("keydown", k); return () => window.removeEventListener("keydown", k);
   }, [id, cluster]);
+  // While this cluster's knowledge graph is still being built, look again every 5 s (up to 2 min).
+  const [depTries, setDepTries] = useState(0);
+  useEffect(() => {
+    if (!d?.depends?.pending || depTries >= 24) return;
+    const t = setTimeout(() => { setDepTries((n) => n + 1); reload(); }, 5000);
+    return () => clearTimeout(t);
+  }, [d?.depends?.pending, depTries]); // eslint-disable-line react-hooks/exhaustive-deps
   const ask = async (question = q) => {
     if (!question.trim()) return;
     setAsking(true); setAns(null);
@@ -333,6 +340,7 @@ function Dependencies({ dep, graph, id, cluster }) {
 
 function DepMap({ dep }) {
   if (!dep) return <p className="gr-muted">Reading the knowledge graph…</p>;
+  if (dep.pending) return <p className="gr-muted ny-loading"><b>Building this cluster's knowledge graph</b> — the first time reads every workload, service and route; this panel fills in by itself.</p>;
   if (dep.error) return <p className="gr-muted">{dep.error}</p>;
   const it = (id, kind, name, sub, level = "n") => ({ id, kind, kindLabel: kind, name, sub, level });
   const callers = [
@@ -481,6 +489,39 @@ export function Investigation({ id, cluster, initial, state }) {
       <div className="iv-h"><b>Investigation</b><span className="gr-muted">{c.checks} checks · {c.problems} problem{c.problems === 1 ? "" : "s"} · {c.ruledOut} ruled out{c.unknown ? ` · ${c.unknown} couldn't check` : ""} · {Math.round((v.ms || 0) / 1000)} s{v.conclusionBy && v.conclusionBy !== "rules" ? ` · ${v.conclusionBy === "private" ? "Private AI Factory" : v.conclusionBy === "azure" ? "Azure OpenAI" : "AI"}` : ""}</span><span className="ny-sp" /><button className="vc-btn ghost sm" disabled={busy} onClick={run}>{busy ? "Checking…" : "Run again"}</button></div>
       <p className="gr-muted" style={{ margin: "2px 0 6px" }}>Worked through like an SRE would: confirm the symptom, look at every layer, rule things out, then compare the fixes.</p>
       <ol className="iv-steps">{v.steps.map((x) => <li key={x.n}><i className={ST[x.status]?.[0] || "n"}>{x.n}</i><b>{x.title}</b><span>{x.detail} {(x.evidence || []).map((e) => <code key={e} className="ny-ev">{e}</code>)}</span><em className={"iv-st " + (ST[x.status]?.[0] || "n")}>{ST[x.status]?.[1] || x.status}</em></li>)}</ol>
+      {(v.reasoning?.length > 0 || v.knowledge) && (
+        <div className="iv-why">
+          <div className="iv-box">
+            <div className="ny-k">How we reached this conclusion</div>
+            <ol className="iv-chain">{(v.reasoning || []).map((r, i) => (
+              <li key={i} className={r.stage === "Therefore" ? "end" : r.stage === "Conflict" ? "warn" : ""}><b>{r.stage}</b><span>{r.text}</span>
+                {r.refs?.length > 0 && <em>{r.refs.map((x) => <code key={x} className="ny-ev">{x}</code>)}</em>}</li>
+            ))}</ol>
+          </div>
+          <div className="iv-box">
+            <div className="ny-k">Knowledge used <span>{v.knowledge?.method ? (v.knowledge.method === "keyword" ? "keyword search" : `search by meaning · ${v.knowledge.method}`) : "SOP library"}</span></div>
+            {v.knowledge?.docs?.length ? (
+              <ul className="iv-docs">{v.knowledge.docs.map((d) => (
+                <li key={d.docId}>
+                  <span className={"iv-kind " + d.kind}>{d.kind === "sop" ? "SOP" : d.kind === "architecture" ? "Architecture" : d.kind === "service" ? "Service card" : d.kind === "cluster" ? "Cluster card" : d.kind}</span>
+                  <div><b>{d.url ? <a href={d.url} target="_blank" rel="noreferrer">{d.docId}</a> : d.docId}</b> {d.title !== d.docId && <span>{d.title}</span>}
+                    <div className="gr-muted">{d.sections.join(" · ")}{d.why?.length ? ` · ${d.why.join(", ")}` : ""}{d.owner ? ` · owner ${d.owner}` : ""}</div>
+                    {d.quotes?.[0] && d.kind === "sop" && <q className="iv-q">{d.quotes[0].text}</q>}
+                  </div>
+                </li>
+              ))}</ul>
+            ) : <p className="gr-muted">No document in the SOP library matched this incident. Add an SOP (AI Intelligence → Automation → Playbooks & rules → SOP library); a draft is created automatically once a fix is verified.</p>}
+            {v.knowledge && (
+              <div className="iv-checks">
+                {[["documented", "Documented"], ["proven", "Proven"], ["applies", "Applies now"]].map(([k, l]) => v.knowledge[k] && <span key={k} className={v.knowledge[k].ok ? "ok" : "no"} title={v.knowledge[k].text}>{v.knowledge[k].ok ? "✓" : "!"} {l}</span>)}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+      {v.usage && !v.usage.measured && (
+        <p className="iv-note">Memory history: {v.usage.why || "Prometheus not reachable"}{v.usage.nowMi != null ? ` · live metrics used instead (${v.usage.nowMi} Mi now)` : ""}. Check it under Automation → Root cause engine, or with GET /api/intelligence/sizing-check.</p>
+      )}
       <div className="ins-grid two" style={{ marginTop: 10 }}>
         <div className="iv-box"><div className="ny-k">Capacity, layer by layer <span>{v.kind === "oom" ? "after the recommended fix" : "now"}</span></div>
           {v.capacity.map((l) => <div key={l.name} className="iv-cap"><span>{l.name}</span><div className="iv-bar">{l.pct != null && <i style={{ width: `${Math.min(100, l.pct)}%`, background: l.pct > 90 ? "#e5484d" : l.pct > 75 ? "#dea02e" : "#2f7fe0" }} />}</div><span className="gr-muted">{l.text}</span></div>)}</div>
@@ -495,7 +536,7 @@ export function Investigation({ id, cluster, initial, state }) {
           {o.command && <code className="ny-cmd">{o.command}</code>}
           {!o.recommended && (o.action === "manual" || (canApprove && o.label !== "won't hold" && o.label !== "won't help")) && <button className="vc-btn ghost sm" disabled={!!acting} onClick={() => act(o)}>{o.action === "manual" ? (o.command ? "Copy command" : "Needs a person") : o.action === "use-memory" ? `Use ${o.limit} and approve` : "Approve this"}</button>}
         </div>))}</div>
-      <div className="iv-concl"><b>Conclusion{v.confidence != null ? ` (confidence ${v.confidence})` : ""}:</b> {v.conclusion}
+      <div className="iv-concl"><b>Conclusion{v.confidence != null ? ` (fix confidence ${v.confidence}${v.rootCauseConfidence != null && v.rootCauseConfidence !== v.confidence ? ` · root cause ${v.rootCauseConfidence}` : ""})` : ""}:</b> {v.conclusion}
         <div className="kg-form" style={{ marginTop: 10 }}>
           {rec && (rec.action === "manual" || canApprove) && <button className="vc-btn primary sm" disabled={!!acting} onClick={() => act(rec)}>{acting === rec.id ? "…" : rec.action === "manual" ? (rec.command ? `Copy: ${rec.title}` : rec.title) : rec.action === "use-memory" ? `Use ${rec.limit} and approve` : `Approve ${rec.id}${/Git/.test(rec.title) ? " (fix + Git PR)" : ""}`}</button>}
           <a className="vc-btn ghost sm" href={clusterUrl(`${base}/investigation.md`, cluster)} download>Download investigation</a>

@@ -109,9 +109,31 @@ export async function gatherFacts(s, deps) {
     f.cluster = { allocMi: w.reduce((a, n) => a + (n.allocMi || 0), 0), reqMi: w.reduce((a, n) => a + n.reqMi, 0), allocM: w.reduce((a, n) => a + (n.allocM || 0), 0), reqM: w.reduce((a, n) => a + n.reqM, 0),
       largestFreeMi: Math.max(0, ...w.map((n) => (n.allocMi || 0) - n.reqMi)) };
   }
+  // Memory use measured now (Prometheus, 7 days), not the value stored when the fix was planned.
+  const live = await safe("usage", () => deps.usage?.());
+  if (live?.measured?.peakMi != null) f.usage = live.measured;
+  else if (live) f.usageWhy = explainProm(live.measured?.error || live.prometheus?.error || "");
+  // Fallback: what the pods use right now (metrics API), when there is no history.
+  if (f.usage?.peakMi == null && s.namespace && f.pods.length) {
+    const pm = await safe("live metrics", () => deps.get(`/apis/metrics.k8s.io/v1beta1/namespaces/${s.namespace}/pods`));
+    const mine = new Set(f.pods.map((p) => p.name));
+    const vals = (pm?.items || []).filter((x) => mine.has(x.metadata?.name)).map((x) => Math.max(0, ...(x.containers || []).filter((c) => !f.container?.name || c.name === f.container.name).map((c) => memMi(c.usage?.memory) || 0)));
+    if (vals.length) f.usageNowMi = Math.max(...vals);
+  }
   f.deps = await safe("dependencies", () => deps.depends?.()) || null;
   f.elsewhere = await safe("image elsewhere", () => deps.elsewhere?.()) || null;
   return f;
+}
+
+/** Why Prometheus could not be used, in words an operator can act on. */
+export function explainProm(msg = "") {
+  const m = String(msg);
+  if (/403|forbidden/i.test(m)) return "Prometheus refused the query (403): the service account needs the cluster-monitoring-view role";
+  if (/401|unauthori/i.test(m)) return "Prometheus rejected the token (401)";
+  if (/ENOTFOUND|EAI_AGAIN|getaddrinfo/i.test(m)) return "the Thanos querier address does not resolve from here";
+  if (/ECONNREFUSED|ETIMEDOUT|timed? ?out|socket/i.test(m)) return "the Thanos querier did not answer";
+  if (/no container_memory/i.test(m)) return "Prometheus has no memory series for this container yet";
+  return m ? m.slice(0, 120) : "Prometheus not reachable";
 }
 
 function parseExit(ev) {
@@ -240,7 +262,7 @@ function oomSteps(f, limitMi) {
     { title: "Is it really an OOM kill?", status: x?.code === 137 || /oom/i.test(x?.reason || "") ? "confirmed" : "unknown",
       detail: x ? `Exit code ${x.code}${x.reason ? `, reason ${x.reason}` : ""}. ${f.ids("E", /Evicted/i).length ? "Also evicted by the node." : "Not a node eviction (no Evicted event)."} ${f.ids("E", /Unhealthy|probe/i).length ? "Probe failures seen too." : "Not a probe kill."}` : "No termination record read.", evidence: [x?.id, ...f.ids("E", /oom/i)].filter(Boolean).slice(0, 2) },
     { title: "Container: limit vs real use", status: u.peakMi != null ? "problem" : "unknown",
-      detail: u.peakMi != null ? `Limit ${gi(lim)}. Peak in 7 days ${gi(u.peakMi)}${u.p95Mi != null ? `, p95 ${gi(u.p95Mi)}` : ""}${growth != null ? `, growth ${growth} Mi/h` : ""} → ${isLeak ? "keeps growing: a leak or unbounded cache" : "spikes, not a leak"}.` : `Limit ${gi(lim)}. No usage history (Prometheus not reachable) — the size of the need is unknown above the limit.`, evidence: [...f.ids("M"), ...f.ids("R")].slice(0, 2) },
+      detail: u.peakMi != null ? `Limit ${gi(lim)}. Peak in 7 days ${gi(u.peakMi)}${u.p95Mi != null ? `, p95 ${gi(u.p95Mi)}` : ""}${growth != null ? `, growth ${growth} Mi/h` : ""} → ${isLeak ? "keeps growing: a leak or unbounded cache" : "spikes, not a leak"}.` : `Limit ${gi(lim)}. No 7-day history: ${f.usageWhy || "Prometheus not reachable"}.${f.usageNowMi != null ? ` Right now the largest pod uses ${gi(f.usageNowMi)}${lim ? ` (${Math.round((f.usageNowMi / lim) * 100)}% of the limit)` : ""}.` : ""} How far above the limit it needs to go is unknown.`, evidence: [...f.ids("M"), ...f.ids("R")].slice(0, 2) },
     stepChanges(f), stepWorkload(f), stepNamespace(f, limitMi), stepNode(f), stepCluster(f, fit?.dReq || 0), stepDeps(f), stepElsewhere(f),
   ];
 }
@@ -410,7 +432,45 @@ export function investigate(f) {
 }
 
 /** Prompt for the conclusion: the checks, not raw data. */
-export function conclusionPrompt(s, inv) {
+/** What the organisation's documents contributed (from the incident's SOP plan). */
+export function knowledgeOf(plan) {
+  if (!plan) return null;
+  const byDoc = new Map();
+  for (const x of plan.sources || []) {
+    const g = byDoc.get(x.docId) || { docId: x.docId, title: x.title, kind: x.kind, url: x.url || null, owner: x.owner || null, updatedAt: x.updatedAt || null, why: x.why || [], sections: [], quotes: [] };
+    g.sections.push(x.section); if (x.quote) g.quotes.push({ section: x.section, heading: x.heading || null, text: x.quote });
+    byDoc.set(x.docId, g);
+  }
+  return {
+    docs: [...byDoc.values()],
+    documented: plan.checks?.documented || null, proven: plan.checks?.proven || null, applies: plan.checks?.applies || null,
+    confidence: plan.confidence?.total ?? null, conflict: plan.conflict || null, summary: plan.summary || null,
+    steps: (plan.steps || []).filter((x) => x.quote).slice(0, 4).map((x) => ({ title: x.title, ref: `${x.quote.docId} ${x.quote.section}`, text: x.quote.text })),
+    method: plan.retrieval?.method || null,
+  };
+}
+
+/** How the conclusion was reached, step by step, each step pointing at what it rests on. */
+export function reasoningOf(s, inv, k) {
+  const st = inv.steps || [];
+  const first = st[0];
+  const probs = st.filter((x) => x.status === "problem");
+  const ruled = st.filter((x) => ["ruled_out", "has_room"].includes(x.status)).map((x) => x.title.replace(/^(Node|Namespace) .*$/, "$1").toLowerCase());
+  const unknown = st.filter((x) => x.status === "unknown").map((x) => x.title.toLowerCase());
+  const rec = (inv.options || []).find((o) => o.recommended);
+  const out = [];
+  out.push({ stage: "Symptom", text: first ? `${first.title.replace(/\?$/, "")}: ${first.detail}` : s.signal || s.title, refs: first?.evidence || [] });
+  out.push({ stage: "What the checks found", text: probs.length ? probs.map((x) => `${x.title}: ${x.detail}`).join(" ") : "No layer is short of capacity or misconfigured.", refs: probs.flatMap((x) => x.evidence || []).slice(0, 4) });
+  if (ruled.length || unknown.length) out.push({ stage: "Ruled out", text: `${ruled.length ? [...new Set(ruled)].join(", ") : "nothing"}${unknown.length ? `; could not check: ${unknown.join(", ")}` : ""}.`, refs: [] });
+  if (k?.steps?.length) out.push({ stage: "What your documents say", text: k.steps.map((x) => `“${x.text}”`).slice(0, 2).join(" "), refs: k.steps.slice(0, 2).map((x) => x.ref) });
+  else out.push({ stage: "What your documents say", text: "No SOP covers this problem — the plan comes from the evidence and past fixes. Add one to the SOP library.", refs: [] });
+  if (k?.proven || inv.history) out.push({ stage: "What happened before", text: [k?.proven?.text, s.occurrences > 1 || inv.history?.count > 1 ? `${inv.history?.count || s.occurrences} occurrences in 90 days` : null].filter(Boolean).join(" · ") || "First time on this cluster.", refs: [] });
+  if (k?.conflict) out.push({ stage: "Conflict", text: k.conflict, refs: [] });
+  out.push({ stage: "Therefore", text: rec ? `${rec.title}${rec.sub ? ` — ${rec.sub}` : ""}.` : "No safe option; a person has to decide.", refs: k?.documented?.ok ? [String(k.documented.text).split(" (")[0]] : [] });
+  return out;
+}
+
+export function conclusionPrompt(s, inv, k = null) {
   const steps = inv.steps.map((x) => `${x.n}. ${x.title} — ${x.status}: ${x.detail}${x.evidence?.length ? ` [${x.evidence.join("] [")}]` : ""}`).join("\n");
   const opts = inv.options.map((o) => `${o.id}: ${o.title}${o.recommended ? " (recommended)" : ""}${o.label ? ` [${o.label}]` : ""} — ${o.sub}`).join("\n");
   return `Incident: ${s.title} (${s.namespace}/${s.target}).
@@ -418,7 +478,9 @@ Checks done, in order (status: confirmed / problem / degraded / ruled_out / has_
 ${steps}
 Options compared:
 ${opts}
-Write the conclusion an experienced SRE would give: 2-3 sentences. Say what is wrong and why (citing the evidence ids already shown in brackets), what was ruled out, and which option to take. Use only the facts above.
+${k?.steps?.length ? `What the organisation's SOPs say (cite as [docId §n]):
+${k.steps.map((x) => `[${x.ref}] ${x.text}`).join("\n")}
+` : ""}Write the conclusion an experienced SRE would give: 2-3 sentences. Say what is wrong and why (citing the evidence ids already shown in brackets${k?.steps?.length ? ", and the SOP section that supports the fix" : ""}), what was ruled out, and which option to take. Use only the facts above.
 JSON: {"conclusion": "..."}`;
 }
 

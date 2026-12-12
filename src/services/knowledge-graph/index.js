@@ -29,9 +29,14 @@ let _deps = {
 };
 export function configureGraph(deps) { _deps = { ..._deps, ...deps }; }
 
-const CACHE_MS = 60_000;
+// A graph is "fresh" for CACHE_MS; after that the last one is still served (up to
+// STALE_MS) while a new one builds in the background, so a question never waits
+// for a full build that has been done before. One build per cluster at a time.
+const CACHE_MS = Number(process.env.KNOWLEDGE_GRAPH_FRESH_MS) || 120_000;
+const STALE_MS = Number(process.env.KNOWLEDGE_GRAPH_STALE_MS) || 30 * 60_000;
 const _cache = new Map(); // cluster → { atMs, graph, sources }
-export function _resetGraph() { _cache.clear(); _fleet.clear(); _stores = null; _fv = { key: null, g: null, copies: null }; _ins = { key: null, value: null }; }
+const _building = new Map(); // cluster → Promise<graph>
+export function _resetGraph() { _building.clear(); _cache.clear(); _fleet.clear(); _stores = null; _fv = { key: null, g: null, copies: null }; _ins = { key: null, value: null }; }
 
 async function list(path) {
   try { return (await _deps.ocp.fetch(path))?.items || []; } catch { return null; }
@@ -41,7 +46,28 @@ async function list(path) {
 export async function clusterGraph(cluster = "local", { fresh = false } = {}) {
   if (!enabled()) throw Object.assign(new Error("The knowledge graph is turned off (KNOWLEDGE_GRAPH=off)"), { status: 503 });
   const hit = _cache.get(cluster);
-  if (!fresh && hit && _deps.now() - hit.atMs < CACHE_MS) return hit.graph;
+  const age = hit ? _deps.now() - hit.atMs : Infinity;
+  if (!fresh && age < CACHE_MS) return hit.graph;
+  if (!fresh && age < STALE_MS) { rebuild(cluster).catch(() => {}); return hit.graph; } // stale-while-revalidate
+  return rebuild(cluster);
+}
+/** Build (or join the build already running). */
+function rebuild(cluster) {
+  let run = _building.get(cluster);
+  if (!run) {
+    run = buildNow(cluster).finally(() => _building.delete(cluster));
+    _building.set(cluster, run);
+  }
+  return run;
+}
+/** Keep a cluster's graph built so questions answer at once (called on a timer). */
+export async function warm(cluster = "local") {
+  if (!enabled() || !_deps.ocp?.fetch) return null;
+  const hit = _cache.get(cluster);
+  if (hit && _deps.now() - hit.atMs < CACHE_MS) return hit.graph;
+  return rebuild(cluster);
+}
+async function buildNow(cluster) {
   if (!_deps.ocp?.fetch) throw Object.assign(new Error("The knowledge graph is not connected to a cluster"), { status: 503 });
   const paths = {
     nodes: "/api/v1/nodes", namespaces: "/api/v1/namespaces", pods: "/api/v1/pods?limit=5000",
