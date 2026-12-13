@@ -18,6 +18,31 @@ async function call(path, { method = "GET", body } = {}) {
 }
 
 /** "wl:shop:cart" and "crashLoop:shop:cart" name the same problem (as on the server). */
+
+/** The ServiceNow ticket: its number, or why there is none and a way to raise it. */
+function TicketChip({ s }) {
+  const [busy, setBusy] = useState(false);
+  const [num, setNum] = useState(null);
+  const n = num || s.incidentNumber;
+  if (n) return <span className="ny-tk ok" title={s.reusedExistingTicket ? "Attached to an open ticket for the same problem" : "ServiceNow incident"}>{n}{s.itilPriority ? ` · ${s.itilPriority}` : ""}</span>;
+  if (s.ticketSkipped && /do not raise/.test(s.ticketSkipped)) return null;
+  const raise = async () => {
+    setBusy(true);
+    try {
+      const r = await fetch(`/api/intelligence/incident-sessions/${s.id}/raise-ticket`, { method: "POST", credentials: "same-origin" });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.error || `Request failed (${r.status})`);
+      setNum(j.incidentNumber); showToast(`ServiceNow ticket ${j.incidentNumber} raised`, "ok");
+    } catch (e) { showToast(e.message, "err"); }
+    setBusy(false);
+  };
+  const why = s.incidentError || (s.state === "triaged" || s.state === "detected" ? "being raised…" : "not raised");
+  return (
+    <span className="ny-tk no" title={why}>No ticket{s.incidentError ? ` — ${s.rateLimited ? "rate limit reached" : /not connected/.test(s.incidentError) ? "ServiceNow not connected" : "ServiceNow error"}` : ""}
+      {!/not connected/.test(s.incidentError || "") && <button className="aio-link" disabled={busy} onClick={raise}>{busy ? "Raising…" : "Raise ticket"}</button>}</span>
+  );
+}
+
 export function problemOf(signature = "") {
   const p = String(signature).split(":");
   if (p.length < 3) return null;
@@ -77,7 +102,8 @@ function Card({ s, cluster, busy, onAct, onInsights }) {
       <header className="ny-h">
         <span className={"kg-tag " + (sev === "SEV-1" ? "r" : sev === "SEV-2" ? "a" : "b")}>{sev}</span>
         <h3>{cleanTitle(s.title)}</h3>
-        <span className="ny-meta">{[s.namespace, s.incidentNumber].filter(Boolean).join(" · ")}</span>
+        <span className="ny-meta">{s.namespace}</span>
+        <TicketChip s={s} />
         <span className="ny-sp" />
         <span className="ny-live"><i />happening now · {since(s.detectedAt)}</span>
       </header>

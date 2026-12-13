@@ -4568,6 +4568,21 @@ async function startSSE() {
         return sendJson(res, 404, { error: "Not found" });
       } catch (e) { return sendJson(res, e.status || 500, { error: e.message }); }
     }
+    // ── Raise the ServiceNow ticket for an incident by hand (when it was not raised automatically) ──
+    {
+      const tm = url.pathname.match(/^\/api\/intelligence\/incident-sessions\/([\w-]+)\/raise-ticket$/);
+      if (tm && req.method === "POST") {
+        if (!checkPermission(req, "write")) return sendJson(res, 403, { error: "Raising a ticket needs the Operator role" });
+        if (enforceRateLimit(req, res, { burst: 3, refillPerSec: 0.05 })) return;
+        const ORCH = await import("./services/incident-orchestrator.js");
+        const s = await ORCH.getIncidentSession(tm[1]);
+        if (!s) return sendJson(res, 404, { error: "Incident not found" });
+        if (s.incidentNumber) return sendJson(res, 200, { incidentNumber: s.incidentNumber, already: true });
+        await ORCH.raiseTicket(s, { manual: true });
+        logAuditTrailEvent({ type: "action_taken", severity: "info", title: `ServiceNow ticket ${s.incidentNumber ? `${s.incidentNumber} raised` : "not raised"} for ${s.title}`, details: { id: s.id, error: s.incidentError || null }, username: req.user?.name || "operator", source: "ai-operations" }).catch(() => {});
+        return sendJson(res, s.incidentNumber ? 200 : 502, s.incidentNumber ? { incidentNumber: s.incidentNumber } : { error: s.incidentError || "ServiceNow did not return a ticket number" });
+      }
+    }
     // ── SOP library (RAG): documents, sources, drafts, and the grounded fix plan per incident ──
     if (url.pathname.startsWith("/api/sop-library") || /^\/api\/intelligence\/incident-sessions\/[\w-]+\/sop-plan$/.test(url.pathname)) {
       try {
@@ -13638,6 +13653,8 @@ spec:
           const toPlan = (await LS({ cluster: "all" })).filter((x) => ["awaiting_approval", "escalated"].includes(x.state) && (!x.sopPlan || x.sopPlan.library !== LIBV || Date.now() - Date.parse(x.sopPlan.at) > 6 * 3600_000)).slice(0, 2);
           for (const x of toPlan) await sopPlanFor(x).catch((e) => console.error(`[sop-plan] ${x.id}: ${e.message}`));
           await sopDraftsFromFixes().catch((e) => console.error("[sop-draft]", e.message));
+          // ServiceNow tickets that were not raised the first time.
+          await (await import("./services/incident-orchestrator.js")).retryTickets().then((r) => { const ok = r.filter((x) => x.incidentNumber); if (ok.length) console.log(`[tickets] raised on retry: ${ok.map((x) => x.incidentNumber).join(", ")}`); }).catch((e) => console.error("[tickets]", e.message));
           // Retrieval quality test: daily, and after the library changes.
           const runsQ = await (await import("./services/sop-library.js")).getEval("runs", []).catch(() => []);
           const lastQ = runsQ?.[runsQ.length - 1];

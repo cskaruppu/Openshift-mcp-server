@@ -843,6 +843,96 @@ async function buildRCA(d) {
   };
 }
 
+/**
+ * Raise (or attach to) the ServiceNow incident for a session. `apply` records the
+ * result: during detection it moves the session to INC_RAISED; later (Raise ticket,
+ * automatic retry) it only updates the ticket fields. Every outcome is recorded —
+ * a number, or the reason there is none (not connected, rate limit, error).
+ */
+export async function raiseTicket(session, { apply = null, manual = false } = {}) {
+  apply = apply || (async (fields) => { Object.assign(session, fields, { updatedAt: nowIso() }); _sessions.set(session.id, session); await persist(session); if (fields.incidentNumber) logAgent(session, "TCS Agentic AI", "ServiceNow", `${fields.reusedExistingTicket ? "attach to existing" : "raise"} ${session.severity} ${fields.incidentNumber}${manual ? " (raised by a person)" : " (retry)"}`, fields.incidentNumber); });
+  const raiseWorthy = manual || ["SEV-1", "SEV-2", "SEV-3"].includes(session.severity);
+  if (!raiseWorthy) { await apply({ ticketSkipped: `${session.severity} incidents do not raise a ticket` }); return session; }
+  if (!isServiceNowEnabled()) { await apply({ incidentError: "ServiceNow is not connected — Settings → Integrations → ServiceNow", ticketSkipped: "not connected", incidentRaisedAt: nowIso() }); return session; }
+  const attempts = (session.ticketAttempts || 0) + 1;
+    {
+      if (!manual && !ticketBudgetAvailable()) {
+        // Storm brake: detected and triaged, but we refuse to flood the ITSM.
+        await apply({
+          incidentError: `Ticket rate limit reached (${maxTicketsPerHour()}/hour). Incident tracked locally; raise manually if needed.`,
+          incidentRaisedAt: nowIso(), rateLimited: true,
+        });
+      } else {
+        // Authoritative duplicate check against ServiceNow itself. If an OPEN
+        // incident already carries this correlation_id we ATTACH to it instead of
+        // raising a second ticket — this holds even when our own session store
+        // was lost (pod restart / DB down), which is when duplicates used to slip
+        // through. The rest of the flow (dry-run, apply, verify, close with RCA)
+        // then runs against that existing ticket.
+        let reused = null;
+        try { reused = await findOpenIncidentByCorrelation(session.signature); } catch { /* ignore */ }
+        if (reused?.sys_id) {
+          await apply({
+            incidentNumber: reused.number || null,
+            incidentSysId: reused.sys_id,
+            snowInstance: currentSnowInstance(),
+            incidentRaisedAt: nowIso(),
+            reusedExistingTicket: true,
+            itilPriority: (ITIL_MATRIX[session.severity] || {}).label || null,
+          });
+          await noteOnTicket(session,
+            `Additional occurrence detected by TCS Agentic AI for the same condition (${session.signature}). ` +
+            `No duplicate incident raised — this ticket remains the single record. Signals: ${(session.signals || [session.signal]).join(", ")}.`);
+        } else {
+        try {
+          const m = ITIL_MATRIX[session.severity] || ITIL_MATRIX["SEV-3"];
+          const inc = await createIncident({
+            shortDescription: `[${session.severity}] ${session.title} — Auto-detected by TCS Agentic AI`,
+            description: renderRCADocument(session),
+            urgency: m.urgency,
+            impact: m.impact,
+            category: "Software",
+            subcategory: session.kind === "node" ? "Infrastructure" : "Application",
+            // Native ServiceNow dedup key — the same condition always maps to
+            // the same correlation_id, so the instance can relate/suppress too.
+            correlationId: session.signature,
+            correlationDisplay: `TCS Agentic AI · ${session.rule}`,
+            cmdbCi: session.target || session.node || "",
+          });
+          const rec = inc?.result || inc;
+          recordTicket();
+          await apply({
+            incidentNumber: rec?.number || null,
+            incidentSysId: rec?.sys_id || null,
+            snowInstance: currentSnowInstance(),
+            incidentRaisedAt: nowIso(),
+            itilPriority: m.label, incidentError: null, ticketSkipped: null, ticketAttempts: attempts,
+          });
+        } catch (e) {
+          // Ticketing failure must not stop remediation planning.
+          await apply({ incidentError: e.message, incidentRaisedAt: nowIso(), ticketAttempts: attempts });
+        }
+        }
+      }
+    }
+
+  return session;
+}
+
+/**
+ * Tickets that did not get raised (ServiceNow error, rate limit, or connected
+ * only later): tried again for open incidents, up to 3 times, 10 minutes apart.
+ */
+export async function retryTickets({ now = Date.now() } = {}) {
+  await hydrate();
+  if (!isServiceNowEnabled()) return [];
+  const open = new Set([S.TRIAGED, S.INC_RAISED, S.FIX_PROPOSED, S.DRY_RUN_PASSED, S.AWAITING_APPROVAL, S.ESCALATED]);
+  const due = [..._sessions.values()].filter((x) => open.has(x.state) && !x.incidentNumber && !x.archived && ["SEV-1", "SEV-2", "SEV-3"].includes(x.severity)
+    && (x.ticketAttempts || 0) < 3 && now - Date.parse(x.incidentRaisedAt || x.detectedAt || 0) > 10 * 60_000).slice(0, 3);
+  for (const x of due) await raiseTicket(x).catch(() => {});
+  return due.map((x) => ({ id: x.id, incidentNumber: x.incidentNumber || null, error: x.incidentError || null }));
+}
+
 /** Wrap prose to a width so the document stays readable in ServiceNow. */
 function wrap(text, width = 92) {
   const words = String(text || "").split(/\s+/).filter(Boolean);
@@ -1248,67 +1338,8 @@ export async function promoteDetection(detection, { cluster = "local", actor = "
     await transition(session, S.TRIAGED, { rca });
 
     // 2. Raise the ServiceNow incident with proper ITIL classification.
-    const raiseWorthy = ["SEV-1", "SEV-2", "SEV-3"].includes(session.severity);
-    if (raiseWorthy && isServiceNowEnabled()) {
-      if (!ticketBudgetAvailable()) {
-        // Storm brake: detected and triaged, but we refuse to flood the ITSM.
-        await transition(session, S.INC_RAISED, {
-          incidentError: `Ticket rate limit reached (${maxTicketsPerHour()}/hour). Incident tracked locally; raise manually if needed.`,
-          incidentRaisedAt: nowIso(), rateLimited: true,
-        });
-      } else {
-        // Authoritative duplicate check against ServiceNow itself. If an OPEN
-        // incident already carries this correlation_id we ATTACH to it instead of
-        // raising a second ticket — this holds even when our own session store
-        // was lost (pod restart / DB down), which is when duplicates used to slip
-        // through. The rest of the flow (dry-run, apply, verify, close with RCA)
-        // then runs against that existing ticket.
-        let reused = null;
-        try { reused = await findOpenIncidentByCorrelation(session.signature); } catch { /* ignore */ }
-        if (reused?.sys_id) {
-          await transition(session, S.INC_RAISED, {
-            incidentNumber: reused.number || null,
-            incidentSysId: reused.sys_id,
-            snowInstance: currentSnowInstance(),
-            incidentRaisedAt: nowIso(),
-            reusedExistingTicket: true,
-            itilPriority: (ITIL_MATRIX[session.severity] || {}).label || null,
-          });
-          await noteOnTicket(session,
-            `Additional occurrence detected by TCS Agentic AI for the same condition (${session.signature}). ` +
-            `No duplicate incident raised — this ticket remains the single record. Signals: ${(session.signals || [session.signal]).join(", ")}.`);
-        } else {
-        try {
-          const m = ITIL_MATRIX[session.severity] || ITIL_MATRIX["SEV-3"];
-          const inc = await createIncident({
-            shortDescription: `[${session.severity}] ${session.title} — Auto-detected by TCS Agentic AI`,
-            description: renderRCADocument(session),
-            urgency: m.urgency,
-            impact: m.impact,
-            category: "Software",
-            subcategory: session.kind === "node" ? "Infrastructure" : "Application",
-            // Native ServiceNow dedup key — the same condition always maps to
-            // the same correlation_id, so the instance can relate/suppress too.
-            correlationId: session.signature,
-            correlationDisplay: `TCS Agentic AI · ${session.rule}`,
-            cmdbCi: session.target || session.node || "",
-          });
-          const rec = inc?.result || inc;
-          recordTicket();
-          await transition(session, S.INC_RAISED, {
-            incidentNumber: rec?.number || null,
-            incidentSysId: rec?.sys_id || null,
-            snowInstance: currentSnowInstance(),
-            incidentRaisedAt: nowIso(),
-            itilPriority: m.label,
-          });
-        } catch (e) {
-          // Ticketing failure must not stop remediation planning.
-          await transition(session, S.INC_RAISED, { incidentError: e.message, incidentRaisedAt: nowIso() });
-        }
-        }
-      }
-    }
+    // A skipped ticket (low severity, ServiceNow not connected) records why without the INC_RAISED step.
+    await raiseTicket(session, { apply: (fields) => (fields.ticketSkipped ? (Object.assign(session, fields), persist(session)) : transition(session, S.INC_RAISED, fields)) });
 
     // 3. Plan a remediation. No safe action → escalate with RCA + ticket intact.
     const plan = await planRemediation(detection);

@@ -11627,3 +11627,9 @@ select.ist-chip { padding-right: 8px; }
 .sop-dg-box img { max-width: 100%; max-height: 78vh; object-fit: contain; background: #fff; border-radius: 8px; }
 .sop-dg-box figcaption { display: flex; gap: 8px; align-items: center; font-size: .82rem; }
 .sop-dg-box figcaption .vc-btn { margin-left: auto; }
+
+/* Needs you → ServiceNow ticket chip (additive) */
+.ny-tk { display: inline-flex; align-items: center; gap: 6px; font-size: .74rem; font-weight: 600; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--vc-line); margin-left: 6px; }
+.ny-tk.ok { color: #16884a; border-color: #16884a55; background: #16884a12; }
+.ny-tk.no { color: #b7791f; border-color: #b7791f55; background: #b7791f12; }
+.ny-tk .aio-link { font-size: .74rem; }
