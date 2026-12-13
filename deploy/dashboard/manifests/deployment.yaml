@@ -47,6 +47,8 @@ spec:
           ports:
             - containerPort: 3000
               name: http
+            - containerPort: 8443
+              name: precheck
           envFrom:
             - configMapRef:
                 name: agentic-ai-server-config
@@ -127,6 +129,10 @@ spec:
             - name: service-ca
               mountPath: /etc/service-ca
               readOnly: true
+            # Pre-deployment checks admission webhook (only when precheck-webhook.yaml is applied).
+            - name: precheck-tls
+              mountPath: /etc/precheck-tls
+              readOnly: true
           readinessProbe:
             httpGet:
               path: /readyz
@@ -153,4 +159,8 @@ spec:
         - name: service-ca
           configMap:
             name: openshift-service-ca.crt
+            optional: true
+        - name: precheck-tls
+          secret:
+            secretName: agentic-ai-precheck-tls
             optional: true

@@ -44,6 +44,7 @@ export const OPS_SUBS = {
       { key: "policy", label: "Policy", tab: "autoremediation" },
       { key: "detection", label: "Detection & tickets", tab: "autodetect", sub: "policy" },
       { key: "learning", label: "Learning loop", tab: "learning" },
+      { key: "precheck", label: "Pre-deployment checks", tab: "precheck" },
     ] },
     { key: "rcaengine", label: "Root cause engine", tab: "rcaengine" },
     { key: "rules", label: "Playbooks & rules", inner: [

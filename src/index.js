@@ -977,6 +977,93 @@ async function learningObserve(cluster) {
   }
 }
 
+/* ───────────── Pre-deployment checks ───────────── */
+
+async function precheckSettings() {
+  const PC = await import("./services/precheck.js");
+  const { kvStore } = await import("./utils/kv-store.js");
+  const v = (await kvStore.get("precheck_settings").catch(() => null)) || {};
+  return { ...PC.DEFAULT_SETTINGS, ...v, checks: { ...PC.DEFAULT_SETTINGS.checks, ...(v.checks || {}) } };
+}
+const _peakCache = new Map();
+/** 7-day peak memory of a workload's container (Mi), short timeout, cached 10 min. */
+async function precheckPeakMi(cluster, ns, workload, container) {
+  const key = `${clusterKeyOf(cluster)}|${ns}|${workload}|${container || ""}`;
+  const hit = _peakCache.get(key);
+  if (hit && Date.now() - hit.at < 600_000) return hit.v;
+  const v = await inCluster(cluster, async () => {
+    const PR = await import("./services/prometheus.js");
+    const sel = `namespace="${ns}",pod=~"${workload}-.*"${container ? `,container="${container}"` : ',container!="",container!="POD"'}`;
+    const r = await withTimeout(PR.promQuery(`max(max_over_time(container_memory_working_set_bytes{${sel}}[7d]))`), 3000).catch(() => null);
+    const b = Number(r?.[0]?.value?.[1]);
+    return Number.isFinite(b) && b > 0 ? Math.round(b / 1048576) : null;
+  }).catch(() => null);
+  _peakCache.set(key, { at: Date.now(), v });
+  return v;
+}
+function withTimeout(p, ms) { return Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error("timeout")), ms))]); }
+let _dockerConfig;
+async function precheckDockerConfig() {
+  if (_dockerConfig !== undefined) return _dockerConfig;
+  try { const { readFile } = await import("node:fs/promises"); _dockerConfig = process.env.PRECHECK_PULL_SECRET ? JSON.parse(await readFile(process.env.PRECHECK_PULL_SECRET, "utf8")) : null; } catch { _dockerConfig = null; }
+  return _dockerConfig;
+}
+/**
+ * Check a deployment change. newDep: the deployment as it would be (from admission, or the live one with
+ * the change applied); oldDep: as it is now. Saves the run. → run record.
+ */
+async function runPrecheck(cluster, { newDep, oldDep = null, source = "ui", by = "operator", settings = null }) {
+  const PC = await import("./services/precheck.js");
+  const st = settings || await precheckSettings();
+  const ns = newDep?.metadata?.namespace, name = newDep?.metadata?.name;
+  const nc = newDep?.spec?.template?.spec?.containers?.[0] || {}, oc = oldDep?.spec?.template?.spec?.containers?.[0] || {};
+  const image = nc.image || null, prevImage = oc.image || null;
+  const imageChanged = !oldDep || image !== prevImage;
+  const memLimit = nc.resources?.limits?.memory ?? null, prevMem = oc.resources?.limits?.memory ?? null;
+  const memoryChanged = !oldDep || memLimit !== prevMem;
+  const nsObj = await inCluster(cluster, () => ocpGet(`/api/v1/namespaces/${encodeURIComponent(ns)}`)).catch(() => null);
+  const tier = Number(nsObj?.metadata?.labels?.["tcs.com/tier"]) || null;
+  const [imageResult, peakMi] = await Promise.all([
+    imageChanged && image && st.checks.image !== false ? PC.imageExists(image, { dockerConfig: await precheckDockerConfig(), namespace: ns,
+      istag: (n, i, t) => inCluster(cluster, () => ocpGet(`/apis/image.openshift.io/v1/namespaces/${encodeURIComponent(n)}/imagestreamtags/${encodeURIComponent(`${i}:${t}`)}`)).then(() => true).catch((e) => (/404|not found/i.test(e.message) ? false : Promise.reject(e))) })
+      : Promise.resolve(image && !imageChanged ? { status: "pass", detail: "image unchanged" } : null),
+    memoryChanged && st.checks.memory !== false ? precheckPeakMi(cluster, ns, name, nc.name) : Promise.resolve(null),
+  ]);
+  const result = PC.evaluate({ image, imageResult, previousImage: prevImage && prevImage !== image ? prevImage : null,
+    podSpec: newDep?.spec?.template?.spec || null, replicas: newDep?.spec?.replicas ?? null, tier,
+    memoryLimit: memoryChanged ? memLimit : undefined, peakMi }, st);
+  const rec = { id: `PC${Date.now().toString(36)}${Math.random().toString(36).slice(2, 5)}`, at: new Date().toISOString(), source, by, cluster: clusterKeyOf(cluster),
+    namespace: ns, workload: name, container: nc.name || null, change: { image, prevImage, imageChanged, memLimit, prevMem, memoryChanged, replicas: newDep?.spec?.replicas ?? null }, ...result, override: null };
+  const { kvStore } = await import("./utils/kv-store.js");
+  const all = (await kvStore.get("precheck_runs").catch(() => null)) || [];
+  await kvStore.set("precheck_runs", [rec, ...all].slice(0, 200));
+  if (result.verdict !== "allow" && result.fails.length) logAuditTrailEvent({ type: "action_taken", severity: result.verdict === "hold" ? "warning" : "info", title: `Pre-deployment check ${result.verdict === "hold" ? "held" : "warned"} ${ns}/${name}: ${result.fails.join(", ")}`, details: { id: rec.id, source, checks: result.checks.filter((c) => c.status === "fail").map((c) => c.detail) }, username: by, source: "precheck" }).catch(() => {});
+  return rec;
+}
+/** Kubernetes admission (ValidatingWebhook): AdmissionReview in → AdmissionReview out. Never blocks when a check cannot run. */
+async function precheckAdmission(review) {
+  const PC = await import("./services/precheck.js");
+  const rq = review?.request || {};
+  const reply = (allowed, extra = {}) => ({ apiVersion: "admission.k8s.io/v1", kind: "AdmissionReview", response: { uid: rq.uid, allowed, ...extra } });
+  try {
+    if (rq.kind?.kind !== "Deployment" || !["CREATE", "UPDATE"].includes(rq.operation)) return reply(true);
+    const st = await precheckSettings();
+    const ns = rq.namespace || rq.object?.metadata?.namespace;
+    if (st.mode === "off" || (st.namespaces?.length && !st.namespaces.includes(ns))) return reply(true);
+    const n = rq.object, o = rq.oldObject || null;
+    // Only changes that matter: the pod template (image, resources, probes) or a new deployment.
+    if (o && JSON.stringify(n?.spec?.template?.spec) === JSON.stringify(o?.spec?.template?.spec)) return reply(true);
+    const rec = await runPrecheck("local", { newDep: { ...n, metadata: { ...n.metadata, namespace: ns } }, oldDep: o, source: "admission", by: rq.userInfo?.username || "unknown" });
+    const msgs = PC.messages(rec, { workload: `${ns}/${n?.metadata?.name}` });
+    const link = `${(process.env.PUBLIC_BASE_URL || process.env.CONSOLE_URL || "").replace(/\/$/, "")}/?intel=changerisk&precheck=${rec.id}`;
+    if (rec.verdict === "hold") return reply(false, { status: { code: 403, message: `${msgs.join(" ")} Details: ${link}`.slice(0, 1000) } });
+    return reply(true, msgs.length ? { warnings: msgs } : {});
+  } catch (e) {
+    console.error("[precheck] admission:", e.message);
+    return reply(true, { warnings: [`TCS Agentic AI pre-check could not run (${e.message}); change allowed`.slice(0, 200)] });
+  }
+}
+
 /** Change risk: assess a rollout, record decisions, and the deploy gate. */
 async function assessChange(cluster, { namespace, workload, image }, by) {
   const CR = await import("./services/change-risk.js");
@@ -1005,7 +1092,18 @@ async function assessChange(cluster, { namespace, workload, image }, by) {
   const facts = { replicas: live.d?.spec?.replicas ?? null, memoryLimit: c0.resources?.limits?.memory || null, readinessProbe: live.d ? !!c0.readinessProbe : null, pdb, tier: Number(live.nsLabels?.["tcs.com/tier"]) || null, openIncident: open ? (open.incidentNumber || open.id) : null, sloBurn: burn,
     history: CR.changeHistory(sessions, rollouts, { workload, namespace }) };
   const sc = CR.scoreChange(change, facts);
-  const rec = { id: `CR${Date.now().toString(36)}`, by, ...change, facts: { ...facts, history: undefined }, history: facts.history, found: !!live.d, ...sc, humanDecision: null };
+  // Pre-deployment checks on the change as it would be: the image exists, probes, replicas.
+  let precheck = null;
+  if (live.d) {
+    try {
+      const newDep = JSON.parse(JSON.stringify(live.d));
+      if (image) newDep.spec.template.spec.containers[0].image = image;
+      precheck = await runPrecheck(cluster, { newDep, oldDep: live.d, source: by === "gate" ? "pipeline" : "ui", by });
+      for (const c of precheck.checks.filter((x) => x.status === "fail")) sc.reasons.unshift({ points: 40, text: `Pre-check: ${c.detail}`, tone: "bad" });
+      if (precheck.fails.length) { sc.score = Math.max(sc.score, 90); sc.level = "high"; if (precheck.verdict === "hold") sc.decision = "hold"; sc.recommendation = `${precheck.todo.join("; ")}.`; }
+    } catch (e) { console.error("[precheck] change risk:", e.message); }
+  }
+  const rec = { id: `CR${Date.now().toString(36)}`, by, ...change, facts: { ...facts, history: undefined }, history: facts.history, found: !!live.d, ...sc, precheck, humanDecision: null };
   const { kvStore } = await import("./utils/kv-store.js");
   const all = (await kvStore.get("change_risk").catch(() => null)) || {};
   const k = clusterKeyOf(cluster);
@@ -1030,6 +1128,7 @@ async function changeRiskRoute(req, res, url, cluster, who) {
     const rec = await assessChange(cluster, { namespace: q("namespace"), workload: q("workload"), image: q("image") || null }, "gate");
     return sendJson(res, rec.decision === "hold" ? 409 : 200, { allow: rec.decision !== "hold", score: rec.score, level: rec.level, reasons: rec.reasons.map((r) => r.text), recommendation: rec.recommendation, id: rec.id, review: `${process.env.CONSOLE_URL || ""}/#intelligence` });
   }
+  if (url.pathname.startsWith("/api/intelligence/change-risk/precheck")) return precheckRoute(req, res, url, cluster, who);
   if (!checkPermission(req, "write")) return sendJson(res, 403, { error: "Operators only" });
   const b = await readJsonBody(req).catch(() => ({}));
   if (req.method === "POST" && url.pathname === "/api/intelligence/change-risk") return sendJson(res, 200, await assessChange(cluster, b, who));
@@ -1044,6 +1143,71 @@ async function changeRiskRoute(req, res, url, cluster, who) {
     return sendJson(res, 200, rec);
   }
   return sendJson(res, 404, { error: "Unknown change-risk action" });
+}
+
+/** Pre-deployment checks: runs, settings (Enforce needs a second admin), override, apply the safe value, undo. */
+async function precheckRoute(req, res, url, cluster, who) {
+  const PC = await import("./services/precheck.js");
+  const { kvStore } = await import("./utils/kv-store.js");
+  const runs = (await kvStore.get("precheck_runs").catch(() => null)) || [];
+  const base = "/api/intelligence/change-risk/precheck";
+  if (req.method === "GET" && url.pathname === base) return sendJson(res, 200, { runs: runs.filter((r) => r.cluster === clusterKeyOf(cluster)).slice(0, 50), settings: await precheckSettings(), checks: PC.CHECKS, canManage: checkPermission(req, "manage") });
+  if (url.pathname === `${base}/settings` && req.method === "PUT") {
+    if (!checkPermission(req, "manage")) return sendJson(res, 403, { error: "Settings need the Admin role" });
+    const b = await readJsonBody(req).catch(() => ({}));
+    const cur = await precheckSettings();
+    const next = { ...cur, namespaces: Array.isArray(b.namespaces) ? b.namespaces.map(String).filter(Boolean).slice(0, 100) : cur.namespaces, checks: { ...cur.checks, ...(b.checks || {}) } };
+    const mode = ["off", "warn", "enforce"].includes(b.mode) ? b.mode : cur.mode;
+    // Turning on Enforce (or changing the mode at all) is proposed and needs a second admin, unless sign-in is off.
+    if (mode !== cur.mode) { if (getAuthMode() === "none") next.mode = mode; else next.pending = { mode, by: who, at: new Date().toISOString() }; }
+    await kvStore.set("precheck_settings", next);
+    logAuditTrailEvent({ type: "action_taken", severity: "info", title: next.pending && next.pending.by === who ? `Pre-deployment checks: mode ${mode} proposed` : "Pre-deployment checks settings changed", details: { mode: next.mode, pending: next.pending, checks: next.checks, namespaces: next.namespaces }, username: who, source: "precheck" }).catch(() => {});
+    return sendJson(res, 200, next);
+  }
+  if (url.pathname === `${base}/settings/approve` && req.method === "POST") {
+    if (!checkPermission(req, "manage")) return sendJson(res, 403, { error: "Approving needs the Admin role" });
+    const cur = await precheckSettings();
+    if (!cur.pending) return sendJson(res, 400, { error: "Nothing waiting for approval" });
+    const b = await readJsonBody(req).catch(() => ({}));
+    if (b.reject) { await kvStore.set("precheck_settings", { ...cur, pending: null }); return sendJson(res, 200, { ...cur, pending: null }); }
+    if (cur.pending.by === who) return sendJson(res, 403, { error: "A second admin must approve the mode change" });
+    const next = { ...cur, mode: cur.pending.mode, pending: null };
+    await kvStore.set("precheck_settings", next);
+    logAuditTrailEvent({ type: "action_taken", severity: "warning", title: `Pre-deployment checks: mode ${next.mode} approved (proposed by ${cur.pending.by})`, details: {}, username: who, source: "precheck" }).catch(() => {});
+    return sendJson(res, 200, next);
+  }
+  const m = url.pathname.match(new RegExp(`^${base}/(PC[a-z0-9]+)/(override|apply-safe|undo)$`));
+  if (!m || req.method !== "POST") return sendJson(res, 404, { error: "Unknown pre-check action" });
+  const rec = runs.find((r) => r.id === m[1]);
+  if (!rec) return sendJson(res, 404, { error: "Pre-check not found" });
+  const b = await readJsonBody(req).catch(() => ({}));
+  const save = async () => kvStore.set("precheck_runs", runs);
+  if (m[2] === "override") {
+    if (!checkPermission(req, "manage")) return sendJson(res, 403, { error: "Override needs the Admin role" });
+    const reason = String(b.reason || "").trim().slice(0, 300);
+    if (reason.length < 5) return sendJson(res, 400, { error: "Give a reason for the override" });
+    rec.override = { by: who, at: new Date().toISOString(), reason };
+    await save();
+    logAuditTrailEvent({ type: "action_taken", severity: "warning", title: `Pre-deployment check overridden for ${rec.namespace}/${rec.workload}`, details: { id: rec.id, reason, fails: rec.fails }, username: who, source: "precheck" }).catch(() => {});
+    return sendJson(res, 200, rec);
+  }
+  if (!checkPermission(req, "write")) return sendJson(res, 403, { error: "Operators only" });
+  // Apply the safe memory value, or undo the change (previous image / limit): a patch, dry-run first.
+  const patch = m[2] === "apply-safe"
+    ? (rec.safeMemory && rec.container ? { spec: { template: { spec: { containers: [{ name: rec.container, resources: { limits: { memory: rec.safeMemory } } }] } } } } : null)
+    : (rec.container && (rec.change.prevImage || rec.change.prevMem) ? { spec: { template: { spec: { containers: [{ name: rec.container, ...(rec.change.imageChanged && rec.change.prevImage ? { image: rec.change.prevImage } : {}), ...(rec.change.memoryChanged && rec.change.prevMem ? { resources: { limits: { memory: rec.change.prevMem } } } : {}) }] } } } } : null);
+  if (!patch) return sendJson(res, 400, { error: m[2] === "apply-safe" ? "No safe memory value for this check" : "Nothing to undo: the previous value is not known" });
+  const path = `/apis/apps/v1/namespaces/${encodeURIComponent(rec.namespace)}/deployments/${encodeURIComponent(rec.workload)}`;
+  try {
+    await inCluster(rec.cluster, async () => {
+      await ocpFetch(`${path}?dryRun=All`, { method: "PATCH", headers: { "Content-Type": "application/strategic-merge-patch+json" }, body: JSON.stringify(patch) });
+      await ocpFetch(path, { method: "PATCH", headers: { "Content-Type": "application/strategic-merge-patch+json" }, body: JSON.stringify(patch) });
+    });
+  } catch (e) { return sendJson(res, 502, { error: `The change was not applied: ${e.message}` }); }
+  rec.action = { kind: m[2], by: who, at: new Date().toISOString(), patch };
+  await save();
+  logAuditTrailEvent({ type: "action_taken", severity: "info", title: `${m[2] === "apply-safe" ? `Safe memory ${rec.safeMemory} applied` : "Change undone"} on ${rec.namespace}/${rec.workload} (pre-deployment check)`, details: { id: rec.id, patch }, username: who, source: "precheck" }).catch(() => {});
+  return sendJson(res, 200, rec);
 }
 
 /** Hourly: Problem records after N occurrences; Monday morning: the weekly report to Teams / Slack / webhook. */
@@ -13607,6 +13771,30 @@ spec:
   }).catch(() => {});
 
   _httpServer = httpServer;
+  // Pre-deployment checks as an OpenShift admission webhook: HTTPS on 8443 with the
+  // service-serving certificate (deploy/dashboard/manifests/precheck-webhook.yaml).
+  // Only POST /admission/precheck is served here; it decides, it never changes anything.
+  (async () => {
+    const dir = process.env.PRECHECK_TLS_DIR || "/etc/precheck-tls";
+    try {
+      const fs = await import("node:fs");
+      if (!fs.existsSync(`${dir}/tls.crt`) || !fs.existsSync(`${dir}/tls.key`)) return;
+      const https = await import("node:https");
+      const srv = https.createServer({ cert: fs.readFileSync(`${dir}/tls.crt`), key: fs.readFileSync(`${dir}/tls.key`) }, async (req, res) => {
+        if (req.method !== "POST" || !req.url.startsWith("/admission/precheck")) { res.writeHead(404); return res.end(); }
+        let body = "", size = 0;
+        req.on("data", (c) => { size += c.length; if (size < 3 * 1024 * 1024) body += c; });
+        req.on("end", async () => {
+          let review = null;
+          try { review = JSON.parse(body); } catch { res.writeHead(400); return res.end(); }
+          const out = await precheckAdmission(review);
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify(out));
+        });
+      });
+      srv.listen(Number(process.env.PRECHECK_TLS_PORT) || 8443, "0.0.0.0", () => console.error(`  Pre-deployment checks: admission webhook on https :${Number(process.env.PRECHECK_TLS_PORT) || 8443}`));
+    } catch (e) { console.error("[precheck] admission listener:", e.message); }
+  })();
   httpServer.listen(PORT, "0.0.0.0", () => {
     console.error(`TCS Agentic AI — MCP Gateway · Control Plane`);
     console.error(`  Server running on http://0.0.0.0:${PORT}`);

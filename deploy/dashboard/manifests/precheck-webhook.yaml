@@ -1,0 +1,75 @@
+# Pre-deployment checks as an OpenShift admission webhook (optional).
+# Applied by deploy.sh when DEPLOY_PRECHECK=true.
+#
+# - Only namespaces labelled tcs.com/precheck=true are checked:
+#     oc label namespace online-boutique tcs.com/precheck=true
+# - failurePolicy Ignore: if the hub is down, changes are never blocked.
+# - Warn or enforce is chosen in the console (Automation → Auto-remediation →
+#   Pre-deployment checks); warn mode never blocks.
+# - The serving certificate comes from the OpenShift service-ca operator, and the
+#   CA bundle is injected into the webhook configuration by the same operator.
+apiVersion: v1
+kind: Service
+metadata:
+  name: agentic-ai-precheck
+  namespace: openshift-mcp
+  labels:
+    app.kubernetes.io/part-of: tcs-agentic-ai
+  annotations:
+    service.beta.openshift.io/serving-cert-secret-name: agentic-ai-precheck-tls
+spec:
+  selector:
+    app.kubernetes.io/name: agentic-ai-server
+  ports:
+    - name: https
+      port: 443
+      targetPort: 8443
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata:
+  name: tcs-agentic-ai-precheck
+  labels:
+    app.kubernetes.io/part-of: tcs-agentic-ai
+  annotations:
+    service.beta.openshift.io/inject-cabundle: "true"
+webhooks:
+  - name: precheck.tcs-agentic-ai.io
+    admissionReviewVersions: ["v1"]
+    sideEffects: None
+    failurePolicy: Ignore
+    timeoutSeconds: 8
+    clientConfig:
+      service:
+        name: agentic-ai-precheck
+        namespace: openshift-mcp
+        path: /admission/precheck
+        port: 443
+    namespaceSelector:
+      matchLabels:
+        tcs.com/precheck: "true"
+    rules:
+      - apiGroups: ["apps"]
+        apiVersions: ["v1"]
+        resources: ["deployments"]
+        operations: ["CREATE", "UPDATE"]
+---
+# The Kubernetes API server calls the webhook from the host network: allow it on
+# port 8443 only (that port serves nothing but /admission/precheck).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: agentic-ai-precheck-ingress
+  namespace: openshift-mcp
+  labels:
+    app.kubernetes.io/part-of: tcs-agentic-ai
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: agentic-ai-server
+  policyTypes:
+    - Ingress
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: 8443

@@ -39,6 +39,7 @@
 #   DASHBOARD_IMAGE - Override dashboard image
 #   NEO4J_IMAGE     - Override the Neo4j image (default quay.io/karuppucs/mcp-neo4j:5.26)
 #   DEPLOY_NEO4J    - false to skip Neo4j (default true)
+#   DEPLOY_PRECHECK - true to install the pre-deployment checks admission webhook (default false)
 #   NEO4J_GDS       - false to build Neo4j without Graph Data Science (default true)
 #   NEO4J_GDS_VERSION - Graph Data Science version for Neo4j 5.26 (default 2.13.4)
 #   NEO4J_REBUILD   - true to rebuild + push the Neo4j image even when unchanged
@@ -424,6 +425,13 @@ if [ "${DEPLOY_NEO4J:-true}" = "true" ]; then
   # The plugin is baked into the image; no download when the pod starts.
   $CLI -n "$NS" set env deploy/agentic-ai-neo4j NEO4J_PLUGINS- NEO4J_server_directories_plugins- >/dev/null 2>&1 || true
   echo "  ✓ Neo4j applied for the knowledge graph: $NEO4J_IMAGE"
+fi
+
+# Pre-deployment checks webhook (optional): checks deployments in namespaces labelled
+# tcs.com/precheck=true; warn or enforce is set in the console; never blocks if the hub is down.
+if [ "${DEPLOY_PRECHECK:-false}" = "true" ]; then
+  $CLI apply -f "$K8S_DIR/precheck-webhook.yaml" 2>&1 | grep -v "is invalid" || true
+  echo "  ✓ Pre-deployment checks webhook applied (label a namespace: oc label ns <name> tcs.com/precheck=true)"
 fi
 
 # 7. Control Plane deployment (MCP_MODE=control — global routes, persistence,

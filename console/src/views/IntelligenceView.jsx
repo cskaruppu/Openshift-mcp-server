@@ -16,7 +16,7 @@ import { FreshStartDialog, FreshBanner, ArchiveList } from "../components/intel/
 import { mergeProblems } from "../utils/alertDedupe";
 import NeedsYou, { RcaEngineSettings, problemOf as needsProblemOf } from "../components/intel/NeedsYou";
 import IncidentInsights, { RcaButtons, RecurringProblems } from "../components/intel/Insights";
-import { ChangeRisk, ServiceLevels, LearningLoop, AgentNetwork } from "../components/intel/Autonomy";
+import { ChangeRisk, ServiceLevels, LearningLoop, AgentNetwork, PrecheckSettings } from "../components/intel/Autonomy";
 import { AllIncidents } from "../components/intel/IncidentStatus";
 import SopLibrary from "../components/intel/SopLibrary";
 
@@ -292,6 +292,7 @@ export function IntelligenceView() {
     if (where === "prevent") goOps("prevent", "comingup");
     else if (where === "incident" && q.get("session")) { goOps("incidents", "all"); setInsightsId(q.get("session")); }
     else if (where === "needs") goOps("needs");
+    else if (where === "changerisk") goOps("prevent", "changerisk");
     ["intel", "session", "view"].forEach((k) => q.delete(k));
     try { window.history.replaceState(null, "", `${window.location.pathname}${q.toString() ? `?${q}` : ""}${window.location.hash}`); } catch { /* ignore */ }
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
@@ -2048,6 +2049,7 @@ export function IntelligenceView() {
       {activeTab === "rcaengine" && <RcaEngineSettings cluster={cluster} />}
       {activeTab === "recurring" && <RecurringProblems cluster={cluster} onOpen={setInsightsId} />}
       {activeTab === "changerisk" && <ChangeRisk cluster={cluster} />}
+      {activeTab === "precheck" && <PrecheckSettings cluster={cluster} />}
       {activeTab === "slo" && <ServiceLevels cluster={cluster} />}
       {activeTab === "learning" && <LearningLoop cluster={cluster} />}
       {activeTab === "agents" && <AgentNetwork cluster={cluster} />}

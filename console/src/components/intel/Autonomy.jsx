@@ -89,6 +89,7 @@ export function ChangeRisk({ cluster }) {
               <div style={{ marginTop: 6 }}>{top.humanDecision ? <span className={"kg-tag " + (top.humanDecision.decision === "block" ? "r" : "g")}>{top.humanDecision.decision} by {top.humanDecision.by}</span> : <span className={"kg-tag " + (top.decision === "hold" ? "r" : "g")}>{top.decision === "hold" ? "held for review" : "allowed"}</span>}</div>
             </div>
           </div>
+          {top.precheck && <PrecheckResult rec={top.precheck} cluster={cluster} onChange={load} />}
           <div className="au-two">
             <div><div className="ny-k">Why</div><ul className="au-checks">{top.reasons.map((r, i) => <li key={i}><i className={r.tone === "good" ? "ok" : r.points >= 10 ? "x" : "w"}>{r.tone === "good" ? "✓" : "!"}</i>{r.text}<span className="gr-muted"> {r.points > 0 ? "+" : ""}{r.points}</span></li>)}</ul></div>
             <div><div className="ny-k">Recommended</div><p className="ny-big">{top.recommendation}</p>
@@ -99,6 +100,99 @@ export function ChangeRisk({ cluster }) {
       )}
       {rest.length > 0 && <div className="vc-card"><div className="ny-k">Earlier</div><table className="kg-t2"><tbody>{rest.slice(0, 10).map((x) => <tr key={x.id}><td><b>{x.namespace}/{x.workload}</b><div className="gr-muted">{tagOf(x.toImage)} · {ago(x.at)}</div></td><td><span className={"kg-tag " + (x.level === "high" ? "r" : x.level === "medium" ? "a" : "g")}>{x.score} {x.level}</span></td><td>{x.humanDecision ? `${x.humanDecision.decision} by ${x.humanDecision.by}` : x.decision}</td></tr>)}</tbody></table></div>}
       {!top && <p className="kg-note">No change scored yet. Score one above, or call the gate from your pipeline or an Argo CD PreSync hook.</p>}
+      <PrecheckRuns cluster={cluster} />
+    </div>
+  );
+}
+
+/* ───────── Pre-deployment checks ───────── */
+const ST = { pass: ["ok", "✓ Pass"], fail: ["x", "✗ Fails"], warn: ["w", "⚠ Risk"], unknown: ["n", "? Not checked"] };
+const VERDICT = { hold: ["Hold", "r"], warn: ["Warning", "a"], allow: ["Allowed", "g"] };
+/** One pre-deployment check: verdict, each check, what to do, and the actions (override, safe value, undo). */
+export function PrecheckResult({ rec, cluster, onChange }) {
+  const [busy, setBusy] = useState(null);
+  const act = async (kind) => {
+    let body = {};
+    if (kind === "override") { const reason = window.prompt("Reason for the override (recorded in Audit):"); if (!reason) return; body = { reason }; }
+    else if (!window.confirm(kind === "apply-safe" ? `Set the memory limit of ${rec.workload} to ${rec.safeMemory}? (dry run first)` : `Undo the change on ${rec.workload}? (dry run first)`)) return;
+    setBusy(kind);
+    try { await call(clusterUrl(`/api/intelligence/change-risk/precheck/${rec.id}/${kind}`, cluster), { method: "POST", body }); showToast(kind === "override" ? "Override recorded" : kind === "apply-safe" ? `Memory set to ${rec.safeMemory}` : "Change undone", "ok"); onChange?.(); } catch (e) { showToast(e.message, "err"); }
+    setBusy(null);
+  };
+  const fails = rec.checks.filter((c) => c.status === "fail");
+  const [vl, vc] = VERDICT[rec.verdict] || VERDICT.allow;
+  const head = fails.length ? fails[0].detail : rec.verdict === "warn" ? "No check failed; some risks to review." : "Every check passed.";
+  return (
+    <div className={"pc-box " + vc}>
+      <div className="pc-head"><span className={"kg-tag " + vc}>{vl}{rec.mode === "warn" && fails.length ? " · warn mode" : ""}</span><b>{fails.length ? (rec.verdict === "hold" ? "Held: " : "Warning: ") : ""}{head}</b>
+        <span className="ny-sp" /><span className="gr-muted">pre-deployment check · {rec.source}{rec.by ? ` · ${rec.by}` : ""}</span></div>
+      <div className="au-two">
+        <table className="kg-t2"><thead><tr><th>Check</th><th>Result</th><th>Detail</th></tr></thead><tbody>
+          {rec.checks.map((c) => { const [k, l] = ST[c.status] || ST.unknown; return <tr key={c.id}><td>{c.label}</td><td><span className={"pc-st " + k}>{l}</span></td><td>{c.detail}</td></tr>; })}
+        </tbody></table>
+        <div>{rec.todo?.length > 0 && <><div className="ny-k">What to do</div><ol className="pc-todo">{rec.todo.map((t, i) => <li key={i}>{t}</li>)}</ol></>}
+          <div className="kg-form">
+            {rec.safeMemory && <button className="vc-btn primary sm" disabled={!!busy} onClick={() => act("apply-safe")}>{busy === "apply-safe" ? "Applying…" : `Apply the safe value (${rec.safeMemory})`}</button>}
+            {rec.source === "admission" && (rec.change?.prevImage || rec.change?.prevMem) && rec.verdict !== "hold" && <button className="vc-btn sm" disabled={!!busy} onClick={() => act("undo")}>Undo the change</button>}
+            {rec.verdict === "hold" && !rec.override && <button className="vc-btn sm" disabled={!!busy} onClick={() => act("override")}>Override with reason (Admin)</button>}
+          </div>
+          {rec.override && <p className="gr-muted">Overridden by {rec.override.by}: “{rec.override.reason}”</p>}
+          {rec.action && <p className="gr-muted">{rec.action.kind === "apply-safe" ? "Safe value applied" : "Undone"} by {rec.action.by}</p>}
+        </div>
+      </div>
+    </div>
+  );
+}
+function PrecheckRuns({ cluster }) {
+  const [d, setD] = useState(null);
+  const [open, setOpen] = useState(null);
+  const load = () => call(clusterUrl("/api/intelligence/change-risk/precheck", cluster)).then(setD).catch(() => setD({ runs: [] }));
+  useEffect(() => { load(); }, [cluster]);
+  useEffect(() => { try { const id = new URLSearchParams(window.location.search).get("precheck"); if (id) setOpen(id); } catch { /* ignore */ } }, []);
+  const runs = (d?.runs || []).filter((r) => r.source !== "ui");
+  if (!runs.length) return <p className="kg-note">Pre-deployment checks from pipelines and OpenShift appear here. Mode: <b>{d?.settings?.mode || "warn"}</b> — Automation → Auto-remediation → Pre-deployment checks.</p>;
+  const sel = runs.find((r) => r.id === open);
+  return (
+    <div className="vc-card"><div className="ny-k">Pre-deployment checks <span>pipelines and OpenShift · mode {d.settings?.mode}</span></div>
+      {sel && <PrecheckResult rec={sel} cluster={cluster} onChange={load} />}
+      <table className="kg-t2"><thead><tr><th>When</th><th>Change</th><th>From</th><th>Result</th></tr></thead><tbody>
+        {runs.slice(0, 15).map((r) => { const [vl, vc] = VERDICT[r.verdict] || VERDICT.allow; return (
+          <tr key={r.id} className={"sop-row" + (r.id === open ? " dp-cur" : "")} onClick={() => setOpen(r.id === open ? null : r.id)}>
+            <td>{ago(r.at)}</td><td><b>{r.namespace}/{r.workload}</b><div className="gr-muted">{r.change.imageChanged && r.change.prevImage ? `${tagOf(r.change.prevImage)} → ${tagOf(r.change.image)}` : r.change.memoryChanged ? `memory ${r.change.prevMem || "none"} → ${r.change.memLimit || "none"}` : "pod template changed"}</div></td>
+            <td>{r.source}{r.by ? <div className="gr-muted">{r.by}</div> : null}</td><td><span className={"kg-tag " + vc}>{vl}</span>{r.fails.length ? <div className="gr-muted">{r.fails.join(", ")}</div> : null}</td></tr>); })}
+      </tbody></table></div>
+  );
+}
+
+/** Settings: mode (Off / Warn / Enforce, a change needs a second admin), namespaces, checks, pipeline call. */
+export function PrecheckSettings({ cluster }) {
+  const [d, setD] = useState(null);
+  const [ns, setNs] = useState("");
+  const load = () => call(clusterUrl("/api/intelligence/change-risk/precheck", cluster)).then((j) => { setD(j); setNs((j.settings?.namespaces || []).join(", ")); }).catch((e) => showToast(e.message, "err"));
+  useEffect(() => { load(); }, [cluster]);
+  const save = async (patch) => { try { const r = await call(clusterUrl("/api/intelligence/change-risk/precheck/settings", cluster), { method: "PUT", body: patch }); showToast(r.pending && patch.mode ? `Mode ${patch.mode} proposed — a second admin approves it` : "Saved", "ok"); load(); } catch (e) { showToast(e.message, "err"); } };
+  const approve = async (reject) => { try { await call(clusterUrl("/api/intelligence/change-risk/precheck/settings/approve", cluster), { method: "POST", body: { reject } }); showToast(reject ? "Proposal rejected" : "Mode changed", "ok"); load(); } catch (e) { showToast(e.message, "err"); } };
+  if (!d) return <div className="intel-section"><div className="vgf-empty">Reading pre-deployment checks…</div></div>;
+  const st = d.settings, can = d.canManage;
+  const MODES = [["off", "Off"], ["warn", "Warn"], ["enforce", "Enforce"]];
+  const host = typeof window !== "undefined" ? window.location.origin : "https://<console>";
+  return (
+    <div className="intel-section arx">
+      <div className="arx-head"><div><div className="aq-title">Pre-deployment checks</div>
+        <div className="kg-note">Catch a broken change before it rolls out: a missing image, a memory limit below what the workload uses, a probe on the wrong port. Start in Warn; Enforce refuses failing changes.</div></div></div>
+      <div className="vc-card pc-set">
+        <div className="pc-row"><b>Mode</b><div className="pc-seg">{MODES.map(([k, l]) => <button key={k} className={st.mode === k ? "on " + k : ""} disabled={!can || st.mode === k} onClick={() => save({ mode: k })}>{l}</button>)}</div>
+          <span className="gr-muted">{st.mode === "off" ? "Not checked." : st.mode === "warn" ? "Show and record, never block." : "Refuse changes that fail a check."} A change of mode needs a second admin.</span></div>
+        {st.pending && <div className="pc-pending">Mode <b>{st.pending.mode}</b> proposed by {st.pending.by} · {ago(st.pending.at)}{can && <><button className="vc-btn primary sm" onClick={() => approve(false)}>Approve</button><button className="vc-btn ghost sm" onClick={() => approve(true)}>Reject</button></>}</div>}
+        <div className="pc-row"><b>Namespaces</b><input className="aq-in" style={{ flex: 1 }} value={ns} disabled={!can} onChange={(e) => setNs(e.target.value)} placeholder="all labelled tcs.com/precheck=true (leave empty), or a list: online-boutique, shop" aria-label="Namespaces" />
+          {can && <button className="vc-btn sm" onClick={() => save({ namespaces: ns.split(/[\s,]+/).filter(Boolean) })}>Save</button>}</div>
+        <div className="pc-row" style={{ alignItems: "flex-start" }}><b>Checks</b><div className="pc-checks">{d.checks.map((c) => <label key={c.id}><input type="checkbox" checked={st.checks[c.id] !== false} disabled={!can} onChange={(e) => save({ checks: { [c.id]: e.target.checked } })} /> {c.label}</label>)}</div></div>
+        <div className="pc-row" style={{ alignItems: "flex-start" }}><b>From a pipeline</b><div style={{ flex: 1 }}>
+          <code className="ny-cmd">{`curl -s -o /dev/null -w "%{http_code}" -H "Authorization: Bearer $TOKEN" "${host}/api/intelligence/change-risk/gate?namespace=online-boutique&workload=redis-cart&image=redis:no-such-tag"`}</code>
+          <span className="gr-muted">200 = go ahead · 409 = held (a failing check in Enforce, or a high change risk).</span></div></div>
+        <div className="pc-row" style={{ alignItems: "flex-start" }}><b>In OpenShift</b><div style={{ flex: 1 }}>
+          <span className="gr-muted">Install the admission webhook with <code>DEPLOY_PRECHECK=true ./deploy/dashboard/deploy.sh</code>, then label each namespace: <code>oc label ns online-boutique tcs.com/precheck=true</code>. If the console is down, changes are never blocked.</span></div></div>
+      </div>
     </div>
   );
 }
