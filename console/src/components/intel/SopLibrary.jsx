@@ -414,7 +414,7 @@ export function KnowledgeSources({ onSynced } = {}) {
         </>}
         <button className="vc-btn primary sm" disabled={busy === "save"} onClick={save}>Add source</button>
       </div>
-      {form.kind === "git" && d.git?.length > 0 && <div className="gr-muted">Git tokens on the hub: {d.git.map((g) => `${g.host} ${g.configured ? "✓" : "✗"}`).join(" · ")}. Markdown and text files are read (Word and PDF: upload them in the SOP library); templates/ folders and README files are skipped. Synced every 30 minutes.</div>}
+      {form.kind === "git" && d.git?.length > 0 && <div className="gr-muted">Git tokens on the hub: {d.git.map((g) => `${g.host} ${g.configured ? "✓" : "✗"}`).join(" · ")}. Markdown, text, Word and PDF files are read, with diagrams named after a document or referenced from it; templates/ folders and README files are skipped. Synced every 30 minutes.</div>}
     </div>
   );
 }
