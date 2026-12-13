@@ -4881,6 +4881,16 @@ async function startSSE() {
           let deps = null;
           if (s.namespace && s.target) {
             deps = await dependsCached(s.cluster, s.namespace, s.target);
+            // What the SOP library says about each service and link of the application (cards, architecture).
+            if (deps?.impact) {
+              try {
+                const LIB = await import("./services/sop-library.js");
+                const GUARD = await import("./services/sop-guard.js");
+                const DK = await import("./services/dep-knowledge.js");
+                const reader = sopReader(req);
+                deps = { ...deps, knowledge: DK.impactKnowledge(deps.impact, (await LIB.listDocuments()).filter((x) => GUARD.canRead(x, reader)), s.namespace) };
+              } catch { /* knowledge optional */ }
+            }
           }
           let ai = s.insightsAI || null;
           const stale = !ai || insM[2] === "insights/refresh" || (ai.occurrences !== rec.count);

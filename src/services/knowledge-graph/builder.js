@@ -130,7 +130,9 @@ export function buildGraph(raw = {}, { cluster = "local", at = new Date().toISOS
     const cs = p.status?.containerStatuses || [];
     const podKey = g.add("Pod", m.name, { ns, phase, labels, privileged, sa: p.spec?.serviceAccountName || "default",
       ready: cs.length > 0 && cs.every((c) => c.ready), restarts: cs.reduce((a, c) => a + (c.restartCount || 0), 0),
-      waiting: cs.find((c) => c.state?.waiting?.reason)?.state.waiting.reason || null, node: p.spec?.nodeName || null });
+      waiting: cs.find((c) => c.state?.waiting?.reason)?.state.waiting.reason || null, node: p.spec?.nodeName || null,
+      // When the pod stopped being ready: orders failures along a dependency chain (which failed first).
+      notReadySince: (p.status?.conditions || []).find((c) => c.type === "Ready" && c.status === "False")?.lastTransitionTime || null });
     pods.push({ p, key: podKey, labels, ns, wl: null });
 
     if (p.spec?.nodeName) { g.add("Node", p.spec.nodeName, {}); g.link(podKey, "RUNS_ON", id("Node", p.spec.nodeName)); }
@@ -342,8 +344,10 @@ function callsFromConfig(g, pods, configmaps) {
     done.add(pp.wl);
     const own = new Set(g.in(pp.key, "SELECTS").map((e) => e.from));
     const seen = new Map(), ext = new Map();
+    // The value as configured (host:port or URL), without any user:password part, for "how we know".
+    const shown = (val) => String(val ?? "").replace(/\/\/[^/@\s]*@/, "//").slice(0, 80);
     const note = (val, key, source) => {
-      for (const s of serviceRefs(val, pp.ns, svcIndex)) if (!own.has(s) && !seen.has(s)) seen.set(s, { key, source });
+      for (const s of serviceRefs(val, pp.ns, svcIndex)) if (!own.has(s) && !seen.has(s)) seen.set(s, { key, source, value: source === "env" ? shown(val) : null });
       for (const h of externalHosts(val)) if (!ext.has(h)) ext.set(h, { key, source });
     };
     for (const c of [...(pp.p.spec?.containers || []), ...(pp.p.spec?.initContainers || [])]) {
@@ -361,7 +365,7 @@ function callsFromConfig(g, pods, configmaps) {
       const d = v.configMap?.name ? cmData.get(`${pp.ns}/${v.configMap.name}`) : null;
       for (const [k, val] of Object.entries(d || {})) if (String(val).length < 4000) note(val, k, `ConfigMap ${v.configMap.name} (file)`);
     }
-    for (const [s, w] of seen) g.link(pp.wl, "CALLS", s, { via: "config", key: w.key, source: w.source });
+    for (const [s, w] of seen) g.link(pp.wl, "CALLS", s, { via: "config", key: w.key, source: w.source, value: w.value || null });
     for (const [h, w] of [...ext].slice(0, 8)) { const x = g.add("External", h, {}); g.link(pp.wl, "CALLS", x, { via: "config", key: w.key, source: w.source }); }
   }
 }

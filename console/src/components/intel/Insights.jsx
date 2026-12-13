@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { Fragment, useEffect, useState } from "react";
 import { clusterUrl } from "../../api/client";
 import { showToast } from "../../store/toastStore";
 import { WarRoom } from "./Autonomy";
@@ -156,7 +156,7 @@ export default function IncidentInsights({ id, cluster, onClose }) {
               <div className="kg-form" style={{ marginTop: 8 }}>{pf && <button className="vc-btn primary sm" onClick={adopt} title="Learn this fix: it watches the problem in Shadow, then a person can make it active">Adopt as automation</button>}<button className="vc-btn ghost sm" disabled={aiBusy} onClick={refreshAI}>{aiBusy ? "Analysing…" : "Ask AI again"}</button></div>
             </section>
           </>}
-          {tab === "deps" && <Dependencies dep={dep} graph={d.graph} id={id} cluster={cluster} />}
+          {tab === "deps" && <Dependencies dep={dep} graph={d.graph} id={id} cluster={cluster} session={d.session} state={d.state} onChange={reload} />}
           {tab === "history" && <>
             <section className="vc-card"><div className="ny-k">What happened when <span>one time axis</span></div><Timeline tl={d.timeline} narrative={ai} /></section>
             <div className="ins-grid two" style={{ marginTop: 12 }}>
@@ -325,16 +325,104 @@ function DependsOn({ dep, graph }) {
 }
 
 /* ───────── Dependencies: map · where else the image runs · what's inside the image ───────── */
-function Dependencies({ dep, graph, id, cluster }) {
+function Dependencies({ dep, graph, id, cluster, session, state, onChange }) {
   const [tab, setTab] = useState("map");
   return (
     <section className="vc-card">
       <div className="ny-k">Dependencies <span>{graph?.label || "knowledge graph"}</span></div>
-      <div className="dp-tabs" role="tablist">{[["map", "Dependency map"], ["image", "Where else this image runs"], ["inside", "What's inside the image"]].map(([k, l]) => <button key={k} role="tab" aria-selected={tab === k} className={tab === k ? "on" : ""} onClick={() => setTab(k)}>{l}</button>)}</div>
-      {tab === "map" && <DepMap dep={dep} />}
+      <div className="dp-tabs" role="tablist">{[["map", "Dependency map"], ["app", "Whole application"], ["image", "Where else this image runs"], ["inside", "What's inside the image"]].map(([k, l]) => <button key={k} role="tab" aria-selected={tab === k} className={tab === k ? "on" : ""} onClick={() => setTab(k)}>{l}</button>)}</div>
+      {tab === "map" && (dep?.impact ? <>
+        <DepImpact dep={dep} id={id} cluster={cluster} session={session} state={state} onChange={onChange} />
+        <details className="dpi-k8s"><summary>Kubernetes detail: route, service and pods of {dep.workload?.name}</summary><DepMap dep={dep} /></details>
+      </> : <DepMap dep={dep} />)}
+      {tab === "app" && <AppTable dep={dep} />}
       {tab === "image" && <ImageFleet id={id} cluster={cluster} />}
       {tab === "inside" && <ImageInside id={id} cluster={cluster} />}
     </section>
+  );
+}
+
+const HEALTH = { failing: ["r", "failing"], degraded: ["a", "degraded"], healthy: ["g", "healthy"], idle: ["n", "scaled to 0"] };
+const hhmm = (iso) => (iso ? new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : null);
+const podLine = (n) => `${n.ready}/${n.total} ready${n.waiting ? ` · ${n.waiting}` : ""}${n.state !== "healthy" && n.since ? ` · since ${hhmm(n.since)}` : ""}`;
+
+/** The incident's application as an impact chain: root, who is affected and why, and what to do first. */
+function DepImpact({ dep, id, cluster, session, state, onChange }) {
+  const im = dep.impact, kn = dep.knowledge || { nodes: {}, links: {} };
+  const [busy, setBusy] = useState(false);
+  const nodeOf = (n) => im.services.find((x) => x.name === n) || { name: n, ready: 0, total: 0, state: "idle" };
+  const root = nodeOf(im.root);
+  const rem = session?.remediation;
+  const users = kn.nodes[im.root]?.usersSee;
+  const affectedNames = im.affected;
+  const approve = async () => {
+    setBusy(true);
+    try { await call(clusterUrl(`/api/intelligence/incident-sessions/${id}/approve`, cluster), { method: "POST", body: { actor: "operator" } }); showToast("Applying the fix — verification follows automatically", "ok"); onChange?.(); } catch (e) { showToast(e.message, "err"); }
+    setBusy(false);
+  };
+  const cols = [...im.levels].reverse(); // farthest callers on the left, the root on the right
+  const box = (n, hop) => {
+    const x = nodeOf(n), isRoot = n === im.root, isFocus = n === im.focus && !im.rootIsFocus;
+    const cls = isRoot ? "root" : x.state === "healthy" ? "aff" : "aff bad";
+    return <div key={n} className={"dpi-node " + cls}><b>{n}</b><span>{podLine(x)}</span>
+      <em>{isRoot ? (im.rootIsFocus ? "root cause" : "likely root cause") : isFocus ? "incident raised here" : hop === 1 ? "affected · direct" : `affected · ${hop} hops`}</em></div>;
+  };
+  const linkRow = (l) => { const k = kn.links[`${l.from}>${l.to}`] || {}; return (
+    <tr key={`${l.from}>${l.to}`}><td><b>{l.from} → {l.to}</b></td><td>{k.usedFor || <span className="gr-muted">—</span>}</td>
+      <td>{l.key ? <code>{l.value ? `${l.key}=${l.value}` : l.key}</code> : null} <span className="dp-src cfg">{l.source === "env" || !l.source ? "config" : l.source}</span>{(k.docs || []).map((d) => <span key={d} className="dp-src doc">{d}</span>)}</td>
+      <td>{k.ifBreaks || <span className="gr-muted">—</span>}</td></tr>); };
+  const direct = affectedNames.filter((n) => im.levels[1]?.nodes.includes(n));
+  const farther = affectedNames.filter((n) => !direct.includes(n));
+  return (
+    <div className="dpi">
+      <div className={"dpi-verdict " + (im.rootIsFocus ? "r" : "a")}>
+        <b>{im.rootIsFocus
+          ? `${im.root} is the root${users ? `: ${users}` : ""}.`
+          : `${im.focus} is failing, but the likely cause is ${im.focusDepth === 1 ? "one level" : `${im.focusDepth} levels`} down: ${im.root} is not ready.`}</b>
+        <p>{im.rootIsFocus
+          ? <>{im.root} has {root.ready} of {root.total} pods ready{root.waiting ? ` (${root.waiting})` : ""}.{affectedNames.length ? <> {direct.join(", ")} {direct.length === 1 ? "depends" : "depend"} on it directly{farther.length ? <>, and {farther.join(", ")} through {direct.length === 1 ? "it" : "them"}</> : null}{im.customers ? " — so customers feel it" : ""}.</> : " Nothing else in the application calls it."}{im.healthyBelow.length ? ` Everything it depends on is healthy (${im.healthyBelow.join(", ")}): nothing deeper caused it.` : ""}</>
+          : <>{im.root} {im.rootSince ? `has not been ready since ${hhmm(im.rootSince)}` : "is not ready"}{im.focusSince ? `, before ${im.focus} failed at ${hhmm(im.focusSince)}` : ""}. Fixing {im.focus} alone will not help; fix {im.root} first.</>}</p>
+      </div>
+      <div className="ny-k">Impact chain <span>application · {im.app}</span></div>
+      <div className="dpi-chain">
+        {im.customers && <><div className="dpi-node users"><b>Customers</b><span>through the route</span><em>{users || "affected"}</em></div><i className="dpi-arr">calls</i></>}
+        {cols.map((lv, i) => <Fragment key={lv.hop}><div className="dpi-col">{lv.nodes.map((n) => box(n, lv.hop))}</div>{i < cols.length - 1 && <i className="dpi-arr">calls</i>}</Fragment>)}
+      </div>
+      <p className="gr-muted">Read right to left: the red box failed; amber boxes depend on it.{im.unaffected.length ? ` Not affected: ${im.unaffected.join(", ")}.` : ""}</p>
+      <div className="dpi-g2">
+        <div className="dpi-box"><div className="ny-k">Why each depends on the next</div>
+          {im.path.length ? <table className="kg-t2"><thead><tr><th>Link</th><th>What it uses it for</th><th>How we know</th><th>If it breaks</th></tr></thead><tbody>{im.path.map(linkRow)}</tbody></table>
+            : <p className="gr-muted">Nothing in the application calls {im.root}.</p>}
+          <p className="gr-muted" style={{ marginTop: 6 }}>Links come from each service's configuration (env vars, ConfigMaps){kn.arch ? <>; descriptions from {kn.arch.id} and the service cards</> : "; add service cards and an architecture document to the SOP library to explain each link"}.</p></div>
+        <div className="dpi-box"><div className="ny-k">Bring it back <span>in this order</span></div>
+          <ol className="dpi-steps">
+            <li><b>Fix {im.root}</b>{im.rootIsFocus && rem?.description ? <> — {rem.description}</> : !im.rootIsFocus ? <> — it is the likely cause; open its incident or follow its SOP</> : null}
+              {im.rootIsFocus && session?.sopPlan?.sources?.[0] && <span className="dp-src doc">{session.sopPlan.sources[0].docId} {session.sopPlan.sources[0].section}</span>}
+              {im.rootIsFocus && state === "awaiting_approval" && rem?.command && <div><button className="vc-btn primary sm" disabled={busy} onClick={approve}>{busy ? "Applying…" : "Approve fix"}</button>{session?.dryRunOk && <span className="gr-muted"> dry run passed</span>}</div>}</li>
+            {direct.length > 0 && <li><b>Check {direct.join(", ")} {direct.length === 1 ? "reconnects" : "reconnect"}</b><span className="gr-muted">No restart needed: {direct.length === 1 ? "it calls" : "they call"} {im.root} again once it is back.</span></li>}
+            {farther.length > 0 && <li><b>Confirm {farther.join(", ")} {farther.length === 1 ? "recovers" : "recover"}</b><span className="gr-muted">{farther.length === 1 ? "It depends" : "They depend"} on {im.root} only through {direct.join(", ")}.</span></li>}
+          </ol>
+          {affectedNames.length > 0 && <p className="gr-muted">Do not restart {affectedNames.join(", ")}: {affectedNames.length === 1 ? "it recovers" : "they recover"} by {affectedNames.length === 1 ? "itself" : "themselves"} once {im.root} is back.</p>}</div>
+      </div>
+    </div>
+  );
+}
+
+/** Every service of the application: health, links, and what users see if it fails. */
+function AppTable({ dep }) {
+  if (!dep?.impact) return <DepMap dep={dep} />;
+  const im = dep.impact, kn = dep.knowledge || { nodes: {} };
+  const tag = (n) => { if (n.name === im.root) return <span className="kg-tag r">{n.ready}/{n.total} · failing</span>; if (im.affected.includes(n.name)) return <span className="kg-tag a">affected</span>; const [c, l] = HEALTH[n.state] || HEALTH.healthy; return <span className={"kg-tag " + c}>{l}</span>; };
+  return (
+    <>
+      <p className="ny-big"><b>{im.app}</b> <span className="gr-muted">· {im.services.length} services · {im.services.filter((n) => n.state === "failing" || n.state === "degraded").length} unhealthy, {im.affected.length} affected</span></p>
+      <table className="kg-t2"><thead><tr><th>Service</th><th>Health</th><th>Calls</th><th>Called by</th><th>If it fails, users see</th></tr></thead><tbody>
+        {im.services.map((n) => <tr key={n.name} className={n.name === im.root ? "dp-cur" : ""}><td><b>{n.name}</b>{n.internet ? <span className="gr-muted"> · internet</span> : null}</td><td>{tag(n)}</td>
+          <td>{n.calls.length > 3 ? `${n.calls.length} services` : n.calls.join(", ") || "—"}</td><td>{[...(n.internet ? ["customers"] : []), ...n.calledBy].join(", ") || "—"}</td>
+          <td>{kn.nodes[n.name]?.usersSee || kn.nodes[n.name]?.does || <span className="gr-muted">—</span>}</td></tr>)}
+      </tbody></table>
+      <p className="gr-muted" style={{ marginTop: 6 }}>From the knowledge graph (configuration and pod health){kn.arch ? ` and ${kn.arch.id}` : ""}.</p>
+    </>
   );
 }
 

@@ -11637,3 +11637,33 @@ select.ist-chip { padding-right: 8px; }
 /* Needs you → the change just before the problem (additive) */
 .ny-chg { margin-top: 8px; font-size: .78rem; line-height: 1.4; padding: 6px 10px; border-radius: 8px; border: 1px solid #b7791f55; background: #b7791f12; color: var(--vc-ink-2, inherit); }
 .ny-chg b { color: #b7791f; font-weight: 600; }
+
+/* Incident → Dependencies → impact chain (additive) */
+.dpi-verdict { border: 1px solid #e5484d55; background: #e5484d0f; border-radius: 12px; padding: 12px 14px; margin: 4px 0 14px; }
+.dpi-verdict.a { border-color: #b7791f55; background: #b7791f10; }
+.dpi-verdict b { font-size: .95rem; }
+.dpi-verdict p { margin: 4px 0 0; color: var(--vc-ink-2, inherit); font-size: .84rem; line-height: 1.5; }
+.dpi-chain { display: flex; align-items: center; gap: 0; overflow-x: auto; padding: 4px 0 8px; }
+.dpi-col { display: flex; flex-direction: column; gap: 8px; }
+.dpi-node { min-width: 180px; max-width: 220px; border: 1.5px solid var(--vc-line); border-radius: 10px; padding: 8px 10px; display: flex; flex-direction: column; gap: 2px; background: var(--vc-card, var(--card)); }
+.dpi-node b { font-size: .86rem; }
+.dpi-node span { font-size: .74rem; color: var(--vc-ink-3); }
+.dpi-node em { font-style: normal; font-size: .7rem; font-weight: 700; align-self: flex-start; padding: 1px 8px; border-radius: 999px; margin-top: 4px; background: #16884a18; color: #16884a; }
+.dpi-node.root { border-color: #e5484d; background: #e5484d10; }
+.dpi-node.root em { background: #e5484d; color: #fff; }
+.dpi-node.aff { border-color: #b7791f88; background: #b7791f0d; }
+.dpi-node.aff em { background: #b7791f22; color: #8a5a14; }
+.dpi-node.users { border-style: dashed; }
+.dpi-node.users em { background: #e5484d18; color: #c43c41; }
+.dpi-arr { font-style: normal; font-size: .68rem; color: var(--vc-ink-3); min-width: 54px; text-align: center; position: relative; padding-bottom: 10px; }
+.dpi-arr::after { content: "←"; display: block; font-size: 1rem; line-height: 1; color: var(--vc-ink-3); }
+.dpi-g2 { display: grid; grid-template-columns: 1.4fr 1fr; gap: 12px; margin-top: 10px; }
+@media (max-width: 1100px) { .dpi-g2 { grid-template-columns: 1fr; } }
+.dpi-box { border: 1px solid var(--vc-line); border-radius: 12px; padding: 12px 14px; }
+.dpi-steps { margin: 0; padding-left: 18px; font-size: .84rem; }
+.dpi-steps li { margin: 0 0 10px; }
+.dpi-steps li > span.gr-muted { display: block; }
+.dpi-steps .vc-btn { margin-top: 6px; }
+.dp-src.doc { background: #2f6fed14; color: #2f6fed; margin-left: 4px; }
+.dpi-k8s { margin-top: 14px; }
+.dpi-k8s summary { cursor: pointer; font-size: .82rem; color: var(--vc-ink-2, inherit); margin-bottom: 8px; }

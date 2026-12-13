@@ -487,6 +487,69 @@ export function dependsOn(g, { ns, name } = {}) {
     app: app ? { name: app.name, owner: app.props.owner || null } : null,
     business, models, siblings: siblings.slice(0, 10),
     storage: [...claims].map(nm).filter(Boolean),
+    impact: appImpact(g, { ns, name }),
+  };
+}
+
+/**
+ * The incident's application, as one picture: every workload of its namespace
+ * with health and links, the likely root (the deepest unhealthy service on the
+ * focus workload's dependency path that failed first), who is affected and how
+ * many hops away, and what is untouched. Links carry how they were found.
+ */
+export function appImpact(g, { ns, name } = {}) {
+  const wls = g.ofKind("Workload").filter((w) => w.ns === ns && !w.props.system);
+  if (!wls.some((w) => w.name === name)) return null;
+  const byKey = new Map(wls.map((w) => [w.id, w]));
+  const health = (w) => {
+    const pods = g.in(w.id, "PART_OF").map((e) => g.get(e.from)).filter(Boolean);
+    const ready = pods.filter((p) => p.props.ready).length;
+    const waiting = pods.map((p) => p.props.waiting).find(Boolean) || null;
+    const since = pods.filter((p) => !p.props.ready).map((p) => p.props.notReadySince).filter(Boolean).sort()[0] || null;
+    const restarts = pods.reduce((a, p) => a + (p.props.restarts || 0), 0);
+    const state = !pods.length ? ((w.props.replicas ?? 0) > 0 ? "failing" : "idle") : ready === 0 ? "failing" : ready < pods.length ? "degraded" : "healthy";
+    return { ready, total: pods.length, waiting, since, restarts, state };
+  };
+  const svcsOf = (wKey) => [...new Set(g.in(wKey, "PART_OF").flatMap((e) => g.in(e.from, "SELECTS").map((x) => x.from)))];
+  const wlOfSvc = (sKey) => { const p = g.out(sKey, "SELECTS")[0]; const w = p && g.out(p.to, "PART_OF")[0]; return w ? w.to : null; };
+  // Links between workloads of this app (caller → callee).
+  const links = [];
+  for (const w of wls) for (const e of g.out(w.id, "CALLS")) {
+    const t = g.get(e.to);
+    if (!t) continue;
+    if (t.kind === "External") { links.push({ from: w.name, to: t.name, external: true, key: e.props?.key || null, value: e.props?.value || null, source: e.props?.source || null }); continue; }
+    const tw = wlOfSvc(e.to);
+    if (!tw || !byKey.has(tw) || tw === w.id) continue;
+    links.push({ from: w.name, to: byKey.get(tw).name, service: t.name, key: e.props?.key || null, value: e.props?.value || null, source: e.props?.source || null });
+  }
+  const internetFacing = new Set(wls.filter((w) => svcsOf(w.id).some((sk) => g.in(sk, "REACHES").length || g.in(sk, "TO").some((r) => g.in(r.from, "REACHES").length))).map((w) => w.name));
+  const nodes = new Map(wls.map((w) => [w.name, { name: w.name, kind: w.props.workloadKind || null, ...health(w), internet: internetFacing.has(w.name),
+    calls: links.filter((l) => l.from === w.name && !l.external).map((l) => l.to), calledBy: links.filter((l) => l.to === w.name).map((l) => l.from) }]));
+  const unhealthy = (n) => n && (n.state === "failing" || n.state === "degraded");
+  // Downstream walk from the focus: the deepest unhealthy service, earliest failure first, is the likely root.
+  const depth = new Map([[name, 0]]), q = [name];
+  while (q.length) { const x = q.shift(); for (const y of nodes.get(x)?.calls || []) if (!depth.has(y)) { depth.set(y, depth.get(x) + 1); q.push(y); } }
+  const cands = [...depth.keys()].map((n) => nodes.get(n)).filter(unhealthy);
+  cands.sort((a, b) => (depth.get(b.name) - depth.get(a.name)) || String(a.since || "9").localeCompare(String(b.since || "9")));
+  const root = cands[0]?.name || name;
+  // Upstream walk from the root: who depends on it, and how many hops away.
+  const hops = new Map([[root, 0]]), uq = [root];
+  while (uq.length) { const x = uq.shift(); for (const y of nodes.get(x)?.calledBy || []) if (!hops.has(y)) { hops.set(y, hops.get(x) + 1); uq.push(y); } }
+  const affected = [...hops.keys()].filter((n) => n !== root);
+  const maxHop = Math.max(0, ...affected.map((n) => hops.get(n)));
+  const levels = Array.from({ length: maxHop + 1 }, (_, h) => ({ hop: h, nodes: [...hops].filter(([, v]) => v === h).map(([k]) => k).sort() }));
+  const customers = [...hops.keys()].some((n) => nodes.get(n)?.internet);
+  // Links on the impact path, nearest first.
+  const path = links.filter((l) => !l.external && hops.has(l.from) && hops.has(l.to) && hops.get(l.from) === hops.get(l.to) + 1)
+    .sort((a, b) => hops.get(a.to) - hops.get(b.to) || a.from.localeCompare(b.from));
+  const below = [...depth.keys()].filter((n) => depth.get(n) > (depth.get(root) || 0));
+  return {
+    app: ns, focus: name, root, rootIsFocus: root === name, focusDepth: depth.get(root) || 0,
+    rootSince: nodes.get(root)?.since || null, focusSince: nodes.get(name)?.since || null,
+    levels, customers, affected, path,
+    healthyBelow: below.filter((n) => !unhealthy(nodes.get(n))),
+    unaffected: [...nodes.keys()].filter((n) => !hops.has(n) && !depth.has(n)).sort(),
+    services: [...nodes.values()].sort((a, b) => (unhealthy(b) - unhealthy(a)) || (hops.has(b.name) - hops.has(a.name)) || a.name.localeCompare(b.name)),
   };
 }
 
