@@ -163,7 +163,7 @@ export default function IncidentInsights({ id, cluster, onClose }) {
               <section className="vc-card"><div className="ny-k">Has this happened before? <span>90 days · this cluster</span></div>
                 {rec?.count > 1 ? <>
                   <table className="kg-t2"><thead><tr><th>When</th><th>Fix</th><th>Held for</th></tr></thead><tbody>
-                    {rec.occurrences.map((o) => <tr key={o.id}><td>{day(o.at)}{o.current ? " (this one)" : ""}</td><td>{o.fix}{o.rolledBack ? " · rolled back" : ""}</td>
+                    {rec.occurrences.map((o) => <tr key={o.id}><td>{day(o.at)}{o.current ? " (this one)" : ""}</td><td>{o.fix}{o.rolledBack ? " · rolled back" : ""}{!o.applied && o.fix !== "none" && o.fix !== "cleared on its own" && !o.current ? <span className="gr-muted"> · proposed, not applied</span> : null}{o.setBackTo ? <span className="ins-bad"> · set back to {o.setBackTo}</span> : null}</td>
                       <td className={o.heldDays == null ? "" : o.heldDays < 7 ? "ins-bad" : o.heldDays < 14 ? "ins-warn" : "ins-good"}>{o.heldDays == null ? "—" : `${Math.round(o.heldDays)} days`}</td></tr>)}
                   </tbody></table>
                   {rec.verdict && <p className="ins-say">{rec.verdict}</p>}

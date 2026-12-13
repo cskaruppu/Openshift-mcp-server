@@ -44,6 +44,11 @@ export function recurrence(all = [], session, { now = Date.now(), days = 90, sam
     const end = t(occs[i].resolvedAt) || t(occs[i].at);
     occs[i].heldDays = Math.max(0, Math.round(((t(occs[i + 1].at) - end) / DAY) * 10) / 10);
   }
+  // "set back to 389Mi": the next incident started below what this fix set.
+  for (let i = 0; i < occs.length - 1; i++) {
+    const set = parseMi(occs[i].after), nextStart = parseMi(occs[i + 1].before);
+    if (occs[i].applied && set && nextStart != null && nextStart < set) occs[i].setBackTo = occs[i + 1].before;
+  }
   const last30 = occs.filter((o) => now - t(o.at) <= 30 * DAY).length;
   const reset = resetAfterFix(occs, session);
   const v = verdict(occs);
@@ -70,8 +75,38 @@ export function episodes(list, keep = null) {
   return out;
 }
 function occ(s) {
+  const r = s.remediation || {};
   return { id: s.id, at: s.detectedAt, resolvedAt: s.resolvedAt || null, incidentNumber: s.incidentNumber || null, state: s.state,
-    fix: fixLabel(s), applied: applied(s), rolledBack: s.state === "rolled_back", heldDays: null, current: false };
+    fix: fixLabel(s), applied: applied(s), rolledBack: s.state === "rolled_back", heldDays: null, current: false,
+    before: r.action === "increase_memory" ? r.beforeMemory || null : null, after: r.action === "increase_memory" ? r.afterMemory || null : null };
+}
+
+/**
+ * The memory limit keeps going back after it was raised: the next incident starts
+ * from a limit lower than the one the last applied fix set. No change event is
+ * needed — the limits themselves show it (Argo CD, Helm or a pipeline re-applies
+ * the old value from Git). → { times, raisedTo, backTo, lastFixAt, lastSetBackSeen } | null
+ */
+export function limitSetBack(sessions = [], currentLimit = null) {
+  const fixes = sessions.filter((s) => s.remediation?.action === "increase_memory" && applied(s) && parseMi(s.remediation.afterMemory))
+    .sort((a, b) => t(a.detectedAt) - t(b.detectedAt));
+  if (!fixes.length) return null;
+  const lastFix = fixes[fixes.length - 1];
+  const raised = parseMi(lastFix.remediation.afterMemory);
+  // What the limit was later: the next incident's starting limit, or the live limit now.
+  const laterStarts = sessions.filter((s) => t(s.detectedAt) > t(lastFix.approvedAt || lastFix.detectedAt) && parseMi(s.remediation?.beforeMemory)).map((s) => parseMi(s.remediation.beforeMemory));
+  const now = parseMi(currentLimit);
+  const back = now ?? laterStarts[laterStarts.length - 1] ?? null;
+  // Count every applied fix that was later undone (its next incident started lower than it set).
+  let times = 0;
+  for (let i = 0; i < fixes.length; i++) {
+    const set = parseMi(fixes[i].remediation.afterMemory);
+    const next = sessions.filter((s) => t(s.detectedAt) > t(fixes[i].approvedAt || fixes[i].detectedAt) && s.id !== fixes[i].id).sort((a, b) => t(a.detectedAt) - t(b.detectedAt))[0];
+    const start = next ? parseMi(next.remediation?.beforeMemory) : null;
+    if (start != null && start < set) times++;
+  }
+  if (back == null || back >= raised) return times >= 2 ? { times, raisedTo: `${raised}Mi`, backTo: null, lastFixAt: lastFix.approvedAt || lastFix.detectedAt } : null;
+  return { times: Math.max(times, 1), raisedTo: `${raised}Mi`, backTo: `${back}Mi`, lastFixAt: lastFix.approvedAt || lastFix.detectedAt };
 }
 /**
  * The same memory fix applied again and again while a change on the workload
@@ -80,10 +115,15 @@ function occ(s) {
  */
 export function resetAfterFix(occs, session) {
   const memFixes = occs.slice(0, -1).filter((o) => /^memory /.test(o.fix) && o.applied);
-  if (memFixes.length < 2) return null;
+  const undone = occs.filter((o) => o.setBackTo);
   const setBack = (session.rca?.changes || []).find((c) => c.onPath && /memory|limit|resources/i.test(c.text || ""));
-  if (!setBack) return null;
-  return `The memory fix was applied ${memFixes.length}× but the limit is set back by a change on the workload (${String(setBack.text).replace(/^\S+T\S+\s*/, "").slice(0, 90)}) — Argo CD, a pipeline or Helm owns this value: change it in Git, or the fix cannot hold.`;
+  if (setBack && memFixes.length >= 2) return `The memory fix was applied ${memFixes.length}× but the limit is set back by a change on the workload (${String(setBack.text).replace(/^\S+T\S+\s*/, "").slice(0, 90)}) — Argo CD, a pipeline or Helm owns this value: change it in Git, or the fix cannot hold.`;
+  // No change event recorded, but the limits show it: each fix raised it, the next incident started at the old value.
+  if (undone.length >= 2) {
+    const last = undone[undone.length - 1];
+    return `The limit was raised ${undone.length}× (to ${last.after}) and each time went back to ${last.setBackTo} before the next incident — something re-applies the old value (Argo CD, Helm or a pipeline from Git). Change it in Git, or the fix cannot hold.`;
+  }
+  return null;
 }
 
 /** What the history says, in one sentence. */

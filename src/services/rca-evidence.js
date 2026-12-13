@@ -49,6 +49,16 @@ export function testHypotheses(rule, items, facts = {}) {
     add("node", "Node memory pressure (eviction)", pressure.length ? "confirmed" : facts.node ? "ruled_out" : "unknown",
       pressure.length ? "The node reports memory pressure." : "The node reports no memory pressure; the container was killed at its own limit.", pressure.length ? pressure : has(items, "N", /./));
     if (facts.limitChanged != null) add("limit", "The limit was lowered", facts.limitChanged ? "confirmed" : "ruled_out", facts.limitChanged ? "The memory limit was lowered recently." : "The memory limit did not change.", changeIds);
+    // From the incident history: the limit was raised and is back at the old value.
+    const lr = facts.limitSetBack;
+    if (lr?.backTo) {
+      const hIds = has(items, "H", /set back|went back|back at/i);
+      add("setback", "The fix keeps being set back (Git / Argo CD / Helm re-applies the old limit)", "confirmed",
+        `Raised to ${lr.raisedTo} ${lr.times}× by earlier fixes; it is back at ${lr.backTo}. No rollout records it, so the old value is re-applied from Git or a pipeline.`, hIds);
+      // "A recent change caused it" is not ruled out when the limit itself went back down.
+      const ch = H.find((h) => h.id === "change");
+      if (ch && ch.status !== "confirmed") { ch.status = "confirmed"; ch.why = `The memory limit went back from ${lr.raisedTo} to ${lr.backTo} after the last fix — a change that no rollout recorded (a Git / Argo CD sync or a pipeline).`; ch.evidence = [...new Set([...ch.evidence, ...hIds])]; }
+    }
   } else if (["crashLoop", "podNotReady", "zeroReady", "replicaMismatch"].includes(rule)) {
     add("change", "A bad rollout (new version)", recentChange ? "confirmed" : facts.changes ? "ruled_out" : "unknown",
       recentChange ? `${recentChange.text} — ${recentChange.minutesBefore} min before the failure.` : "No rollout in the window.", changeIds);

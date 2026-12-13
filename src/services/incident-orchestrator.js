@@ -721,6 +721,20 @@ async function buildRCA(d) {
   // 3b. More evidence, numbered, and the likely causes tested against it.
   const { extras, facts } = await withSoftTimeout(gatherExtras(d, ev), 15_000, { extras: {}, facts: {} });
   const items = RE.indexEvidence(evidenceBundle, extras);
+  // History: was the memory limit raised by earlier fixes and is it back at the old value?
+  if (d.rule === "oomKilled" || d.rule === "crashLoop") {
+    try {
+      const INS = await import("./incident-insights.js");
+      const prob = INS.problemOf(d.signature);
+      const past = prob ? (await allSessionsOf(d.cluster || "local")).filter((x) => INS.problemOf(x.signature) === prob) : [];
+      const lim = (evidenceBundle.limits || []).map((l) => l.limits?.memory).find(Boolean) || null;
+      const lr = INS.limitSetBack(past, lim);
+      if (lr?.backTo) {
+        facts.limitSetBack = lr;
+        items.push({ id: `H${items.filter((i) => i.kind === "H").length + 1}`, kind: "H", text: `History: earlier fixes raised the memory limit to ${lr.raisedTo} (${lr.times}×, last ${String(lr.lastFixAt).slice(0, 10)}); it is now back at ${lr.backTo} — set back after the fix, with no rollout recorded` });
+      }
+    } catch { /* history optional */ }
+  }
   const hypotheses = RE.testHypotheses(d.rule, items, facts);
   base.causalChain = RE.dedupeChain(base.causalChain || []);
   let pastMatch = false;
@@ -772,6 +786,13 @@ async function buildRCA(d) {
   }
   const aiRaw = best?.raw || null;
   const checked = best?.checked || RE.checkRcaClaims(null, items);
+  // An AI root cause that contradicts what the checks ruled out (e.g. "the limit was lowered
+  // recently" when no change was found and the history shows no set-back) is set aside.
+  const ruled = (id) => hypotheses.some((h) => h.id === id && h.status === "ruled_out");
+  const contradicts = !!aiRaw?.rootCause && !hypotheses.some((h) => h.id === "setback")
+    && ((/\b(lowered|reduced|decreased|cut|changed)\b[^.]{0,40}\b(limit|memory|request)|\b(limit|memory)\b[^.]{0,40}\b(lowered|reduced|decreased)\b/i.test(aiRaw.rootCause) && (ruled("limit") || ruled("change")))
+      || (/\brecent (change|rollout|deploy(ment)?|update)\b/i.test(aiRaw.rootCause) && ruled("change")));
+  if (contradicts) { checked.rootCauseUnsupported = true; checked.contradiction = true; }
   const ai = aiRaw && !checked.rootCauseUnsupported ? checked.ai : (aiRaw ? { ...checked.ai, rootCause: null } : null);
   const confirmedTop = hypotheses.find((h) => h.status === "confirmed" && h.evidence.length);
   const conf = best?.conf || score(null).conf;
@@ -808,7 +829,8 @@ async function buildRCA(d) {
     claims: aiRaw ? { checked: checked.claims?.checked || 0, verified: checked.claims?.verified || 0, removed: (checked.claims?.unverified || []).slice(0, 6), rootCauseRejected: !!checked.rootCauseUnsupported } : null,
     pastMatch,
     aiAnalysed: !!ai,
-    aiUnavailableReason: ai ? null : aiRaw && checked.rootCauseUnsupported ? "The AI's root cause cited evidence that was not read, so it was set aside — the evidence-tested cause is shown"
+    aiUnavailableReason: ai ? null : aiRaw && checked.contradiction ? "The AI's root cause contradicted the checks (it named a recent change or lowered limit that the evidence ruled out), so it was set aside — the evidence-tested cause is shown"
+      : aiRaw && checked.rootCauseUnsupported ? "The AI's root cause cited evidence that was not read, so it was set aside — the evidence-tested cause is shown"
       : (llmEnabled() ? `AI analysis timed out (${Math.round(aiTimeout / 1000)} s, retried) or returned no usable result — evidence-tested RCA shown` : "No LLM provider configured — evidence-tested RCA shown"),
     evidence: d.evidence || [],
     logLines: evidenceBundle.logLines,
