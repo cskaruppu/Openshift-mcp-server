@@ -397,7 +397,8 @@ export function KnowledgeSources({ onSynced } = {}) {
         <div key={x.id} className="sop-ks-r">
           <b>{x.kind === "git" ? "Git" : "ServiceNow KB"}</b>
           <span className="sop-ks-t">{x.kind === "git" ? `${x.repo}${x.branch ? ` @ ${x.branch}` : ""}${x.path ? ` / ${x.path}` : ""}` : x.query}</span>
-          <span className="gr-muted">{x.lastError ? <span className="ins-bad">{x.lastError.message}</span> : x.lastSync ? `${x.lastSync.docs} documents · synced ${new Date(x.lastSync.at).toLocaleString()}` : "not synced yet"}</span>
+          <span className="gr-muted">{x.lastError && !x.lastError.partial ? <span className="ins-bad" title={x.lastError.message}>Last sync failed: {x.lastError.message}{x.lastSync ? ` · still using ${x.lastSync.docs} documents from ${new Date(x.lastSync.at).toLocaleString()}` : ""}</span>
+            : x.lastSync ? <>{`${x.lastSync.docs} documents · synced ${new Date(x.lastSync.at).toLocaleString()}`}{x.lastError?.partial && <span className="pf-warnc" title={x.lastError.message}> · {x.lastSync.failed} file{x.lastSync.failed === 1 ? "" : "s"} kept from the previous sync (will retry)</span>}</> : "not synced yet"}</span>
           <button className="vc-btn sm" disabled={busy === x.id} onClick={() => sync(x.id)}>{busy === x.id ? "Syncing…" : "Sync now"}</button>
           <button className="vc-btn ghost sm" onClick={() => remove(x.id)}>Remove</button>
         </div>

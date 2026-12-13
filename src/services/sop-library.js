@@ -329,6 +329,16 @@ export async function deleteAsset(docId, id) {
   if (q) { try { await q(`DELETE FROM sop_assets WHERE id = $1`, [id]); } catch { /* memory */ } }
 }
 
+/** Update bookkeeping fields of a document (not its content): no re-index, no version change. */
+async function touchDocument(id, patch) {
+  const d = _docs.get(id);
+  if (!d) return;
+  const next = { ...d, ...patch };
+  _docs.set(id, next);
+  const q = await db();
+  if (q) { try { await q(`UPDATE sop_documents SET data = $2 WHERE id = $1`, [id, next]); } catch { /* memory */ } }
+}
+
 /** Add or replace a document (and its vectors when an embedding model is configured). */
 export async function saveDocument(doc, { embed = null } = {}) {
   await hydrate();
@@ -423,9 +433,18 @@ async function recordSync(id, patch) {
 
 
 /** Read one source and index what changed. deps: { git, snow, embed } (injectable for tests). */
-export async function syncSource(src, { git = null, snow = null, embed = null } = {}) {
+// One sync per source at a time: Add source, Sync now and the 30-minute timer share a running sync.
+const _syncing = new Map();
+export function syncSource(src, opts = {}) {
+  if (_syncing.has(src.id)) return _syncing.get(src.id);
+  const p = syncSourceOnce(src, opts).finally(() => _syncing.delete(src.id));
+  _syncing.set(src.id, p);
+  return p;
+}
+async function syncSourceOnce(src, { git = null, snow = null, embed = null } = {}) {
   const started = Date.now();
   const seen = new Set();
+  const failed = [];
   let added = 0, unchanged = 0;
   try {
     if (src.kind === "git") {
@@ -434,36 +453,52 @@ export async function syncSource(src, { git = null, snow = null, embed = null } 
       if (!repo) throw new Error("Repository URL not recognised (GitHub or GitLab, https or git@)");
       if (!repo.configured) throw new Error(`No ${repo.provider === "github" ? "GitHub" : "GitLab"} token on the hub (${repo.tokenEnv}) — add it to the cluster secret`);
       const ref = src.branch || await G.defaultBranch(repo);
-      const all = (await G.listFiles(repo, ref, src.path || "")).filter((p) => !/\/templates?\//i.test(p));
+      // One listing gives every file's blob sha: unchanged documents (and their diagrams) are skipped
+      // without downloading anything, so a normal sync is one or two requests.
+      const listed = G.listFilesWithSha ? await G.listFilesWithSha(repo, ref, src.path || "") : (await G.listFiles(repo, ref, src.path || "")).map((p) => ({ path: p, sha: null }));
+      const shaOf = new Map(listed.filter((x) => !/\/templates?\//i.test(x.path)).map((x) => [x.path, x.sha]));
+      const all = [...shaOf.keys()];
       const files = all.filter((p) => DOC_EXT.test(p) && !/(^|\/)(README|CHANGELOG|LICENSE)\.md$/i.test(p)).slice(0, 1000);
       const images = all.filter((p) => IMG_EXT.test(p));
-      // Word, PDF and images are binary: read as bytes. Unchanged files (same blob) are not parsed again.
       const bytes = async (p) => (G.getFileBytes ? G.getFileBytes(repo, ref, p) : G.getFile(repo, ref, p).then((f) => (f ? { data: Buffer.from(f.content, "utf8"), sha: f.sha } : null)));
       const byPath = new Map((await listDocuments()).filter((d) => d.sourceRef?.sourceId === src.id).map((d) => [d.sourceRef.path, d]));
       for (const p of files) {
-        const f = await bytes(p);
-        if (!f?.data) continue;
         const prev0 = byPath.get(p);
-        const name = p.split("/").pop();
-        let text, format = "md";
-        if (/\.(docx|pdf)$/i.test(p)) {
-          if (prev0 && prev0.sourceRef?.sha === f.sha) { seen.add(prev0.id); unchanged++; continue; }
-          try { ({ text, format } = await extractText(name, f.data)); } catch (e) { console.warn(`[sop] ${p}: ${e.message}`); continue; }
-        } else text = f.data.toString("utf8");
-        // Diagrams: referenced or named after this document, plus images inside Word files.
-        const found = [];
-        for (const im of imagesFor(p, images, text)) {
-          const b = await bytes(im.path).catch(() => null);
-          if (b?.data) found.push({ name: im.path.split("/").pop(), path: im.path, data: b.data, alt: im.alt, sha: b.sha, origin: "git" });
+        const sha = shaOf.get(p);
+        // Unchanged: same blob, and the same diagram files as last time.
+        const sameImages = (prev0?.sourceRef?.images || []).every(([ip, is]) => shaOf.get(ip) === is) && imagesFor(p, images, "").every((im) => (prev0?.sourceRef?.images || []).some(([ip]) => ip === im.path));
+        if (prev0 && sha && prev0.sourceRef?.sha === sha && Array.isArray(prev0.sourceRef.images) && sameImages) { seen.add(prev0.id); unchanged++; continue; }
+        // A file that cannot be read this time keeps its previous version; the rest of the sync goes on.
+        try {
+          const f = await bytes(p);
+          if (!f?.data) { if (prev0) seen.add(prev0.id); continue; }
+          const name = p.split("/").pop();
+          let text, format = "md";
+          if (/\.(docx|pdf)$/i.test(p)) ({ text, format } = await extractText(name, f.data));
+          else text = f.data.toString("utf8");
+          const found = [];
+          const mine = imagesFor(p, images, text);
+          for (const im of mine) {
+            const b = await bytes(im.path).catch(() => null);
+            if (b?.data) found.push({ name: im.path.split("/").pop(), path: im.path, data: b.data, alt: im.alt, sha: b.sha, origin: "git" });
+          }
+          if (/\.docx$/i.test(p)) for (const w of await docxImages(f.data).catch(() => [])) found.push({ ...w, origin: "word" });
+          const pre = found.map((x) => ({ ...x, labels: diagramLabels(x.name, x.data), size: x.data.length }));
+          const imgRefs = mine.map((im) => [im.path, shaOf.get(im.path) || null]);
+          const doc = parseDocument({ name, text, format, source: "git", sourceRef: { sourceId: src.id, repo: repo.webUrl, path: p, ref, sha: sha || f.sha, images: imgRefs, url: `${repo.webUrl}/blob/${ref}/${p}` }, diagrams: pre });
+          seen.add(doc.id);
+          const prev = await getDocument(doc.id);
+          if (prev?.hash === doc.hash) {
+            // Same content: remember the blob sha so the next sync skips it without downloading.
+            if (prev.sourceRef?.sha !== doc.sourceRef.sha || JSON.stringify(prev.sourceRef?.images) !== JSON.stringify(imgRefs)) await touchDocument(prev.id, { sourceRef: { ...prev.sourceRef, sha: doc.sourceRef.sha, images: imgRefs } });
+            unchanged++; continue;
+          }
+          await saveDocument(doc, { embed }); added++;
+          for (const origin of ["git", "word"]) await saveAssets(doc.id, pre.filter((x) => x.origin === origin).map((x) => prepareAsset(doc.id, x)).filter(Boolean), { origin });
+        } catch (e) {
+          if (prev0) seen.add(prev0.id);
+          failed.push({ path: p, message: String(e.message || e).slice(0, 200) });
         }
-        if (/\.docx$/i.test(p)) for (const w of await docxImages(f.data).catch(() => [])) found.push({ ...w, origin: "word" });
-        const pre = found.map((x) => ({ ...x, labels: diagramLabels(x.name, x.data), size: x.data.length }));
-        const doc = parseDocument({ name, text, format, source: "git", sourceRef: { sourceId: src.id, repo: repo.webUrl, path: p, ref, sha: f.sha, url: `${repo.webUrl}/blob/${ref}/${p}` }, diagrams: pre });
-        seen.add(doc.id);
-        const prev = await getDocument(doc.id);
-        if (prev?.hash === doc.hash) { unchanged++; continue; }
-        await saveDocument(doc, { embed }); added++;
-        for (const origin of ["git", "word"]) await saveAssets(doc.id, pre.filter((x) => x.origin === origin).map((x) => prepareAsset(doc.id, x)).filter(Boolean), { origin });
       }
     } else {
       const S = snow || await import("../utils/servicenow-client.js");
@@ -480,8 +515,8 @@ export async function syncSource(src, { git = null, snow = null, embed = null } 
     // Documents removed from the source leave the library.
     let removed = 0;
     for (const d of await listDocuments()) if (d.sourceRef?.sourceId === src.id && !seen.has(d.id) && d.status !== "draft") { await deleteDocument(d.id); removed++; }
-    const out = { ok: true, added, unchanged, removed, docs: seen.size, ms: Date.now() - started, at: new Date().toISOString() };
-    await recordSync(src.id, { lastSync: out, lastError: null });
+    const out = { ok: !failed.length, added, unchanged, removed, docs: seen.size, failed: failed.length, failures: failed.slice(0, 10), ms: Date.now() - started, at: new Date().toISOString() };
+    await recordSync(src.id, { lastSync: out, lastError: failed.length ? { at: out.at, partial: true, message: `${failed.length} file${failed.length === 1 ? "" : "s"} could not be read this time (kept their previous version): ${failed[0].path} — ${failed[0].message}` } : null });
     return out;
   } catch (e) {
     await recordSync(src.id, { lastError: { at: new Date().toISOString(), message: e.message } });

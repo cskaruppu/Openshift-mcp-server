@@ -52,7 +52,34 @@ export function gitStatus() {
   return hosts().map((h) => ({ host: h.host, provider: h.provider, configured: !!process.env[h.tokenEnv] }));
 }
 
-async function call(repo, method, path, body, { fetchImpl } = {}) {
+// Network drops ("fetch failed", resets, timeouts) and GitHub/GitLab rate or gateway errors are retried.
+const RETRY_CODES = new Set(["ECONNRESET", "ETIMEDOUT", "ECONNREFUSED", "EAI_AGAIN", "ENOTFOUND", "EPIPE", "UND_ERR_SOCKET", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT"]);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+/** "fetch failed" says nothing; the cause (ECONNRESET, certificate, DNS…) does. */
+export function netReason(e) {
+  const c = e?.cause;
+  const code = c?.code || c?.errno || e?.code;
+  if (e?.name === "AbortError") return "timed out";
+  if (/CERT|SELF_SIGNED|UNABLE_TO_VERIFY/i.test(String(code || c?.message || ""))) return `TLS certificate problem (${code || c?.message}) — the proxy's CA may need to be trusted`;
+  if (code === "ENOTFOUND" || code === "EAI_AGAIN") return `cannot resolve the Git host (${code}) — check DNS or the proxy`;
+  if (code === "ECONNREFUSED") return "connection refused — check the egress proxy or firewall";
+  return code ? `${code}${c?.message && c.message !== code ? `: ${c.message}` : ""}` : e?.message || "network error";
+}
+async function call(repo, method, path, body, opts = {}) {
+  const tries = method === "GET" ? Number(process.env.GIT_RETRIES || 3) : 1;
+  for (let i = 1; ; i++) {
+    try { return await callOnce(repo, method, path, body, opts); }
+    catch (e) {
+      const transient = e.status ? [429, 500, 502, 503, 504].includes(e.status) : (e.name === "AbortError" || RETRY_CODES.has(e.cause?.code) || /fetch failed|socket|network/i.test(e.message));
+      if (!transient || i >= tries) {
+        if (!e.status) throw Object.assign(new Error(`${repo.provider} ${method} ${path.split("?")[0]}: ${netReason(e)}${i > 1 ? ` (after ${i} tries)` : ""}`), { cause: e, network: true });
+        throw e;
+      }
+      await sleep(Math.min(8000, 500 * 2 ** (i - 1)) + Math.floor(Math.random() * 250));
+    }
+  }
+}
+async function callOnce(repo, method, path, body, { fetchImpl } = {}) {
   const f = fetchImpl || fetch;
   const token = process.env[repo.tokenEnv];
   if (!token) throw new Error(`${repo.provider === "github" ? "GitHub" : "GitLab"} token not configured (${repo.tokenEnv})`);
@@ -99,6 +126,25 @@ export async function listFiles(repo, ref, dir = "", opts, cap = 2000) {
     const items = await call(repo, "GET", `/projects/${glId(repo)}/repository/tree?${q}`, null, opts);
     if (!Array.isArray(items) || items.length === 0) break;
     for (const e of items) if (e.type === "blob") out.push(e.path);
+    if (items.length < 100) break;
+  }
+  return out.slice(0, cap);
+}
+
+/** [{ path, sha }] under `dir` — the blob sha tells whether a file changed without downloading it. */
+export async function listFilesWithSha(repo, ref, dir = "", opts, cap = 2000) {
+  const clean = String(dir || "").replace(/^\.?\/+/, "").replace(/\/+$/, "");
+  if (repo.provider === "github") {
+    const t = await call(repo, "GET", `/repos/${repo.path}/git/trees/${encodeURIComponent(ref)}?recursive=1`, null, opts);
+    return (t.tree || []).filter((e) => e.type === "blob" && (!clean || e.path === clean || e.path.startsWith(clean + "/"))).map((e) => ({ path: e.path, sha: e.sha })).slice(0, cap);
+  }
+  const out = [];
+  for (let page = 1; page <= 20 && out.length < cap; page++) {
+    const q = new URLSearchParams({ ref, recursive: "true", per_page: "100", page: String(page) });
+    if (clean) q.set("path", clean);
+    const items = await call(repo, "GET", `/projects/${glId(repo)}/repository/tree?${q}`, null, opts);
+    if (!Array.isArray(items) || items.length === 0) break;
+    for (const e of items) if (e.type === "blob") out.push({ path: e.path, sha: e.id });
     if (items.length < 100) break;
   }
   return out.slice(0, cap);
