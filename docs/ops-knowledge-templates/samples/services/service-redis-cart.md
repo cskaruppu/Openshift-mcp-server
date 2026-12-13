@@ -1,6 +1,8 @@
 ---
 service: redis-cart
 type: service
+scope:
+  namespaces: ["shop"]
 tier: 1
 owner: team-shop
 on_call: team-shop-oncall

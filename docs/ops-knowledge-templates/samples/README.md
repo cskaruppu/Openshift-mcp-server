@@ -10,8 +10,8 @@ sources**, or upload the files in **AI Intelligence → Automation → Playbooks
 | Folder | Documents |
 |---|---|
 | `sops/platform/` | Pod: CrashLoopBackOff (SOP-POD-001), ImagePullBackOff (SOP-POD-002), Pending (SOP-POD-003), not ready / probes (SOP-POD-004) · Deployment rollout / replicas (SOP-DEP-001) · Service / Route 503 (SOP-SVC-001) · Namespace quota, LimitRange, Terminating (SOP-NS-001) · PVC Pending / full (SOP-STO-001) · ConfigMap / Secret errors (SOP-CFG-001) · NetworkPolicy, DNS, egress (SOP-NET-001) · Init container failure (SOP-POD-005) · Pod stuck Terminating (SOP-POD-006) · Memory / OOMKilled incl. traffic spikes (SOP-OCP-014) · SCC / permission denied / CreateContainerError (SOP-SEC-001) · Volume mount failed / ContainerCreating (SOP-STO-002) · Job / CronJob failed (SOP-JOB-001) · Cluster: node NotReady (SOP-CLU-001), node pressure (SOP-CLU-002), cluster operator degraded (SOP-CLU-003), certificate expiry (SOP-CLU-004). |
-| `architecture/` | ARCH-APP-001 online store (shop) · ARCH-APP-002 ML platform (mlflow, training, notebooks) · ARCH-PLAT-001 OpenShift platform (hub, spokes, ingress, DNS, monitoring, GitOps, identity, storage, egress) |
-| `services/` | Service cards: checkout, redis-cart |
+| `architecture/` | ARCH-APP-001 online store (shop) · ARCH-APP-003 Online Boutique (12 microservices, namespace online-boutique) · ARCH-APP-002 ML platform (mlflow, training, notebooks) · ARCH-PLAT-001 OpenShift platform (hub, spokes, ingress, DNS, monitoring, GitOps, identity, storage, egress) |
+| `services/` | Service cards: checkout, redis-cart (shop) · `online-boutique/`: frontend, cartservice, redis-cart, checkoutservice, productcatalogservice |
 | `clusters/` | Cluster card: cluster01 |
 
 ## How an incident finds these documents
