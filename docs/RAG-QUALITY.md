@@ -131,3 +131,20 @@ Layered, following OWASP LLM01:
    prepared, dry-run fix.
 
 Tests: `test/unit/sop-guard.test.js`.
+
+## Word, PDF and diagrams
+
+- Git sync reads `.md`, `.txt`, `.docx` and `.pdf`. Word and PDF files whose Git
+  blob has not changed are not parsed again.
+- Diagrams (PNG, JPEG, GIF, WebP, SVG, draw.io, up to 12 per document, 2 MB each)
+  are attached when referenced from the Markdown, named after the document, or in
+  a folder named after it; images inside Word files are extracted.
+- SVG and draw.io labels, alt text and names form a searchable "Diagrams" (§D)
+  section, scanned for prompt injection like any text.
+- SVG is sanitised; images are served with `Content-Security-Policy: sandbox`,
+  `nosniff`, and the document's access rules.
+- Diagrams show on the document page (attach / remove for admins) and as
+  thumbnails under architecture and service documents in an incident's
+  Investigation → Knowledge used. `get_sop_document` lists them over MCP.
+- Sources (Git, ServiceNow) are managed in the SOP library → Sources; Settings →
+  Integrations links there.

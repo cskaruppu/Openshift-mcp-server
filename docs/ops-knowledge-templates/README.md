@@ -51,10 +51,37 @@ ops-knowledge/
 7. **Review on a schedule** (`last_reviewed`, `review_every`). The product will flag
    SOPs that no longer match the live cluster.
 
+## Word, PDF and diagrams
+
+- **Word (.docx) and PDF** files in the repository are read like Markdown. Word
+  headings become sections; in PDFs, numbered lines ("2 Fix", "3.1 Size the
+  limit") become sections. Markdown with the template header gives the most
+  accurate matching.
+- **Diagrams** (PNG, JPEG, GIF, WebP, SVG, draw.io) belong to a document when:
+  - the Markdown references them: `![Request flow](ARCH-SHOP-flow.svg)` (the alt text becomes the caption);
+  - they sit next to it with the same name: `ARCH-SHOP.md` + `ARCH-SHOP.png`, `ARCH-SHOP-flow.svg`;
+  - they are in a folder named after it: `ARCH-SHOP/network.drawio`, or `diagrams/ARCH-SHOP_db.png`.
+- Images inside Word files are picked up automatically.
+- **Labels in SVG and draw.io diagrams are searchable** — a workload named only in
+  a diagram still finds the document. Text inside PNG/JPEG images is not read, so
+  give them alt text, or prefer SVG / draw.io / Mermaid.
+- Up to 12 diagrams per document, 2 MB each. SVGs are cleaned (no scripts or
+  links); diagram labels are checked for hidden AI instructions like any text.
+
+```
+architecture/
+  ARCH-SHOP.md
+  ARCH-SHOP-flow.svg          # next to it, same name
+  ARCH-SHOP/network.drawio    # folder named after it
+  checkout-architecture.docx  # Word, with its embedded diagrams
+sops/
+  payments-runbook.pdf
+```
+
 ## Where documents live once the SOP library is built
 
 | Source | Set up in | Stored |
 |---|---|---|
-| Your Git repository (recommended) | Administration → Integrations → Knowledge sources (URL, branch, read-only token) | In your Git; the product keeps only its search index |
-| ServiceNow knowledge articles | The existing ServiceNow connection | In ServiceNow |
-| Upload (Word, PDF, Markdown) | AI Intelligence → Automation → Playbooks & rules → SOP library → Upload | In the product database on the hub (namespace `openshift-mcp`), included in backups |
+| Your Git repository (recommended) | AI Intelligence → Automation → Playbooks & rules → SOP library → Sources (URL, branch, folder; read-only token in the cluster secret) | In your Git; the product keeps its search index and a copy of the diagrams |
+| ServiceNow knowledge articles | SOP library → Sources, using the existing ServiceNow connection | In ServiceNow |
+| Upload (Word, PDF, Markdown) and attached diagrams | SOP library → Upload documents; a document's page → Attach diagram | In the product database on the hub (namespace `openshift-mcp`), included in backups |

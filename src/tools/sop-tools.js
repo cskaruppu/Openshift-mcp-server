@@ -105,6 +105,7 @@ export async function sopDocument({ id, section = null } = {}, reader = null) {
   const d = await (await LIB()).getDocument(String(id));
   if (!d || d.status === "draft" || d.status === "quarantined" || !canRead(d, reader)) throw new Error(`Document ${id} not found`);
   const meta = { note: DATA_NOTE, id: d.id, title: d.title, kind: d.kind, access: d.access?.level || "internal", owner: d.owner || null, updated: d.updatedAt ? String(d.updatedAt).slice(0, 10) : null, lastReviewed: d.lastReviewed || null, source: d.sourceRef?.url || d.source, appliesTo: d.appliesTo };
+  meta.diagrams = (await (await LIB()).listAssets(d.id)).map((a) => ({ name: a.name, type: a.mime, alt: a.alt || undefined, shows: (a.labels || []).slice(0, 30) }));
   if (section) {
     const want = String(section).startsWith("§") ? String(section) : `§${section}`;
     const x = d.sections.find((y) => y.id === want);

@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback, Fragment } from "react";
 import { useDashLayout } from "../store/dashLayoutStore";
-import { KnowledgeSources } from "./intel/SopLibrary";
+import { useViewStore } from "../store/viewStore";
 import { useThemeStore } from "../store/themeStore";
 import { showToast } from "../store/toastStore";
 import { refreshCommandCenterEnabled } from "./commandcenter/CommandCenter";
@@ -835,7 +835,11 @@ function IntegrationsTab() {
       <button style={{ ...S.btnPrimary, width: "100%", ...(saving ? { opacity: 0.6 } : {}) }} onClick={saveAll} disabled={saving}>
         {saving ? "Saving..." : "Save All Integrations"}
       </button>
-      <div style={{ ...S.card, marginTop: 16 }}><KnowledgeSources /></div>
+      <div style={{ ...S.card, marginTop: 16 }}>
+        <div style={{ fontWeight: 700, marginBottom: 4 }}>Knowledge sources</div>
+        <div style={{ fontSize: 12.5, color: "var(--text2)", marginBottom: 8 }}>Git repositories and ServiceNow knowledge for SOPs and architecture documents are managed next to the documents: AI Intelligence → Automation → Playbooks &amp; rules → SOP library → Sources.</div>
+        <button className="btn btn-secondary" onClick={() => useViewStore.getState().openIntel("automation", "rules", "sop")}>Open SOP library</button>
+      </div>
     </div>
   );
 }

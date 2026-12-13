@@ -4,7 +4,7 @@ import { showToast } from "../../store/toastStore";
 import { WarRoom } from "./Autonomy";
 import { StatusTimeline } from "./IncidentStatus";
 import { RcaEvidence } from "./AutoRemediation";
-import { SopFixPlan } from "./SopLibrary";
+import { SopFixPlan, DocDiagrams } from "./SopLibrary";
 import { ColumnGraph } from "../graph/GraphView";
 
 // Incident insights (opened from a Needs you card or a recurring problem):
@@ -507,6 +507,7 @@ export function Investigation({ id, cluster, initial, state }) {
                   <div><b>{d.url ? <a href={d.url} target="_blank" rel="noreferrer">{d.docId}</a> : d.docId}</b> {d.title !== d.docId && <span>{d.title}</span>}
                     <div className="gr-muted">{d.sections.join(" · ")}{d.why?.length ? ` · ${d.why.join(", ")}` : ""}{d.owner ? ` · owner ${d.owner}` : ""}</div>
                     {d.quotes?.[0] && d.kind === "sop" && <q className="iv-q">{d.quotes[0].text}</q>}
+                    {(d.kind === "architecture" || d.kind === "service") && <DocDiagrams id={d.docId} compact />}
                   </div>
                 </li>
               ))}</ul>

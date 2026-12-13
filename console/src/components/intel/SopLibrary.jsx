@@ -96,6 +96,65 @@ export function SopFixPlan({ s, id, cluster }) {
   );
 }
 
+/* ───────────── diagrams ───────────── */
+
+const ORIGIN = { git: "from Git", word: "from the Word file", upload: "attached" };
+const fileB64 = (f) => new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(String(r.result).split(",")[1] || ""); r.onerror = rej; r.readAsDataURL(f); });
+
+/** A document's diagrams: thumbnails (click to enlarge), draw.io files, attach and remove for admins. */
+export function DocDiagrams({ id, canManage = false, compact = false, onChanged }) {
+  const [list, setList] = useState(null);
+  const [open, setOpen] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const fileRef = useRef(null);
+  const base = `/api/sop-library/doc/${encodeURIComponent(id)}`;
+  const load = () => call(`${base}/assets`).then((j) => setList(j.assets || [])).catch(() => setList([]));
+  useEffect(() => { load(); }, [id]);
+  const attach = async (files) => {
+    setBusy(true);
+    for (const f of [...files]) {
+      try {
+        if (f.size > 2 * 1024 * 1024) throw new Error(`${f.name}: diagrams up to 2 MB`);
+        const r = await call(`${base}/assets`, { method: "POST", body: { name: f.name, contentBase64: await fileB64(f) } });
+        showToast(r.status === "quarantined" ? `${f.name}: its labels need a safety review before the document is used` : `${f.name} attached${r.labels?.length ? ` · ${r.labels.length} labels read` : ""}`, r.status === "quarantined" ? "warn" : "ok");
+      } catch (e) { showToast(e.message, "err"); }
+    }
+    setBusy(false); load(); onChanged?.();
+  };
+  const remove = async (a) => { if (!window.confirm(`Remove ${a.name}?`)) return; try { await call(`${base}/asset/${a.id}`, { method: "DELETE" }); load(); onChanged?.(); } catch (e) { showToast(e.message, "err"); } };
+  if (!list) return compact ? null : <div className="gr-muted">Loading diagrams…</div>;
+  if (compact && !list.length) return null;
+  const imgs = list.filter((a) => /^image\//.test(a.mime));
+  const files = list.filter((a) => !/^image\//.test(a.mime));
+  return (
+    <div className={"sop-dg" + (compact ? " compact" : "")}>
+      {!compact && <div className="ny-k">Diagrams <span>{list.length ? `${list.length} · labels in SVG and draw.io files are searchable` : "none yet"}</span>
+        {canManage && <><span className="ny-sp" /><input ref={fileRef} type="file" multiple accept=".png,.jpg,.jpeg,.gif,.webp,.svg,.drawio" hidden onChange={(e) => { attach(e.target.files); e.target.value = ""; }} />
+          <button className="vc-btn ghost sm" disabled={busy} onClick={() => fileRef.current?.click()}>{busy ? "Attaching…" : "Attach diagram"}</button></>}</div>}
+      <div className="sop-dg-grid">
+        {(compact ? imgs.slice(0, 3) : imgs).map((a) => (
+          <figure key={a.id} className="sop-dg-fig">
+            <button className="sop-dg-img" onClick={() => setOpen(a)} title="Enlarge"><img src={`${base}/asset/${a.id}`} alt={a.alt || a.name} loading="lazy" /></button>
+            {!compact && <figcaption><b>{a.alt || a.name}</b><span className="gr-muted">{ORIGIN[a.origin] || a.origin}{a.labels?.length ? ` · ${a.labels.length} labels` : ""}</span>
+              {canManage && a.origin === "upload" && <button className="aio-link" onClick={() => remove(a)}>remove</button>}</figcaption>}
+          </figure>
+        ))}
+      </div>
+      {!compact && files.map((a) => (
+        <div key={a.id} className="sop-dg-file"><b>{a.name}</b> <span className="gr-muted">draw.io · {a.labels?.length || 0} labels read{a.labels?.length ? `: ${a.labels.slice(0, 8).join(", ")}${a.labels.length > 8 ? "…" : ""}` : ""}</span>
+          <a className="aio-link" href={`${base}/asset/${a.id}`}>download</a>{canManage && a.origin === "upload" && <button className="aio-link" onClick={() => remove(a)}>remove</button>}</div>
+      ))}
+      {!compact && !list.length && <p className="gr-muted">Add images next to the document in Git (same name, or a folder named after it), reference them in the Markdown, or attach one here. Images inside Word files are picked up automatically.</p>}
+      {open && (
+        <div className="sop-dg-box" role="dialog" aria-label={open.alt || open.name} onClick={() => setOpen(null)}>
+          <figure onClick={(e) => e.stopPropagation()}><img src={`${base}/asset/${open.id}`} alt={open.alt || open.name} />
+            <figcaption><b>{open.alt || open.name}</b>{open.labels?.length ? <span className="gr-muted"> · shows {open.labels.slice(0, 12).join(", ")}</span> : null}<button className="vc-btn ghost sm" onClick={() => setOpen(null)}>Close</button></figcaption></figure>
+        </div>
+      )}
+    </div>
+  );
+}
+
 /* ───────────── Automation → Playbooks & rules → SOP library ───────────── */
 
 function DocView({ id, cluster, canManage, onClose, onChanged }) {
@@ -113,7 +172,7 @@ function DocView({ id, cluster, canManage, onClose, onChanged }) {
       <div className="sop-h"><h3>{d.id} · {d.title}</h3>
         <span className={"ist-st " + stClass({ status: d.status, drift: drift?.status })}>{d.status === "draft" || d.status === "quarantined" ? stLabel(d) : drift?.status || "not checked yet"}</span>
         {ACCESS[d.access?.level] && <span className="ist-st archived">{ACCESS[d.access.level]}</span>}
-        <span className="ny-sp" /><span className="gr-muted">{[d.owner && `owner ${d.owner}`, SRC[d.source], d.updatedAt && `updated ${day(d.updatedAt)}`].filter(Boolean).join(" · ")}</span></div>
+        <span className="ny-sp" /><span className="gr-muted">{[d.owner && `owner ${d.owner}`, SRC[d.source], d.sourceRef?.path && /\.(docx|pdf)$/i.test(d.sourceRef.path) && `${d.sourceRef.path.split(".").pop().toUpperCase()} file`, d.updatedAt && `updated ${day(d.updatedAt)}`].filter(Boolean).join(" · ")}</span></div>
       <div className="kg-form">
         {d.status === "current" && <button className="vc-btn sm" disabled={busy} onClick={check}>{busy ? "Checking…" : "Check against this cluster"}</button>}
         {d.sourceRef?.url && <a className="vc-btn ghost sm" href={d.sourceRef.url} target="_blank" rel="noreferrer">Open in Git</a>}
@@ -143,6 +202,7 @@ function DocView({ id, cluster, canManage, onClose, onChanged }) {
         </section>
       )}
       {drift && !drift.findings?.length && <p className="ny-ok" style={{ marginTop: 10 }}>✓ Every step matches this cluster.</p>}
+      <section className="vc-card" style={{ marginTop: 12 }}><DocDiagrams id={d.id} canManage={canManage} onChanged={onChanged} /></section>
       <div className="sop-g" style={{ marginTop: 12 }}>
         <section className="vc-card"><div className="ny-k">Sections</div>
           {d.sections.filter((x) => x.heading).map((x) => <details key={x.id} className="sop-sec"><summary><b>{x.id}</b> {x.heading}</summary><pre>{x.text}</pre></details>)}
@@ -246,6 +306,7 @@ export default function SopLibrary({ cluster }) {
   const [busy, setBusy] = useState(false);
   const fileRef = useRef(null);
   const [q, setQ] = useState(null);
+  const [showSrc, setShowSrc] = useState(false);
   const [qBusy, setQBusy] = useState(false);
   const load = () => call(clusterUrl("/api/sop-library", cluster)).then(setD).catch((e) => showToast(e.message, "err"));
   const loadQ = () => call("/api/sop-library/quality").then(setQ).catch(() => setQ(null));
@@ -262,7 +323,7 @@ export default function SopLibrary({ cluster }) {
         if (f.size > 5 * 1024 * 1024) throw new Error(`${f.name}: files up to 5 MB`);
         const b64 = await new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(String(r.result).split(",")[1] || ""); r.onerror = rej; r.readAsDataURL(f); });
         const j = await call("/api/sop-library/upload", { method: "POST", body: { name: f.name, contentBase64: b64 } });
-        showToast(`${j.id}: ${j.sections} sections, ${j.steps} fix steps read`, "ok");
+        showToast(`${j.id}: ${j.sections} sections, ${j.steps} fix steps${j.diagrams ? `, ${j.diagrams} diagram${j.diagrams === 1 ? "" : "s"}` : ""} read${j.status === "quarantined" ? " · needs a safety review" : ""}`, j.status === "quarantined" ? "warn" : "ok");
       } catch (e) { showToast(e.message, "err"); }
     }
     setBusy(false); load();
@@ -277,8 +338,10 @@ export default function SopLibrary({ cluster }) {
         <div><div className="aq-title">SOP library</div>
           <div className="kg-note">Your runbooks, SOPs and architecture documents, read for every incident. Fixes quote them; steps not in any document are marked.</div></div>
         {d.canManage && <><input ref={fileRef} type="file" multiple accept=".md,.markdown,.txt,.docx,.pdf" hidden onChange={(e) => { upload(e.target.files); e.target.value = ""; }} />
+          <button className="vc-btn ghost sm" onClick={() => setShowSrc((x) => !x)}>{showSrc ? "Hide sources" : `Sources${d.sources.length ? ` (${d.sources.length})` : ""}`}</button>
           <button className="vc-btn sm" disabled={busy} onClick={() => fileRef.current?.click()}>{busy ? "Reading…" : "Upload documents"}</button></>}
       </div>
+      {(showSrc || !d.docs.length) && d.canManage && <section className="vc-card" style={{ marginBottom: 12 }}><KnowledgeSources onSynced={load} /></section>}
       <div className="pf-kpis">
         <div className="pf-kpi"><b>{d.stats.docs}</b><span>documents · {d.stats.sops} SOPs, {d.stats.cards} architecture cards</span></div>
         <div className="pf-kpi"><b>{d.stats.coverage != null ? `${d.stats.coverage}%` : "—"}</b><span>of this cluster's incidents (30 days) had a matching SOP{d.stats.planned ? ` · ${d.stats.planned} planned` : ""}</span></div>
@@ -289,14 +352,14 @@ export default function SopLibrary({ cluster }) {
         <b>Search</b> {d.rag.embeddings ? <>by meaning with <b>{d.rag.model}</b> on Private AI Factory ({d.rag.vectors} passages) + keywords</> : <>by keywords — set <code>PRIVATE_AI_EMBED_URL</code> for search by meaning (bge-m3)</>}
         {d.rag.rerank ? " · re-ranked" : ""} · indexed on your network; Azure OpenAI only sees the matched passages, masked, and never for PCI / restricted namespaces
         <span className="ny-sp" />
-        <span className="gr-muted">{d.sources.length ? `${d.sources.length} source${d.sources.length === 1 ? "" : "s"} · ${d.sources.map((x) => x.kind === "git" ? (x.repo || "").split("/").slice(-1)[0] : "ServiceNow").join(", ")}` : "No source connected"} — Settings → Integrations → Knowledge sources</span>
+        <span className="gr-muted">{d.sources.length ? `${d.sources.length} source${d.sources.length === 1 ? "" : "s"} · ${d.sources.map((x) => x.kind === "git" ? (x.repo || "").split("/").slice(-1)[0] : "ServiceNow").join(", ")}` : "No source connected"}{d.canManage ? " — Sources, above" : ""}</span>
       </div>
       {d.docs.length > 0 && <QualityStrip q={q} busy={qBusy} onRun={runQ} onOpen={() => setOpen("__quality")} />}
       <div className="ist-flt">
         {[["all", "All"], ["sop", "SOPs"], ["architecture", "Architecture"], ["service", "Service cards"], ["cluster", "Cluster cards"], ["restricted", "Restricted"], ["stale", "Out of date"], ["review", `Needs review${d.stats.review ? ` (${d.stats.review})` : ""}`], ["draft", "Drafts"]].map(([k, l]) => <button key={k} className={"ist-chip" + (filter === k ? " on" : "")} onClick={() => setFilter(k)}>{l}</button>)}
       </div>
       {!d.docs.length ? (
-        <div className="ny-calm"><b>No documents yet.</b><span>Connect your SOP repository in Settings → Integrations → Knowledge sources, or upload Markdown, Word or PDF files. Templates: docs/ops-knowledge-templates.</span></div>
+        <div className="ny-calm"><b>No documents yet.</b><span>Connect your SOP repository under Sources (Git or ServiceNow knowledge), or upload Markdown, Word or PDF files. Templates: docs/ops-knowledge-templates.</span></div>
       ) : (
         <div className="ist-tw"><table className="kg-t2 ist-t"><thead><tr><th>Document</th><th>Source</th><th>Covers</th><th>Used</th><th>Fix success</th><th>Status</th></tr></thead><tbody>
           {rows.map((r) => (
@@ -317,19 +380,19 @@ export default function SopLibrary({ cluster }) {
 
 /* ───────────── Settings → Integrations → Knowledge sources ───────────── */
 
-export function KnowledgeSources() {
+export function KnowledgeSources({ onSynced } = {}) {
   const [d, setD] = useState(null);
   const [form, setForm] = useState({ kind: "git", repo: "", branch: "", path: "", query: "workflow_state=published", limit: 200 });
   const [busy, setBusy] = useState(null);
   const load = () => call("/api/sop-library/sources").then(setD).catch(() => setD({ sources: [], git: [] }));
   useEffect(() => { load(); }, []);
   const save = async () => { setBusy("save"); try { await call("/api/sop-library/sources", { method: "POST", body: form }); showToast("Source saved — syncing", "ok"); await load(); } catch (e) { showToast(e.message, "err"); } setBusy(null); };
-  const sync = async (id) => { setBusy(id); try { const r = await call(`/api/sop-library/sources/${id}/sync`, { method: "POST" }); showToast(`${r.docs} documents · ${r.added} new or changed · ${r.removed} removed`, "ok"); } catch (e) { showToast(e.message, "err"); } setBusy(null); load(); };
+  const sync = async (id) => { setBusy(id); try { const r = await call(`/api/sop-library/sources/${id}/sync`, { method: "POST" }); showToast(`${r.docs} documents · ${r.added} new or changed · ${r.removed} removed`, "ok"); onSynced?.(); } catch (e) { showToast(e.message, "err"); } setBusy(null); load(); };
   const remove = async (id) => { if (!window.confirm("Remove this source? Its documents leave the SOP library.")) return; try { await call(`/api/sop-library/sources/${id}`, { method: "DELETE" }); load(); } catch (e) { showToast(e.message, "err"); } };
   if (!d) return null;
   return (
     <div className="sop-ks">
-      <div className="sop-h"><b>Knowledge sources</b><span className="gr-muted">SOPs and architecture documents for AI Intelligence → SOP library. Tokens are never stored here: Git uses the GitHub / GitLab token in the cluster secret.</span></div>
+      <div className="sop-h"><b>Knowledge sources</b><span className="gr-muted">Markdown, Word and PDF files and their diagrams (PNG, SVG, draw.io) sync every 30 minutes. Tokens are never stored here: Git uses the GitHub / GitLab token in the cluster secret.</span></div>
       {d.sources.map((x) => (
         <div key={x.id} className="sop-ks-r">
           <b>{x.kind === "git" ? "Git" : "ServiceNow KB"}</b>

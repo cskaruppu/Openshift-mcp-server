@@ -116,6 +116,21 @@ export async function getFile(repo, ref, path, opts) {
   } catch (e) { if (e.status === 404) return null; throw e; }
 }
 
+/** { data (Buffer), sha } of a file at ref — for Word, PDF and images — or null when absent. */
+export async function getFileBytes(repo, ref, path, opts) {
+  const raw = (s) => Buffer.from(String(s || "").replace(/\n/g, ""), "base64");
+  try {
+    if (repo.provider === "github") {
+      const r = await call(repo, "GET", `/repos/${repo.path}/contents/${ghPath(path)}?ref=${encodeURIComponent(ref)}`, null, opts);
+      // Files over 1 MB come without content: read the blob.
+      if (!r.content && r.sha) { const b = await call(repo, "GET", `/repos/${repo.path}/git/blobs/${r.sha}`, null, opts); return { data: raw(b.content), sha: r.sha }; }
+      return { data: raw(r.content), sha: r.sha };
+    }
+    const r = await call(repo, "GET", `/projects/${glId(repo)}/repository/files/${encodeURIComponent(path)}?ref=${encodeURIComponent(ref)}`, null, opts);
+    return { data: raw(r.content), sha: r.blob_id };
+  } catch (e) { if (e.status === 404) return null; throw e; }
+}
+
 /**
  * Open a PR / MR on a new branch carrying `files` ([{ path, content, sha }]).
  * Returns { number, url, branch, base }.

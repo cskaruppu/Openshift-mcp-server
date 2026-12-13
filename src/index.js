@@ -4633,10 +4633,13 @@ async function startSSE() {
           const buf = Buffer.from(String(b.contentBase64), "base64");
           if (buf.length > 5 * 1024 * 1024) return sendJson(res, 413, { error: "Files up to 5 MB" });
           const { text, format } = await LIB.extractText(String(b.name), buf);
-          const doc = LIB.parseDocument({ name: String(b.name).slice(0, 120), text, format, source: "upload", sourceRef: { by: who, file: String(b.name).slice(0, 120) } });
+          const DG = await import("./services/sop-diagrams.js");
+          const figs = /\.docx$/i.test(String(b.name)) ? (await DG.docxImages(buf).catch(() => [])).map((x) => ({ ...x, labels: DG.diagramLabels(x.name, x.data), size: x.data.length })) : [];
+          const doc = LIB.parseDocument({ name: String(b.name).slice(0, 120), text, format, source: "upload", sourceRef: { by: who, file: String(b.name).slice(0, 120) }, diagrams: figs });
           if (!doc.chunks.length) return sendJson(res, 400, { error: "No text found in the file" });
           await LIB.saveDocument(doc, { embed: await sopEmbedFn() });
-          return sendJson(res, 200, { id: doc.id, title: doc.title, kind: doc.kind, sections: doc.sections.length, steps: doc.steps.length });
+          if (figs.length) await LIB.saveAssets(doc.id, figs.map((x) => LIB.prepareAsset(doc.id, { ...x, origin: "word" })).filter(Boolean), { origin: "word" });
+          return sendJson(res, 200, { id: doc.id, title: doc.title, kind: doc.kind, sections: doc.sections.length, steps: doc.steps.length, diagrams: figs.length, status: doc.status });
         }
         // Retrieval quality test: results, history, the report, and the admin's own cases.
         if (url.pathname.startsWith("/api/sop-library/quality")) {
@@ -4674,6 +4677,40 @@ async function startSSE() {
             return sendJson(res, 405, { error: "Method not allowed" });
           }
           return sendJson(res, 404, { error: "Not found" });
+        }
+        // Diagrams of a document: list, image, attach (Admin), remove (Admin).
+        const am = url.pathname.match(/^\/api\/sop-library\/doc\/([^/]+)\/(assets|asset\/([a-f0-9]{20}))$/);
+        if (am) {
+          const id = decodeURIComponent(am[1]);
+          const doc = await LIB.getDocument(id);
+          if (!doc || !GUARD.canRead(doc, reader)) return sendJson(res, 404, { error: "Document not found" });
+          if (am[2] === "assets" && req.method === "GET") return sendJson(res, 200, { assets: await LIB.listAssets(id) });
+          if (am[2] === "assets" && req.method === "POST") {
+            if (!checkPermission(req, "manage")) return sendJson(res, 403, { error: "Attaching diagrams needs the Admin role" });
+            if (enforceRateLimit(req, res, { burst: 10, refillPerSec: 0.2 })) return;
+            const b = await readJsonBody(req, 4 * 1024 * 1024).catch(() => null);
+            if (!b?.name || !b?.contentBase64) return sendJson(res, 400, { error: "name and contentBase64 are required" });
+            const a = LIB.prepareAsset(id, { name: String(b.name).slice(0, 120), data: Buffer.from(String(b.contentBase64), "base64"), alt: b.alt, origin: "upload" });
+            if (!a) return sendJson(res, 400, { error: "Images (PNG, JPEG, GIF, WebP), SVG or draw.io files up to 2 MB" });
+            await LIB.saveAssets(id, [a], { origin: "upload", replace: false });
+            const next = await LIB.refreshDiagrams(id);
+            const { data, ...meta } = a;
+            return sendJson(res, 200, { ...meta, status: next?.status });
+          }
+          const asset = am[3] ? await LIB.getAsset(id, am[3]) : null;
+          if (am[3] && !asset) return sendJson(res, 404, { error: "Diagram not found" });
+          if (am[3] && req.method === "GET") {
+            const img = /^image\//.test(asset.mime);
+            res.writeHead(200, { "Content-Type": asset.mime, "Content-Length": asset.data.length, "X-Content-Type-Options": "nosniff", "Cache-Control": "private, max-age=300",
+              "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox", "Content-Disposition": `${img ? "inline" : "attachment"}; filename="${asset.name.replace(/[^\w.-]+/g, "_")}"` });
+            return res.end(asset.data);
+          }
+          if (am[3] && req.method === "DELETE") {
+            if (!checkPermission(req, "manage")) return sendJson(res, 403, { error: "Removing diagrams needs the Admin role" });
+            await LIB.deleteAsset(id, am[3]); await LIB.refreshDiagrams(id);
+            return sendJson(res, 200, { ok: true });
+          }
+          return sendJson(res, 405, { error: "Method not allowed" });
         }
         const dm = url.pathname.match(/^\/api\/sop-library\/doc\/([^/]+?)(\.md)?(\/check|\/decide)?$/);
         if (dm) {

@@ -14,6 +14,7 @@
  * Secrets in documents are masked before anything is stored.
  */
 import { cleanText, scanDocument, accessOf } from "./sop-guard.js";
+import { DOC_EXT, IMG_EXT, MAX_IMAGE_BYTES, mimeOf, diagramLabels, sanitizeSvg, imagesFor, docxImages, diagramsSection } from "./sop-diagrams.js";
 import yaml from "js-yaml";
 import { createHash } from "node:crypto";
 
@@ -130,13 +131,16 @@ export function kindOf(meta = {}) {
  * Parse one document. format: md | txt | html (ServiceNow) — Word and PDF are
  * turned into text first (extractText).
  */
-export function parseDocument({ name = "document", text = "", source = "upload", sourceRef = null, updatedAt = null, format = "md" } = {}) {
+export function parseDocument({ name = "document", text = "", source = "upload", sourceRef = null, updatedAt = null, format = "md", diagrams = [] } = {}) {
   // Text people cannot see (invisible characters, HTML comments) is removed before anything else.
   const cleaned = cleanText(text);
   let body = maskSecrets(cleaned.text);
   if (format === "html") body = htmlToMarkdown(body);
   const { meta, body: rest } = frontMatter(body);
   const sections = sectionsOf(rest);
+  // Diagrams (labels from SVG / draw.io, alt text, names) are searchable like any section.
+  const dsec = diagramsSection(diagrams.map((d) => ({ ...d, alt: d.alt ? cleanText(d.alt).text : "", labels: (d.labels || []).map((l) => cleanText(l).text) })));
+  if (dsec) sections.push({ id: "§D", heading: dsec.heading, level: 2, text: maskSecrets(dsec.text) });
   const h1 = sections.find((s) => s.level === 1 && s.heading)?.heading;
   const base = String(name).replace(/\.[a-z0-9]+$/i, "");
   const id = String(meta.id || meta.service || meta.cluster || base).trim().slice(0, 80) || slug(base);
@@ -160,7 +164,8 @@ export function parseDocument({ name = "document", text = "", source = "upload",
     steps: fixSections.flatMap(stepsOf),
     rollback: rollbackSections.flatMap(stepsOf),
     chunks: chunksOf(id, sections),
-    hash: createHash("sha256").update(text).digest("hex").slice(0, 16),
+    hash: createHash("sha256").update(text).update(diagrams.length ? JSON.stringify(diagrams.map((d) => [d.name, d.alt, d.sha || d.size || null])) : "").digest("hex").slice(0, 16),
+    diagrams: diagrams.map((d) => ({ name: d.name, alt: d.alt || "", labels: (d.labels || []).length })),
     indexedAt: new Date().toISOString(),
     access: accessOf(meta),
   };
@@ -227,7 +232,7 @@ async function hydrate() {
     for (const r of (await q(`SELECT chunk_id, model, vec FROM sop_vectors`))?.rows || []) _vectors.set(r.chunk_id, { model: r.model, vec: r.vec });
   } catch { /* memory only */ }
 }
-export function _resetSopLibrary() { _docs.clear(); _vectors.clear(); _eval.clear(); _hydrated = true; _ready = false; _version = 0; }
+export function _resetSopLibrary() { _docs.clear(); _vectors.clear(); _eval.clear(); _assets.clear(); _assetsLoaded.clear(); _assetsReady = null; _hydrated = true; _ready = false; _version = 0; }
 
 /* Retrieval quality test: admin cases ("cases") and past runs ("runs"). */
 const _eval = new Map();
@@ -244,6 +249,85 @@ export async function setEval(key, data) {
   return data;
 }
 export const libraryVersion = () => _version;
+
+/* ───────────── diagrams (images, SVG, draw.io) ───────────── */
+
+const _assets = new Map(); // docId → [{ id, docId, name, mime, size, alt, labels, origin, data? }]
+let _assetsReady = null;
+async function assetDb() {
+  const q = await db();
+  if (!q) return null;
+  if (!_assetsReady) _assetsReady = q(`CREATE TABLE IF NOT EXISTS sop_assets (id TEXT PRIMARY KEY, doc_id TEXT NOT NULL, meta JSONB NOT NULL, data BYTEA NOT NULL)`).then(() => true).catch(() => false);
+  return (await _assetsReady) ? q : null;
+}
+const assetId = (docId, name, origin) => createHash("sha256").update(`${docId}|${origin}|${name}`).digest("hex").slice(0, 20);
+/** Clean one diagram for storage: SVG sanitised, size capped. Returns null when not storable. */
+export function prepareAsset(docId, { name, data, alt = "", origin = "upload", path = null, sha = null }) {
+  const mime = mimeOf(name);
+  if (!IMG_EXT.test(name) || !data?.length || data.length > MAX_IMAGE_BYTES) return null;
+  const buf = mime === "image/svg+xml" ? Buffer.from(sanitizeSvg(data.toString("utf8")), "utf8") : data;
+  return { id: assetId(docId, path || name, origin), docId, name: String(name).split("/").pop().slice(0, 120), mime, size: buf.length, alt: cleanText(String(alt || "")).text.slice(0, 200), labels: diagramLabels(name, data), origin, path, sha, data: buf, at: new Date().toISOString() };
+}
+/** Replace a document's diagrams from one origin (git | word | upload). */
+export async function saveAssets(docId, assets = [], { origin = "upload", replace = true } = {}) {
+  await hydrateAssets(docId);
+  const keep = (_assets.get(docId) || []).filter((a) => (replace ? a.origin !== origin : true) && !assets.some((x) => x.id === a.id));
+  _assets.set(docId, [...keep, ...assets].slice(0, 30));
+  const q = await assetDb();
+  if (q) {
+    try {
+      if (replace) await q(`DELETE FROM sop_assets WHERE doc_id = $1 AND meta->>'origin' = $2`, [docId, origin]);
+      for (const a of assets) { const { data, ...meta } = a; await q(`INSERT INTO sop_assets (id, doc_id, meta, data) VALUES ($1, $2, $3, $4) ON CONFLICT (id) DO UPDATE SET meta = $3, data = $4`, [a.id, docId, meta, data]); }
+    } catch { /* memory */ }
+  }
+  return assets.length;
+}
+const _assetsLoaded = new Set();
+async function hydrateAssets(docId) {
+  if (_assetsLoaded.has(docId)) return;
+  _assetsLoaded.add(docId);
+  const q = await assetDb();
+  if (!q) return;
+  try { const rows = (await q(`SELECT meta FROM sop_assets WHERE doc_id = $1`, [docId]))?.rows || []; if (rows.length) _assets.set(docId, rows.map((r) => r.meta)); } catch { /* memory */ }
+}
+/** A document's diagrams, without the image data. */
+export async function listAssets(docId) { await hydrateAssets(docId); return (_assets.get(docId) || []).map(({ data, ...m }) => m); }
+/** One diagram with its data. */
+export async function getAsset(docId, id) {
+  await hydrateAssets(docId);
+  const a = (_assets.get(docId) || []).find((x) => x.id === id);
+  if (!a) return null;
+  if (a.data) return a;
+  const q = await assetDb();
+  if (!q) return null;
+  try { const r = (await q(`SELECT data FROM sop_assets WHERE id = $1`, [id]))?.rows?.[0]; return r ? { ...a, data: r.data } : null; } catch { return null; }
+}
+/**
+ * Rebuild a document's searchable "Diagrams" section from all its diagrams
+ * (after one is attached or removed), and scan it again.
+ */
+export async function refreshDiagrams(docId) {
+  const d = await getDocument(docId);
+  if (!d) return null;
+  const list = await listAssets(docId);
+  const sec = diagramsSection(list.map((a) => ({ name: a.name, alt: a.alt, labels: a.labels })));
+  const sections = d.sections.filter((x) => x.id !== "§D");
+  if (sec) sections.push({ id: "§D", heading: sec.heading, level: 2, text: maskSecrets(sec.text) });
+  const next = { ...d, sections, chunks: chunksOf(d.id, sections), diagrams: list.map((a) => ({ name: a.name, alt: a.alt, labels: (a.labels || []).length })) };
+  const safety = scanDocument(next);
+  // A diagram whose labels carry instructions for an AI sends the document back to review.
+  if (safety.verdict === "review" && next.status === "current") { next.status = "quarantined"; next.safety = { ...safety, approvedHash: null }; }
+  _docs.set(docId, next); _version++;
+  const q = await db();
+  if (q) { try { await q(`UPDATE sop_documents SET data = $2, updated_at = NOW() WHERE id = $1`, [docId, next]); } catch { /* memory */ } }
+  return next;
+}
+export async function deleteAsset(docId, id) {
+  await hydrateAssets(docId);
+  _assets.set(docId, (_assets.get(docId) || []).filter((a) => a.id !== id));
+  const q = await assetDb();
+  if (q) { try { await q(`DELETE FROM sop_assets WHERE id = $1`, [id]); } catch { /* memory */ } }
+}
 
 /** Add or replace a document (and its vectors when an embedding model is configured). */
 export async function saveDocument(doc, { embed = null } = {}) {
@@ -279,7 +363,10 @@ export async function deleteDocument(id) {
   const had = _docs.delete(id);
   for (const k of [..._vectors.keys()]) if (k.startsWith(`${id}§`)) _vectors.delete(k);
   const q = await db();
+  _assets.delete(id);
   if (q) { try { await q(`DELETE FROM sop_documents WHERE id = $1`, [id]); await q(`DELETE FROM sop_vectors WHERE doc_id = $1`, [id]); } catch { /* ignore */ } }
+  const qa = await assetDb();
+  if (qa) { try { await qa(`DELETE FROM sop_assets WHERE doc_id = $1`, [id]); } catch { /* ignore */ } }
   if (had) _version++;
   return had;
 }
@@ -334,7 +421,6 @@ async function recordSync(id, patch) {
   if (i >= 0) { all[i] = { ...all[i], ...patch }; await kvStore.set(SRC_KEY, all); }
 }
 
-const DOC_EXT = /\.(md|markdown|txt)$/i;
 
 /** Read one source and index what changed. deps: { git, snow, embed } (injectable for tests). */
 export async function syncSource(src, { git = null, snow = null, embed = null } = {}) {
@@ -348,15 +434,36 @@ export async function syncSource(src, { git = null, snow = null, embed = null } 
       if (!repo) throw new Error("Repository URL not recognised (GitHub or GitLab, https or git@)");
       if (!repo.configured) throw new Error(`No ${repo.provider === "github" ? "GitHub" : "GitLab"} token on the hub (${repo.tokenEnv}) — add it to the cluster secret`);
       const ref = src.branch || await G.defaultBranch(repo);
-      const files = (await G.listFiles(repo, ref, src.path || "")).filter((p) => DOC_EXT.test(p) && !/(^|\/)(README|CHANGELOG|LICENSE)\.md$/i.test(p) && !/\/templates?\//i.test(p)).slice(0, 1000);
+      const all = (await G.listFiles(repo, ref, src.path || "")).filter((p) => !/\/templates?\//i.test(p));
+      const files = all.filter((p) => DOC_EXT.test(p) && !/(^|\/)(README|CHANGELOG|LICENSE)\.md$/i.test(p)).slice(0, 1000);
+      const images = all.filter((p) => IMG_EXT.test(p));
+      // Word, PDF and images are binary: read as bytes. Unchanged files (same blob) are not parsed again.
+      const bytes = async (p) => (G.getFileBytes ? G.getFileBytes(repo, ref, p) : G.getFile(repo, ref, p).then((f) => (f ? { data: Buffer.from(f.content, "utf8"), sha: f.sha } : null)));
+      const byPath = new Map((await listDocuments()).filter((d) => d.sourceRef?.sourceId === src.id).map((d) => [d.sourceRef.path, d]));
       for (const p of files) {
-        const f = await G.getFile(repo, ref, p);
-        if (!f?.content) continue;
-        const doc = parseDocument({ name: p.split("/").pop(), text: f.content, source: "git", sourceRef: { sourceId: src.id, repo: repo.webUrl, path: p, ref, url: `${repo.webUrl}/blob/${ref}/${p}` }, format: "md" });
+        const f = await bytes(p);
+        if (!f?.data) continue;
+        const prev0 = byPath.get(p);
+        const name = p.split("/").pop();
+        let text, format = "md";
+        if (/\.(docx|pdf)$/i.test(p)) {
+          if (prev0 && prev0.sourceRef?.sha === f.sha) { seen.add(prev0.id); unchanged++; continue; }
+          try { ({ text, format } = await extractText(name, f.data)); } catch (e) { console.warn(`[sop] ${p}: ${e.message}`); continue; }
+        } else text = f.data.toString("utf8");
+        // Diagrams: referenced or named after this document, plus images inside Word files.
+        const found = [];
+        for (const im of imagesFor(p, images, text)) {
+          const b = await bytes(im.path).catch(() => null);
+          if (b?.data) found.push({ name: im.path.split("/").pop(), path: im.path, data: b.data, alt: im.alt, sha: b.sha, origin: "git" });
+        }
+        if (/\.docx$/i.test(p)) for (const w of await docxImages(f.data).catch(() => [])) found.push({ ...w, origin: "word" });
+        const pre = found.map((x) => ({ ...x, labels: diagramLabels(x.name, x.data), size: x.data.length }));
+        const doc = parseDocument({ name, text, format, source: "git", sourceRef: { sourceId: src.id, repo: repo.webUrl, path: p, ref, sha: f.sha, url: `${repo.webUrl}/blob/${ref}/${p}` }, diagrams: pre });
         seen.add(doc.id);
         const prev = await getDocument(doc.id);
         if (prev?.hash === doc.hash) { unchanged++; continue; }
         await saveDocument(doc, { embed }); added++;
+        for (const origin of ["git", "word"]) await saveAssets(doc.id, pre.filter((x) => x.origin === origin).map((x) => prepareAsset(doc.id, x)).filter(Boolean), { origin });
       }
     } else {
       const S = snow || await import("../utils/servicenow-client.js");
