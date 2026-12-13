@@ -1049,6 +1049,8 @@ async function precheckAdmission(review) {
     if (rq.kind?.kind !== "Deployment" || !["CREATE", "UPDATE"].includes(rq.operation)) return reply(true);
     const st = await precheckSettings();
     const ns = rq.namespace || rq.object?.metadata?.namespace;
+    // System namespaces pass straight through: the check is for applications, never for the platform.
+    if (/^(openshift|kube)(-|$)|^openshift-mcp$/.test(ns || "")) return reply(true);
     if (st.mode === "off" || (st.namespaces?.length && !st.namespaces.includes(ns))) return reply(true);
     const n = rq.object, o = rq.oldObject || null;
     // Only changes that matter: the pod template (image, resources, probes) or a new deployment.

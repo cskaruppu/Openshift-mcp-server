@@ -427,11 +427,12 @@ if [ "${DEPLOY_NEO4J:-true}" = "true" ]; then
   echo "  ✓ Neo4j applied for the knowledge graph: $NEO4J_IMAGE"
 fi
 
-# Pre-deployment checks webhook (optional): checks deployments in namespaces labelled
-# tcs.com/precheck=true; warn or enforce is set in the console; never blocks if the hub is down.
+# Pre-deployment checks webhook (optional): checks deployments in every application namespace
+# (system namespaces and tcs.com/precheck=false are skipped); warn or enforce is set in the console;
+# never blocks if the hub is down.
 if [ "${DEPLOY_PRECHECK:-false}" = "true" ]; then
   $CLI apply -f "$K8S_DIR/precheck-webhook.yaml" 2>&1 | grep -v "is invalid" || true
-  echo "  ✓ Pre-deployment checks webhook applied (label a namespace: oc label ns <name> tcs.com/precheck=true)"
+  echo "  ✓ Pre-deployment checks webhook applied (all application namespaces; opt one out: oc label ns <name> tcs.com/precheck=false)"
 fi
 
 # 7. Control Plane deployment (MCP_MODE=control — global routes, persistence,

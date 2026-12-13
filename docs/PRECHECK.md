@@ -31,10 +31,11 @@ sign-in is off). Every check, override, applied safe value and undo is audited.
   answers 200 (go ahead) or 409 (held). The same checks run in Prevent → Change risk.
 - **OpenShift**: `DEPLOY_PRECHECK=true ./deploy/dashboard/deploy.sh` installs a
   ValidatingWebhookConfiguration (failurePolicy Ignore, service-ca certificate)
-  for Deployments in namespaces labelled `tcs.com/precheck=true`:
+  for Deployments in **every application namespace**. OpenShift and Kubernetes
+  system namespaces and `openshift-mcp` are never checked. To leave a namespace out:
 
   ```bash
-  oc label namespace online-boutique tcs.com/precheck=true
+  oc label namespace <name> tcs.com/precheck=false
   ```
 
   Warn mode prints a warning after `oc`; Enforce refuses the change with the reason

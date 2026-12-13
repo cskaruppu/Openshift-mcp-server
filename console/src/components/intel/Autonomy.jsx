@@ -184,14 +184,14 @@ export function PrecheckSettings({ cluster }) {
         <div className="pc-row"><b>Mode</b><div className="pc-seg">{MODES.map(([k, l]) => <button key={k} className={st.mode === k ? "on " + k : ""} disabled={!can || st.mode === k} onClick={() => save({ mode: k })}>{l}</button>)}</div>
           <span className="gr-muted">{st.mode === "off" ? "Not checked." : st.mode === "warn" ? "Show and record, never block." : "Refuse changes that fail a check."} A change of mode needs a second admin.</span></div>
         {st.pending && <div className="pc-pending">Mode <b>{st.pending.mode}</b> proposed by {st.pending.by} · {ago(st.pending.at)}{can && <><button className="vc-btn primary sm" onClick={() => approve(false)}>Approve</button><button className="vc-btn ghost sm" onClick={() => approve(true)}>Reject</button></>}</div>}
-        <div className="pc-row"><b>Namespaces</b><input className="aq-in" style={{ flex: 1 }} value={ns} disabled={!can} onChange={(e) => setNs(e.target.value)} placeholder="all labelled tcs.com/precheck=true (leave empty), or a list: online-boutique, shop" aria-label="Namespaces" />
+        <div className="pc-row"><b>Namespaces</b><input className="aq-in" style={{ flex: 1 }} value={ns} disabled={!can} onChange={(e) => setNs(e.target.value)} placeholder="every application namespace (leave empty), or only these: online-boutique, shop" aria-label="Namespaces" />
           {can && <button className="vc-btn sm" onClick={() => save({ namespaces: ns.split(/[\s,]+/).filter(Boolean) })}>Save</button>}</div>
         <div className="pc-row" style={{ alignItems: "flex-start" }}><b>Checks</b><div className="pc-checks">{d.checks.map((c) => <label key={c.id}><input type="checkbox" checked={st.checks[c.id] !== false} disabled={!can} onChange={(e) => save({ checks: { [c.id]: e.target.checked } })} /> {c.label}</label>)}</div></div>
         <div className="pc-row" style={{ alignItems: "flex-start" }}><b>From a pipeline</b><div style={{ flex: 1 }}>
           <code className="ny-cmd">{`curl -s -o /dev/null -w "%{http_code}" -H "Authorization: Bearer $TOKEN" "${host}/api/intelligence/change-risk/gate?namespace=online-boutique&workload=redis-cart&image=redis:no-such-tag"`}</code>
           <span className="gr-muted">200 = go ahead · 409 = held (a failing check in Enforce, or a high change risk).</span></div></div>
         <div className="pc-row" style={{ alignItems: "flex-start" }}><b>In OpenShift</b><div style={{ flex: 1 }}>
-          <span className="gr-muted">Install the admission webhook with <code>DEPLOY_PRECHECK=true ./deploy/dashboard/deploy.sh</code>, then label each namespace: <code>oc label ns online-boutique tcs.com/precheck=true</code>. If the console is down, changes are never blocked.</span></div></div>
+          <span className="gr-muted">Install the admission webhook with <code>DEPLOY_PRECHECK=true ./deploy/dashboard/deploy.sh</code>, It checks every application namespace (system namespaces are skipped); leave one out with <code>oc label ns &lt;name&gt; tcs.com/precheck=false</code>. If the console is down, changes are never blocked.</span></div></div>
       </div>
     </div>
   );

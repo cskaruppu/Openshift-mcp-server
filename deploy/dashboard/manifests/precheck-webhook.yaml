@@ -1,8 +1,9 @@
 # Pre-deployment checks as an OpenShift admission webhook (optional).
 # Applied by deploy.sh when DEPLOY_PRECHECK=true.
 #
-# - Only namespaces labelled tcs.com/precheck=true are checked:
-#     oc label namespace online-boutique tcs.com/precheck=true
+# - Every namespace is checked except OpenShift / Kubernetes system namespaces and
+#   this product's own. To leave one out:
+#     oc label namespace <name> tcs.com/precheck=false
 # - failurePolicy Ignore: if the hub is down, changes are never blocked.
 # - Warn or enforce is chosen in the console (Automation → Auto-remediation →
 #   Pre-deployment checks); warn mode never blocks.
@@ -46,8 +47,16 @@ webhooks:
         path: /admission/precheck
         port: 443
     namespaceSelector:
-      matchLabels:
-        tcs.com/precheck: "true"
+      matchExpressions:
+        # Opt-out: a namespace labelled tcs.com/precheck=false is never checked.
+        - key: tcs.com/precheck
+          operator: NotIn
+          values: ["false"]
+        # The product itself and core Kubernetes; other openshift-* / kube-* namespaces
+        # are passed straight through by the check (they are never warned or held).
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values: ["openshift-mcp", "kube-system", "kube-public", "openshift", "openshift-apiserver", "openshift-kube-apiserver", "openshift-etcd", "openshift-monitoring", "openshift-operator-lifecycle-manager", "openshift-marketplace"]
     rules:
       - apiGroups: ["apps"]
         apiVersions: ["v1"]
