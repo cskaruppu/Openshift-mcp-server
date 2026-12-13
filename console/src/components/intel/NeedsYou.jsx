@@ -43,6 +43,15 @@ function TicketChip({ s }) {
   );
 }
 
+
+/** The change that happened just before the problem started (from the root cause evidence). */
+function WhatChanged({ s }) {
+  const c = (s.rca?.changes || []).filter((x) => x.onPath && x.minutesBefore != null && x.minutesBefore >= 0 && x.minutesBefore <= 360).sort((a, b) => a.minutesBefore - b.minutesBefore)[0];
+  if (!c) return null;
+  const what = c.what || String(c.text || "").replace(/^\S+T\S+\s*/, "");
+  return <div className="ny-chg"><b>Changed {c.minutesBefore} min before it started:</b> {what}{c.revision ? ` · revision ${c.revision.from} → ${c.revision.to}` : ""}{c.by ? ` · with ${c.by}` : ""}</div>;
+}
+
 export function problemOf(signature = "") {
   const p = String(signature).split(":");
   if (p.length < 3) return null;
@@ -117,6 +126,7 @@ function Card({ s, cluster, busy, onAct, onInsights }) {
             {r.impactFacts?.tier && <span>Tier {r.impactFacts.tier}</span>}
             {r.impactFacts?.business && <span>{r.impactFacts.business}</span>}
           </div>
+          <WhatChanged s={s} />
         </section>
         <section>
           <div className="ny-k">Root cause <span>{engineText}</span></div>

@@ -64,7 +64,7 @@ const NOISE_NAMESPACES = [/^openshift-marketplace$/, /^openshift-operator-lifecy
 // Infrastructure signals (node/operator/PVC-pending/image-pull) are deliberately
 // absent — they escalate to a human instead of being guessed at.
 export const AUTO_REMEDIABLE_RULES = new Set([
-  "crashLoop", "podNotReady", "zeroReady", "replicaMismatch", "oomKilled", "pvcFilling",
+  "crashLoop", "podNotReady", "zeroReady", "replicaMismatch", "oomKilled", "pvcFilling", "imagePull",
 ]);
 
 /** Merge operator overrides (env JSON) over the standard defaults. */

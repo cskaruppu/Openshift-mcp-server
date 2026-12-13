@@ -11633,3 +11633,7 @@ select.ist-chip { padding-right: 8px; }
 .ny-tk.ok { color: #16884a; border-color: #16884a55; background: #16884a12; }
 .ny-tk.no { color: #b7791f; border-color: #b7791f55; background: #b7791f12; }
 .ny-tk .aio-link { font-size: .74rem; }
+
+/* Needs you → the change just before the problem (additive) */
+.ny-chg { margin-top: 8px; font-size: .78rem; line-height: 1.4; padding: 6px 10px; border-radius: 8px; border: 1px solid #b7791f55; background: #b7791f12; color: var(--vc-ink-2, inherit); }
+.ny-chg b { color: #b7791f; font-weight: 600; }

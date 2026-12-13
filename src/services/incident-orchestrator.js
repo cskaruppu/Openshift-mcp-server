@@ -307,6 +307,28 @@ async function planRemediation(d) {
   const ns = d.namespace;
   const owner = d.target;
 
+  // Image cannot be pulled: when a new revision changed the image, rolling back to the
+  // previous revision restores the last image that ran. A restart would only retry the
+  // same missing image. No recent image change → a person fixes the image reference.
+  if (d.rule === "imagePull") {
+    if (!ns || !owner) return null;
+    const wl = await findWorkload(ns, owner);
+    if (!wl) return null;
+    const wname = wl.obj.metadata.name;
+    const undo = wl.plural === "deployments" ? await recentBadRollout(ns, wl.obj) : null;
+    if (undo) {
+      return {
+        action: "rollout_undo", workloadKind: "deployment",
+        command: `oc rollout undo deployment/${wname} -n ${ns} --to-revision=${undo.previous}`,
+        risk: "low", reversible: true,
+        rationale: `The image of ${wname} changed in revision ${undo.current} ${undo.ageMin} min ago and the new image cannot be pulled; revision ${undo.previous} ran before it. Rolling back restores the last image that worked. Then correct the image reference at its source (Git or pipeline). Backout: re-apply revision ${undo.current}.`,
+        verify: { kind: wl.plural, namespace: ns, name: wname },
+      };
+    }
+    return { action: "manual", command: null, risk: "medium", reversible: false,
+      rationale: `No earlier revision of ${wname} to roll back to: correct the image name or tag, or the pull secret, as SOP-POD-002 describes.`, verify: null };
+  }
+
   // Restart-class signals: a rolling restart is reversible and is the standard
   // first response for a crash-looping / stuck-unready workload.
   if (["crashLoop", "podNotReady", "zeroReady", "replicaMismatch"].includes(d.rule)) {
@@ -532,6 +554,15 @@ async function gatherEvidence(namespace, podName) {
  * rollout history (what changed and when, limits before/after), the memory
  * trend from Prometheus, the node's conditions, the namespace's business labels.
  */
+/** The tool that last changed a workload's spec around time `at` (ms), from managedFields. */
+export function changedBy(obj, at) {
+  const skip = /^(kube-controller-manager|kube-scheduler|kubelet|openshift-controller-manager)$/;
+  const mf = (obj?.metadata?.managedFields || []).filter((f) => f.operation !== "Apply" || true).filter((f) => f.manager && !skip.test(f.manager) && f.time && !f.subresource);
+  if (!mf.length) return null;
+  const best = mf.map((f) => ({ f, d: Math.abs(Date.parse(f.time) - at) })).sort((a, b) => a.d - b.d)[0];
+  return best.d <= 10 * 60_000 ? best.f.manager : null;
+}
+
 async function gatherExtras(d, ev) {
   const extras = { changes: [], metrics: [], node: [], impact: [], scheduling: [] };
   const facts = { changes: [], memoryGrowthMiPerH: null, limitChanged: null, node: false };
@@ -550,7 +581,10 @@ async function gatherExtras(d, ev) {
         const at = Date.parse(cur.metadata.creationTimestamp);
         const minutesBefore = Math.round((failAt - at) / 60000);
         const what = img(cur) !== img(prev) ? `image ${img(prev)} → ${img(cur)}` : mem(cur) !== mem(prev) ? `memory limit ${mem(prev)} → ${mem(cur)}` : "pod template changed";
-        const ch = { text: `${cur.metadata.creationTimestamp} ${wl.obj.metadata.name} revision ${rev(prev)} → ${rev(cur)}: ${what}`, minutesBefore, onPath: true, at: cur.metadata.creationTimestamp };
+        // Which tool made the change (kubectl-set, oc, argocd-controller, helm…), from the
+        // deployment's managed fields written closest to the new revision. The person needs the API audit log.
+        const by = changedBy(wl.obj, at);
+        const ch = { text: `${cur.metadata.creationTimestamp} ${wl.obj.metadata.name} revision ${rev(prev)} → ${rev(cur)}: ${what}${by ? ` (changed with ${by})` : ""}`, minutesBefore, onPath: true, at: cur.metadata.creationTimestamp, what, by, revision: { from: rev(prev), to: rev(cur) } };
         extras.changes.push(ch); facts.changes.push(ch);
         const toMi = (q) => parseMemToMi(q) || 0;
         const cm = (cur.spec?.template?.spec?.containers || [])[0]?.resources?.limits?.memory, pm = (prev.spec?.template?.spec?.containers || [])[0]?.resources?.limits?.memory;
