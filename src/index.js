@@ -811,6 +811,34 @@ async function sopQualityRun({ by = "schedule" } = {}) {
   })().finally(() => { _sopQualityRunning = null; });
   return _sopQualityRunning;
 }
+/**
+ * SOP updates learned from incidents: a verified fix the SOP lacks, an SOP fix that
+ * was rolled back, or a fix that kept being set back by Git. Proposed, never applied
+ * on its own: the owner approves (uploaded SOPs are updated; Git ones get the new .md).
+ */
+async function sopUpdatesFromIncidents() {
+  const LIB = await import("./services/sop-library.js");
+  const RAG = await import("./services/sop-rag.js");
+  const ORCH = await import("./services/incident-orchestrator.js");
+  const twoWeeks = Date.now() - 14 * 86400000;
+  const list = (await LIB.getEval("proposals", [])) || [];
+  const due = (await ORCH.listSessions({})).filter((x) => !x.sopUpdateChecked && x.sopPlan?.checks?.documented?.ok && Date.parse(x.detectedAt || 0) > twoWeeks
+    && (x.resolvedAt || ["rolled_back", "failed", "closed"].includes(x.state) || (x.rca?.hypotheses || []).some((h) => h.id === "setback" && h.status === "confirmed"))).slice(0, 5);
+  let added = 0;
+  for (const x of due) {
+    const docId = (x.sopPlan.sources || []).find((y) => y.kind === "sop")?.docId;
+    const doc = docId ? await LIB.getDocument(docId) : null;
+    const p = RAG.sopUpdateFor(x, doc);
+    if (p && !list.some((y) => y.key === p.key && y.status === "proposed")) {
+      list.push({ ...p, id: `upd-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`, status: "proposed", at: new Date().toISOString(), source: doc.source });
+      added++;
+      logAuditTrailEvent({ type: "action_taken", severity: "info", title: `SOP update proposed for ${docId} from ${p.incident}`, details: { reasons: p.reasons }, username: "system", source: "sop-library" }).catch(() => {});
+    }
+    if (x.resolvedAt || ["rolled_back", "failed", "closed"].includes(x.state)) await ORCH.saveInsights(x.id, { sopUpdateChecked: true });
+  }
+  if (added) await LIB.setEval("proposals", list.slice(-200));
+  return added;
+}
 const _sopDrift = new Map(); // "docId|cluster" → drift result
 async function sopSyncAll() {
   const LIB = await import("./services/sop-library.js");
@@ -4655,6 +4683,34 @@ async function startSSE() {
           await LIB.saveDocument(doc, { embed: await sopEmbedFn() });
           if (figs.length) await LIB.saveAssets(doc.id, figs.map((x) => LIB.prepareAsset(doc.id, { ...x, origin: "word" })).filter(Boolean), { origin: "word" });
           return sendJson(res, 200, { id: doc.id, title: doc.title, kind: doc.kind, sections: doc.sections.length, steps: doc.steps.length, diagrams: figs.length, status: doc.status });
+        }
+        // SOP updates proposed from incidents: list, the updated .md, approve / reject.
+        if (url.pathname.startsWith("/api/sop-library/proposals")) {
+          const all = (await LIB.getEval("proposals", [])) || [];
+          if (url.pathname === "/api/sop-library/proposals" && req.method === "GET") {
+            const docs = new Map((await LIB.listDocuments()).map((d) => [d.id, d]));
+            return sendJson(res, 200, { proposals: all.filter((p) => { const d = docs.get(p.docId); return d && GUARD.canRead(d, reader); }).reverse().slice(0, 50), canManage: checkPermission(req, "manage") });
+          }
+          const pm2 = url.pathname.match(/^\/api\/sop-library\/proposals\/([\w-]+)(\.md|\/decide)$/);
+          const prop = pm2 ? all.find((p) => p.id === pm2[1]) : null;
+          const doc = prop ? await LIB.getDocument(prop.docId) : null;
+          if (!prop || !doc || !GUARD.canRead(doc, reader)) return sendJson(res, 404, { error: "Proposal not found" });
+          const md = RAG.sopMarkdownWith(doc, prop.additions);
+          if (pm2[2] === ".md") { res.writeHead(200, { "Content-Type": "text/markdown; charset=utf-8", "Content-Disposition": `attachment; filename=${doc.id.replace(/[^\w.-]+/g, "_")}.md` }); return res.end(md); }
+          if (req.method !== "POST") return sendJson(res, 405, { error: "Method not allowed" });
+          if (!checkPermission(req, "manage")) return sendJson(res, 403, { error: "Approving SOP updates needs the Admin role" });
+          const b = await readJsonBody(req).catch(() => ({}));
+          let status = b.approve ? "accepted" : "rejected";
+          if (b.approve && ["upload", "drafted"].includes(doc.source)) {
+            // An SOP kept in the product is updated in place; one from Git or ServiceNow is changed at its source.
+            const next = LIB.parseDocument({ name: `${doc.id}.md`, text: md, source: doc.source, sourceRef: doc.sourceRef, updatedAt: new Date().toISOString() });
+            await LIB.saveDocument({ ...next, raw: md }, { embed: await sopEmbedFn() });
+            status = "applied";
+          }
+          const list = all.map((p) => (p.id === prop.id ? { ...p, status, decidedBy: who, decidedAt: new Date().toISOString() } : p));
+          await LIB.setEval("proposals", list);
+          logAuditTrailEvent({ type: "action_taken", severity: "info", title: `SOP update for ${doc.id} ${status}`, details: { proposal: prop.id, reasons: prop.reasons }, username: who, source: "sop-library" }).catch(() => {});
+          return sendJson(res, 200, { status, inSource: status === "accepted" ? (doc.sourceRef?.url || doc.source) : null });
         }
         // Retrieval quality test: results, history, the report, and the admin's own cases.
         if (url.pathname.startsWith("/api/sop-library/quality")) {
@@ -13663,6 +13719,7 @@ spec:
           const toPlan = (await LS({ cluster: "all" })).filter((x) => ["awaiting_approval", "escalated"].includes(x.state) && (!x.sopPlan || x.sopPlan.library !== LIBV || Date.now() - Date.parse(x.sopPlan.at) > 6 * 3600_000)).slice(0, 2);
           for (const x of toPlan) await sopPlanFor(x).catch((e) => console.error(`[sop-plan] ${x.id}: ${e.message}`));
           await sopDraftsFromFixes().catch((e) => console.error("[sop-draft]", e.message));
+          await sopUpdatesFromIncidents().catch((e) => console.error("[sop-update]", e.message));
           // ServiceNow tickets that were not raised the first time.
           await (await import("./services/incident-orchestrator.js")).retryTickets().then((r) => { const ok = r.filter((x) => x.incidentNumber); if (ok.length) console.log(`[tickets] raised on retry: ${ok.map((x) => x.incidentNumber).join(", ")}`); }).catch((e) => console.error("[tickets]", e.message));
           // Retrieval quality test: daily, and after the library changes.

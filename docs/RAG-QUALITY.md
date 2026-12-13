@@ -148,3 +148,17 @@ Tests: `test/unit/sop-guard.test.js`.
   Investigation → Knowledge used. `get_sop_document` lists them over MCP.
 - Sources (Git, ServiceNow) are managed in the SOP library → Sources; Settings →
   Integrations links there.
+
+## SOPs that learn from incidents
+
+- **No SOP:** the root cause still comes from evidence and the AI (claims checked);
+  the plan says no SOP covers it. After a verified fix, a **draft SOP** is written
+  for the owner to approve (SOP library → Drafts).
+- **SOP was incomplete or wrong:** after each incident that used an SOP, the
+  product proposes an update for the owner:
+  - a verified fix the SOP does not contain → a new fix step (with placeholders);
+  - the SOP's fix was rolled back or failed → a warning in "When not to do this";
+  - the fix kept being set back by Git / Argo CD / Helm → a permanent-fix note.
+- Nothing changes until an admin approves. SOPs kept in the product are updated
+  in place; SOPs from Git or ServiceNow get the updated file to commit there.
+  Every proposal and decision is audited.

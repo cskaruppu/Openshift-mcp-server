@@ -11667,3 +11667,10 @@ select.ist-chip { padding-right: 8px; }
 .dp-src.doc { background: #2f6fed14; color: #2f6fed; margin-left: 4px; }
 .dpi-k8s { margin-top: 14px; }
 .dpi-k8s summary { cursor: pointer; font-size: .82rem; color: var(--vc-ink-2, inherit); margin-bottom: 8px; }
+
+/* SOP library → proposed updates (additive) */
+.sop-prop { margin-bottom: 10px; border-color: #2f6fed55; }
+.sop-prop-item { border-top: 1px solid var(--vc-line); padding: 10px 0 4px; }
+.sop-prop-item:first-of-type { border-top: none; }
+.sop-prop-why { margin: 4px 0 8px; padding-left: 18px; font-size: .82rem; }
+.sop-prop .sop-diff .p { white-space: pre-wrap; }

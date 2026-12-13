@@ -155,6 +155,46 @@ export function DocDiagrams({ id, canManage = false, compact = false, onChanged 
   );
 }
 
+/* ───────────── SOP updates proposed from incidents ───────────── */
+
+const KIND = { "add-step": "add a step that worked", warning: "warn: this fix did not hold", "permanent-fix": "add the permanent fix (Git)" };
+function Proposals({ onChanged }) {
+  const [d, setD] = useState(null);
+  const [busy, setBusy] = useState(null);
+  const load = () => call("/api/sop-library/proposals").then(setD).catch(() => setD({ proposals: [] }));
+  useEffect(() => { load(); }, []);
+  const decide = async (p, approve) => {
+    setBusy(p.id);
+    try {
+      const r = await call(`/api/sop-library/proposals/${p.id}/decide`, { method: "POST", body: { approve } });
+      showToast(r.status === "applied" ? `${p.docId} updated` : r.status === "accepted" ? `Accepted — download the updated ${p.docId} and commit it to ${r.inSource && /^https?:/.test(r.inSource) ? "its Git repository" : "its source"}` : "Proposal rejected", "ok");
+      load(); onChanged?.();
+    } catch (e) { showToast(e.message, "err"); }
+    setBusy(null);
+  };
+  const open = (d?.proposals || []).filter((p) => p.status === "proposed");
+  if (!open.length) return null;
+  return (
+    <section className="vc-card sop-prop">
+      <div className="ny-k">SOP updates proposed from incidents <span>{open.length} waiting for the owner · nothing changes until approved</span></div>
+      {open.map((p) => (
+        <div key={p.id} className="sop-prop-item">
+          <div className="sop-h"><b>{p.docId}</b> <span className="gr-muted">{p.title}{p.owner ? ` · owner ${p.owner}` : ""} · from {p.incident}</span><span className="ny-sp" />
+            {p.kinds.map((k) => <span key={k} className="ist-st archived">{KIND[k] || k}</span>)}</div>
+          <ul className="sop-prop-why">{p.reasons.map((r, i) => <li key={i}>{r}</li>)}</ul>
+          {p.additions.map((a, i) => <div key={i} className="sop-diff"><div className="p">+ {a.section} · {a.text}</div></div>)}
+          <div className="kg-form">
+            {d.canManage && <button className="vc-btn primary sm" disabled={busy === p.id} onClick={() => decide(p, true)}>{["upload", "drafted"].includes(p.source) ? "Approve and update the SOP" : "Accept"}</button>}
+            {d.canManage && <button className="vc-btn ghost sm" disabled={busy === p.id} onClick={() => decide(p, false)}>Reject</button>}
+            <a className="vc-btn ghost sm" href={`/api/sop-library/proposals/${p.id}.md`}>Download updated .md</a>
+            {!["upload", "drafted"].includes(p.source) && <span className="gr-muted">This SOP comes from {p.source === "git" ? "Git" : "ServiceNow"}: commit the updated file there; the library picks it up at the next sync.</span>}
+          </div>
+        </div>
+      ))}
+    </section>
+  );
+}
+
 /* ───────────── Automation → Playbooks & rules → SOP library ───────────── */
 
 function DocView({ id, cluster, canManage, onClose, onChanged }) {
@@ -354,6 +394,7 @@ export default function SopLibrary({ cluster }) {
         <span className="ny-sp" />
         <span className="gr-muted">{d.sources.length ? `${d.sources.length} source${d.sources.length === 1 ? "" : "s"} · ${d.sources.map((x) => x.kind === "git" ? (x.repo || "").split("/").slice(-1)[0] : "ServiceNow").join(", ")}` : "No source connected"}{d.canManage ? " — Sources, above" : ""}</span>
       </div>
+      <Proposals onChanged={load} />
       {d.docs.length > 0 && <QualityStrip q={q} busy={qBusy} onRun={runQ} onOpen={() => setOpen("__quality")} />}
       <div className="ist-flt">
         {[["all", "All"], ["sop", "SOPs"], ["architecture", "Architecture"], ["service", "Service cards"], ["cluster", "Cluster cards"], ["restricted", "Restricted"], ["stale", "Out of date"], ["review", `Needs review${d.stats.review ? ` (${d.stats.review})` : ""}`], ["draft", "Drafts"]].map(([k, l]) => <button key={k} className={"ist-chip" + (filter === k ? " on" : "")} onClick={() => setFilter(k)}>{l}</button>)}

@@ -516,3 +516,60 @@ export function comparePlans(a, b) {
   const extra = b.steps.filter((x) => !x.quote || !A.has(`${x.quote.docId} ${x.quote.section}`)).map((x) => x.title).slice(0, 2);
   return { agrees: overlap >= 0.5, overlap: Math.round(overlap * 100), onlyOther: extra };
 }
+
+/* ───────────── SOP updates proposed from real incidents ───────────── */
+
+/** An SOP as Markdown (its front matter kept), with extra lines added under sections. */
+export function sopMarkdownWith(doc, additions = []) {
+  const head = doc.raw && /^---\n[\s\S]*?\n---\n/.exec(doc.raw)?.[0];
+  // No original text kept: rebuild the header from what was parsed (JSON values are valid YAML).
+  const j = (v) => JSON.stringify(v);
+  const meta = [["id", doc.id], ["title", doc.title], ["owner", doc.owner], ["type", doc.kind !== "sop" ? doc.kind : null], ["service", doc.service],
+    ["applies_to", doc.appliesTo?.length ? doc.appliesTo : null], ["services", doc.services?.length ? doc.services : null],
+    ["scope", doc.scope && (doc.scope.clusters?.length || doc.scope.namespaces?.length || doc.scope.openshift) ? Object.fromEntries(Object.entries(doc.scope).filter(([, v]) => (Array.isArray(v) ? v.length : v))) : null],
+    ["access", doc.access && doc.access.level !== "internal" ? doc.access : null], ["risk", doc.risk], ["reversible", doc.reversible], ["gitops", doc.gitops],
+    ["last_reviewed", new Date().toISOString().slice(0, 10)], ["review_every", doc.reviewEvery], ["related", doc.related?.length ? doc.related : null]];
+  const front = head || `---\n${meta.filter(([, v]) => v != null).map(([k, v]) => `${k}: ${j(v)}`).join("\n")}\n---\n`;
+  const body = (doc.sections || []).filter((x) => x.id !== "§D").map((x) => {
+    const add = additions.filter((a) => a.section === x.id).map((a) => a.text);
+    const h = x.level > 1 ? `${"#".repeat(x.level)} ${x.id.slice(1)}. ${x.heading}` : `# ${x.heading}`;
+    return [h, "", x.text.trim(), ...(add.length ? ["", ...add] : [])].join("\n");
+  }).join("\n\n");
+  return `${front}\n${body}\n`;
+}
+
+/**
+ * What an incident teaches an SOP it used. Three cases, each a proposed change
+ * for the owner to approve, never applied on its own:
+ *   - a verified fix the SOP does not contain → add it as a step (§3);
+ *   - the SOP's fix was rolled back or failed → a warning (§5);
+ *   - the fix kept being set back (Git / Argo CD / Helm owns the value) → a
+ *     permanent-fix note (§3), so the problem stops recurring.
+ * → { docId, kind, reasons, additions, key } | null
+ */
+export function sopUpdateFor(s = {}, doc = null) {
+  if (!doc || doc.kind !== "sop" || doc.status !== "current") return null;
+  const m = s.remediation || {};
+  const ph = (t = "") => String(t).split(s.target || "\u0000").join("{workload}").split(s.namespace || "\u0000").join("{namespace}");
+  const ref = `${s.incidentNumber || s.id}${s.resolvedAt || s.detectedAt ? `, ${String(s.resolvedAt || s.detectedAt).slice(0, 10)}` : ""}`;
+  const fixSec = (doc.sections || []).find((x) => /fix|resolution|remediation|procedure/i.test(x.heading || "") && !/rollback/i.test(x.heading || ""))?.id || "§3";
+  const warnSec = (doc.sections || []).find((x) => /when not|caution|warning/i.test(x.heading || ""))?.id || fixSec;
+  const docActions = new Set((doc.steps || []).map((x) => x.command && actionOf(fill(x.command, s))).filter(Boolean));
+  const rolledBack = (s.history || []).some((h) => h.to === "rolled_back" || h.to === "failed") || s.state === "rolled_back";
+  const setBack = (s.rca?.hypotheses || []).some((h) => h.id === "setback" && h.status === "confirmed");
+  const out = [];
+  if (s.verification?.ok && !s.selfHealed && !rolledBack && m.command && actionOf(m.command) && !docActions.has(actionOf(m.command))) {
+    out.push({ kind: "add-step", section: fixSec, reason: `A fix not in this SOP resolved ${ref} and was verified: ${m.description || actionOf(m.command).replace(/_/g, " ")}.`,
+      text: `${(doc.steps || []).filter((x) => x.section === fixSec).length + 1}. **Step:** ${ph(m.description || "Apply the fix")}\n   **Command:** \`${ph(m.command)}\`\n   **Verify:** ${ph(s.verification?.summary || "pods ready, no new restarts")}\n   **Why:** worked on ${ref}; ${ph(m.rationale || s.rca?.rootCause || "").slice(0, 200)}` });
+  }
+  if (rolledBack && m.command && docActions.has(actionOf(m.command))) {
+    out.push({ kind: "warning", section: warnSec, reason: `Following this SOP's fix did not hold on ${ref}: it was rolled back.`,
+      text: `- **Seen on ${ref}:** ${ph(m.description || "the fix")} was rolled back${s.verification?.summary ? ` (${ph(s.verification.summary)})` : ""}. Check the root cause before repeating it.` });
+  }
+  if (setBack) {
+    out.push({ kind: "permanent-fix", section: fixSec, reason: `On ${ref} the fix kept being set back: Git, Argo CD or Helm re-applies the old value.`,
+      text: `- **Permanent fix:** if Argo CD, Helm or a pipeline manages {workload}, make this change in Git (or the Helm values). A change made only on the cluster is set back at the next sync, and the incident returns (seen on ${ref}).` });
+  }
+  if (!out.length) return null;
+  return { docId: doc.id, title: doc.title, owner: doc.owner || null, incident: s.incidentNumber || s.id, sessionId: s.id, reasons: out.map((x) => x.reason), additions: out.map(({ section, text, kind }) => ({ section, text, kind })), kinds: out.map((x) => x.kind), key: `${doc.id}|${out.map((x) => x.kind).sort().join(",")}|${s.target || ""}` };
+}
