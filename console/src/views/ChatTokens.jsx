@@ -4,18 +4,19 @@ import { renderMarkdown } from "../utils/markdown";
 import { showToast } from "../store/toastStore";
 import ChatGraphCard from "../components/graph/ChatGraphCard";
 import GroundingCard, { strikeUnverified } from "../components/graph/GroundingCard";
+import { AssessmentCard } from "../components/upgrade/UpgradeAssessment";
 
 /* ------------------------------------------------------------------ */
 /*  Token parsing                                                       */
 /* ------------------------------------------------------------------ */
 
 const TOKEN_RE =
-  /@@(PREFLIGHT_REPORT|ITSM_FORM|ITSM_SUBMITTED|UPGRADE_EXECUTE|UPGRADE_PROGRESS|FIX_PROPOSAL|CLARIFY|POD_ISSUE|APPLY_BTN|SUMMARY|SCORE|GRADE|SEC_FIX_CMD|RIGHTSIZE|TRIAGE|VM_REQUEST|VIEW_MORE|VIEW_MORE_REC|PLAN|REASONING|KPI|KG_GRAPH|GROUNDING)\|([\s\S]*?)@@/;
+  /@@(PREFLIGHT_REPORT|ITSM_FORM|ITSM_SUBMITTED|UPGRADE_EXECUTE|UPGRADE_PROGRESS|FIX_PROPOSAL|CLARIFY|POD_ISSUE|APPLY_BTN|SUMMARY|SCORE|GRADE|SEC_FIX_CMD|RIGHTSIZE|TRIAGE|VM_REQUEST|VIEW_MORE|VIEW_MORE_REC|PLAN|REASONING|KPI|KG_GRAPH|GROUNDING|UPGRADE_ASSESSMENT)\|([\s\S]*?)@@/;
 
 const JSON_TOKENS = new Set([
   "PREFLIGHT_REPORT", "ITSM_FORM", "ITSM_SUBMITTED", "UPGRADE_EXECUTE", "UPGRADE_PROGRESS",
   "FIX_PROPOSAL", "CLARIFY", "PLAN", "REASONING", "RIGHTSIZE", "TRIAGE", "VM_REQUEST",
-  "KG_GRAPH", "GROUNDING",
+  "KG_GRAPH", "GROUNDING", "UPGRADE_ASSESSMENT",
 ]);
 
 function safeJson(raw) {
@@ -55,7 +56,7 @@ export function parseSegments(text) {
  *   - "narrow": plain prose — best reading line-length (~80 chars)
  * Priority: wide > medium > narrow.
  */
-const WIDE_TOKENS = new Set(["PREFLIGHT_REPORT", "UPGRADE_EXECUTE", "UPGRADE_PROGRESS", "VM_REQUEST", "KG_GRAPH"]);
+const WIDE_TOKENS = new Set(["PREFLIGHT_REPORT", "UPGRADE_EXECUTE", "UPGRADE_PROGRESS", "VM_REQUEST", "KG_GRAPH", "UPGRADE_ASSESSMENT"]);
 const CARD_TOKENS = new Set(["ITSM_FORM", "ITSM_SUBMITTED", "RIGHTSIZE", "TRIAGE", "FIX_PROPOSAL", "CLARIFY", "POD_ISSUE"]);
 
 export function computeResponseWidth(text) {
@@ -134,6 +135,7 @@ function TokenCard({ type, data, cluster, onQuery, onItsmSubmitted }) {
     case "ITSM_SUBMITTED":   return data ? <ITSMSubmitted info={data} cluster={cluster} onQuery={onQuery} /> : null;
     case "UPGRADE_EXECUTE":  return data ? <UpgradeExecuteCard data={data} cluster={cluster} onQuery={onQuery} /> : null;
     case "UPGRADE_PROGRESS": return data ? <UpgradeProgressCard data={data} cluster={cluster} onQuery={onQuery} /> : null;
+    case "UPGRADE_ASSESSMENT": return data ? <AssessmentCard data={data} cluster={cluster} onQuery={onQuery} /> : null;
     case "FIX_PROPOSAL":     return data ? <FixProposal diag={data} cluster={cluster} /> : null;
     case "CLARIFY":          return data ? <ClarifyCard data={data} onQuery={onQuery} /> : null;
     case "SEC_FIX_CMD":      return <SecFixCmd cmd={data} cluster={cluster} />;

@@ -1147,6 +1147,106 @@ async function changeRiskRoute(req, res, url, cluster, who) {
   return sendJson(res, 404, { error: "Unknown change-risk action" });
 }
 
+/**
+ * Upgrade impact assessments (AI Chat card + side panel). Persistent: a change
+ * waiting days for CAB keeps its assessment, card and status.
+ *   GET  /api/upgrade/assessments                 list for the cluster (sidebar)
+ *   POST /api/upgrade/assessments                 run {targetVersion, conversationId}
+ *   GET  /api/upgrade/assessments/:id             full report (refreshes the change status)
+ *   POST /api/upgrade/assessments/:id/rerun       run again for the same target
+ *   POST /api/upgrade/assessments/:id/change      raise the ServiceNow change with the impact
+ *   GET  /api/upgrade/assessments/:id/report.html printable report (Print → PDF)
+ *   GET  /api/upgrade/assessments/:id/vms.csv | apps.csv
+ */
+async function upgradeAssessmentDeps(cluster) {
+  const { runPreflightChecks } = await import("./tools/upgrade-preflight.js");
+  const KG = await import("./services/knowledge-graph/index.js");
+  return {
+    get: (p) => inCluster(cluster, () => ocpGet(p)),
+    preflight: (t, f) => inCluster(cluster, () => Promise.race([runPreflightChecks(t, f), new Promise((_, rej) => setTimeout(() => rej(new Error("Preflight timed out")), Number(process.env.PREFLIGHT_TIMEOUT_MS) || 90000))])),
+    callersFor: KG.enabled() ? async (ns, name) => (await KG.ask(cluster, "depends", { ns, name })).callers.map((c) => c.name) : null,
+  };
+}
+async function upgradeSnow() {
+  const SN = await import("./utils/servicenow-client.js");
+  return { configured: !!process.env.SERVICENOW_INSTANCE, create: SN.createChangeRequest, attach: SN.attachFile, getRecord: SN.getRecord };
+}
+async function upgradeAssessmentRoute(req, res, url, cluster, who) {
+  const FLOW = await import("./services/upgrade-assessment-flow.js");
+  const STORE = await import("./services/upgrade-assessment-store.js");
+  const UI = await import("./services/upgrade-impact.js");
+  const ck = clusterKeyOf(cluster);
+  try {
+    if (url.pathname === "/api/upgrade/assessments") {
+      if (req.method === "GET") return sendJson(res, 200, { assessments: await STORE.listAssessments({ cluster: ck, limit: Number(url.searchParams.get("limit")) || 30 }) });
+      if (req.method !== "POST") return sendJson(res, 405, { error: "Method not allowed" });
+      const b = await readJsonBody(req).catch(() => ({}));
+      const t = String(b.targetVersion || "").trim();
+      if (!/^\d+\.\d+\.\d+$/.test(t)) return sendJson(res, 400, { error: "targetVersion must look like 4.17.12" });
+      const rec = await FLOW.runAssessment({ cluster: ck, targetVersion: t, conversationId: b.conversationId || null, by: who, ...(await upgradeAssessmentDeps(cluster)) });
+      logAuditTrailEvent({ type: "action_taken", severity: "info", title: `Upgrade assessment ${rec.id}: ${ck} → ${t} (${rec.verdict}, ${rec.score})`, details: { id: rec.id }, username: who, source: "ai-ops" });
+      return sendJson(res, 200, rec);
+    }
+    const m = url.pathname.match(/^\/api\/upgrade\/assessments\/(UPG-\d{4}-\d{4,})(?:\/(rerun|change|report\.html|vms\.csv|apps\.csv))?$/);
+    if (!m) return sendJson(res, 404, { error: "Unknown assessment action" });
+    let rec = await STORE.getAssessment(m[1]);
+    if (!rec || rec.cluster !== ck) return sendJson(res, 404, { error: "Assessment not found for this cluster" });
+    const action = m[2] || null;
+    if (!action && req.method === "GET") {
+      if (rec.change?.sysId && Date.now() - Date.parse(rec.change.updatedAt || 0) > 60_000) rec = await FLOW.refreshChange(rec.id, { getRecord: (await upgradeSnow()).getRecord }).catch(() => rec);
+      return sendJson(res, 200, rec);
+    }
+    if (action === "report.html") { const h = UI.reportHtml(rec); res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Content-Length": Buffer.byteLength(h) }); return res.end(h); }
+    if (action === "vms.csv" || action === "apps.csv") {
+      const body = action === "vms.csv" ? UI.vmCsv(rec) : UI.appCsv(rec);
+      res.writeHead(200, { "Content-Type": "text/csv; charset=utf-8", "Content-Disposition": `attachment; filename="${rec.id}-${action === "vms.csv" ? "vm" : "app"}-impact.csv"` });
+      return res.end(body);
+    }
+    if (req.method !== "POST") return sendJson(res, 405, { error: "Method not allowed" });
+    if (!checkPermission(req, "write")) return sendJson(res, 403, { error: "Operators only" });
+    const b = await readJsonBody(req).catch(() => ({}));
+    if (action === "rerun") {
+      const next = await FLOW.runAssessment({ cluster: ck, targetVersion: rec.targetVersion, conversationId: rec.conversationId, by: who, ...(await upgradeAssessmentDeps(cluster)) });
+      return sendJson(res, 200, next);
+    }
+    if (action === "change") {
+      const out = await FLOW.raiseChange(rec.id, { snow: await upgradeSnow(), who, startDate: String(b.startDate || ""), endDate: String(b.endDate || "") });
+      logAuditTrailEvent({ type: "action_taken", severity: "info", title: `Change ${out.change?.number || ""} raised from upgrade assessment ${rec.id}`, details: { id: rec.id, change: out.change?.number }, username: who, source: "ai-ops" });
+      return sendJson(res, 200, out);
+    }
+    return sendJson(res, 404, { error: "Unknown assessment action" });
+  } catch (e) {
+    return sendJson(res, e.status || 500, { error: e.message });
+  }
+}
+
+/** Automatic re-runs: the night before an approved window, and when a newer patch appears. Posts into the chat. */
+async function pollUpgradeAssessments() {
+  try {
+    const FLOW = await import("./services/upgrade-assessment-flow.js");
+    const STORE = await import("./services/upgrade-assessment-store.js");
+    const list = await STORE.listAssessments({ limit: 100 });
+    const snow = await upgradeSnow();
+    for (const a of list.filter((x) => x.status === "current" && x.change?.sysId && !["closed", "rejected"].includes(x.change.status))) {
+      await FLOW.refreshChange(a.id, { getRecord: snow.getRecord }).catch(() => {});
+    }
+    const fresh = await STORE.listAssessments({ limit: 100 });
+    const updates = {};
+    for (const c of [...new Set(fresh.filter((x) => x.status === "current").map((x) => x.cluster))]) {
+      const cv = await inCluster(c, () => ocpGet("/apis/config.openshift.io/v1/clusterversions/version")).catch(() => null);
+      updates[c] = (cv?.status?.availableUpdates || []).map((u) => u.version);
+    }
+    const { addMessage } = await import("./services/chat-history.js");
+    for (const d of FLOW.dueReruns(fresh, { updates, beforeHours: Number(process.env.UPGRADE_RERUN_BEFORE_HOURS) || 24 })) {
+      try {
+        const rec = await FLOW.runAssessment({ cluster: d.cluster, targetVersion: d.targetVersion, auto: d.reason, by: "automatic", ...(await upgradeAssessmentDeps(d.cluster)) });
+        if (rec.conversationId) await addMessage(rec.conversationId, { role: "assistant", content: FLOW.rerunMessage(rec, d.reason), provider: "built-in", cluster: d.cluster }).catch(() => {});
+        console.log(`[upgrade-assessment] ${d.reason} re-run ${rec.id} for ${d.cluster} → ${d.targetVersion}`);
+      } catch (e) { console.error(`[upgrade-assessment] re-run ${d.cluster} → ${d.targetVersion}: ${e.message}`); }
+    }
+  } catch (e) { console.error("[upgrade-assessment] poll:", e.message); }
+}
+
 /** Pre-deployment checks: runs, settings (Enforce needs a second admin), override, apply the safe value, undo. */
 async function precheckRoute(req, res, url, cluster, who) {
   const PC = await import("./services/precheck.js");
@@ -10793,6 +10893,12 @@ spec:
       return;
     }
 
+    // Upgrade impact assessments (persistent; AI Chat card and side panel)
+    if (url.pathname === "/api/upgrade/assessments" || url.pathname.startsWith("/api/upgrade/assessments/")) {
+      const who = req.user?.name || (getAuthMode() === "none" ? "admin" : "operator");
+      return await upgradeAssessmentRoute(req, res, url, requestedCluster(url), who);
+    }
+
     // Upgrade report download (DOCX)
     if (req.method === "GET" && url.pathname === "/api/upgrade/report") {
       try {
@@ -13866,6 +13972,8 @@ spec:
   }
 
   _upgradePollTimer = setInterval(pollUpgradeSessions, UPGRADE_POLL_INTERVAL);
+  // Upgrade assessments: follow change approval and re-run before the window / on a new patch (every 30 min).
+  setInterval(pollUpgradeAssessments, Number(process.env.UPGRADE_ASSESSMENT_POLL_MS) || 30 * 60_000).unref?.();
 
   // ── Autonomous incident loop ────────────────────────────────────────────
   // Runs the threshold detector on a schedule and (a) closes incidents whose

@@ -16100,6 +16100,25 @@ export async function handleChatAPI(req, res) {
       return json(res, 200, { reply: vmReply, provider, contextKeys: ["viewMore"], cached: false, conversationId });
     }
 
+    // ---- Follow-up about the upgrade assessment open in the side panel ----
+    // "why will db-vm-01 restart?", "what happens to redis-cart?", "how long is the window?"
+    // Answered from the saved assessment, so the answer matches the report exactly.
+    if (body.upgradeAssessmentId) {
+      try {
+        const { getAssessment } = await import("./upgrade-assessment-store.js");
+        const { answerFromAssessment } = await import("./upgrade-assessment-flow.js");
+        const rec = await getAssessment(String(body.upgradeAssessmentId));
+        const ans = rec ? answerFromAssessment(rec, userMessage) : null;
+        if (ans) {
+          const provider = "built-in";
+          if (conversationId) histAddMessage(conversationId, { role: "assistant", content: ans, provider }).catch(() => {});
+          const wantsStreamUA = body.stream === true || (req.headers.accept || "").includes("text/event-stream");
+          if (wantsStreamUA) { sseStart(res); sseSend(res, { stage: "querying" }); sseSend(res, { delta: ans }); sseSend(res, { done: true, provider, conversationId }); sseEnd(res); return; }
+          return json(res, 200, { reply: ans, provider, contextKeys: ["upgrade-assessment", rec.id], cached: false, conversationId });
+        }
+      } catch (e) { console.warn("[chat-api] assessment follow-up:", e.message); }
+    }
+
     // ---- Knowledge graph questions: answered from this cluster's graph ----
     // "what breaks if worker-2 goes down?", "why does bob have cluster-admin?",
     // "which CVEs are exploitable?", "AI-BOM for llama-31-8b". Names must exist
@@ -17351,7 +17370,24 @@ export async function handleChatAPI(req, res) {
           const preflightReport = await runPreflightWithTimeout(targetVer, currentVer || undefined);
           cachePreflightReport(conversationId, preflightReport);
           const reportToken = `@@PREFLIGHT_REPORT|${JSON.stringify(lightPreflightReport(preflightReport)).replace(/@@/g, "@ @")}@@`;
-          const reply = reportToken;
+          // Persistent impact assessment (VMs, applications, operator order) on top of the 22 checks.
+          // Saved with an ID, so the card, sidebar entry and change status survive the CAB wait.
+          let assessmentToken = "";
+          try {
+            const FLOW = await import("./upgrade-assessment-flow.js");
+            const KG = await import("./knowledge-graph/index.js");
+            const ck = String(_remoteClusterContext?.clusterName || _chatCluster || "local").toLowerCase();
+            const rec = await FLOW.runAssessment({
+              cluster: ck === String(SELF_CLUSTER_NAME || "").toLowerCase() ? "local" : ck,
+              targetVersion: targetVer, fromVersion: currentVer || preflightReport?.fromVersion || "", conversationId, by: body.user || null,
+              get: (p) => ocpGet(p), preflight: async () => preflightReport,
+              callersFor: KG.enabled() ? async (ns, name) => (await KG.ask(ck, "depends", { ns, name })).callers.map((c) => c.name) : null,
+            });
+            assessmentToken = `${FLOW.assessmentToken(rec)}\n\n`;
+          } catch (e) {
+            console.warn("[chat-api] upgrade impact assessment failed:", e.message);
+          }
+          const reply = `${assessmentToken}${reportToken}`;
           const provider = "built-in";
           if (conversationId) {
             histAddMessage(conversationId, { role: "assistant", content: reply, provider }).catch(() => {});

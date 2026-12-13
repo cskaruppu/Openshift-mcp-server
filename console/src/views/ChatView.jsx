@@ -5,6 +5,7 @@ import { clusterUrl } from "../api/client";
 import { showToast } from "../store/toastStore";
 import { ChatMessageBody, computeResponseWidth } from "./ChatTokens";
 import DeeperAnswer from "../components/DeeperAnswer";
+import { AssessmentPanel, AssessmentSidebar } from "../components/upgrade/UpgradeAssessment";
 
 const PROVIDER_META = {
   private:   { icon: "PA", color: "#1559b4",  label: "Private AI",        desc: "Auto-routed · your GPUs" },
@@ -191,6 +192,14 @@ export function ChatView() {
   const [stage, setStage] = useState("");
   const [completedStages, setCompletedStages] = useState(new Set());
   const [sidebarSearch, setSidebarSearch] = useState("");
+  // Upgrade assessment open in the side panel (chat follow-ups are answered from it).
+  const [upaId, setUpaId] = useState(null);
+  useEffect(() => {
+    const on = (e) => setUpaId(e.detail?.id || null);
+    window.addEventListener("upa:open", on);
+    return () => window.removeEventListener("upa:open", on);
+  }, []);
+  useEffect(() => { setUpaId(null); }, [cluster]);
   const [toolCalls, setToolCalls] = useState([]);
   const [toolProgress, setToolProgress] = useState("");
   const [followUps, setFollowUps] = useState([]);
@@ -689,7 +698,7 @@ export function ChatView() {
       const res = await fetch(clusterUrl("/api/chat", cluster), {
         method: "POST",
         headers: { "Content-Type": "application/json", Accept: "text/event-stream", "X-Cluster-Context": cluster },
-        body: JSON.stringify({ message: msg, conversationId: conv.conversationId, stream: true, provider: wireProvider, cluster, history: conv.messages.slice(-10).map(m => ({ role: m.role, content: m.text || m.content || "" })) }),
+        body: JSON.stringify({ message: msg, conversationId: conv.conversationId, stream: true, provider: wireProvider, cluster, upgradeAssessmentId: upaId || undefined, history: conv.messages.slice(-10).map(m => ({ role: m.role, content: m.text || m.content || "" })) }),
         signal: ctrl.signal,
       });
 
@@ -1030,6 +1039,7 @@ export function ChatView() {
           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
           <input type="text" placeholder="Search chats" value={sidebarSearch} onChange={(e) => setSidebarSearch(e.target.value)} />
         </div>
+        <AssessmentSidebar cluster={cluster} activeId={upaId} />
         <div className="ac-sidebar-list">
           {totalChats === 0 && (
             <div className="ac-sidebar-empty">
@@ -1450,6 +1460,9 @@ export function ChatView() {
           </div>
         </div>
       </div>
+
+      {/* ── Upgrade assessment report (opened from a chat card or the sidebar) ── */}
+      {upaId && <AssessmentPanel id={upaId} cluster={cluster} onClose={() => setUpaId(null)} />}
 
       {/* ── Right Panel: workload confirmations only ──
          CR / ServiceNow lifecycle lives in Audit → Change Requests (single

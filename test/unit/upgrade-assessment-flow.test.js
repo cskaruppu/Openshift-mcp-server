@@ -1,0 +1,119 @@
+import { describe, it, beforeEach } from "node:test";
+import assert from "node:assert/strict";
+import { runAssessment, raiseChange, refreshChange, changeStatusOf, dueReruns, rerunMessage, assessmentToken } from "../../src/services/upgrade-assessment-flow.js";
+import * as STORE from "../../src/services/upgrade-assessment-store.js";
+
+const cluster = {
+  "/apis/config.openshift.io/v1/clusterversions/version": { status: { desired: { version: "4.16.21" } } },
+  "/apis/kubevirt.io/v1": { kind: "APIResourceList" },
+  "/apis/kubevirt.io/v1/virtualmachineinstances": { items: [
+    { metadata: { name: "web-1", namespace: "apps" }, spec: { evictionStrategy: "LiveMigrate", domain: { memory: { guest: "4Gi" } } }, status: { phase: "Running", nodeName: "w1", conditions: [{ type: "LiveMigratable", status: "True" }] } },
+    { metadata: { name: "db-vm-01", namespace: "fin" }, spec: { evictionStrategy: "LiveMigrateIfPossible", domain: { memory: { guest: "8Gi" } } }, status: { phase: "Running", nodeName: "w2", conditions: [{ type: "LiveMigratable", status: "False", reason: "DisksNotLiveMigratable" }] } },
+  ] },
+  "/api/v1/nodes": { items: [
+    { metadata: { name: "w1", labels: { "node-role.kubernetes.io/worker": "" } }, spec: {}, status: { allocatable: { memory: "64Gi" }, conditions: [{ type: "Ready", status: "True" }] } },
+    { metadata: { name: "w2", labels: { "node-role.kubernetes.io/worker": "" } }, spec: {}, status: { allocatable: { memory: "64Gi" }, conditions: [{ type: "Ready", status: "True" }] } },
+  ] },
+  "/apis/apps/v1/deployments": { items: [{ metadata: { name: "redis-cart", namespace: "shop" }, spec: { replicas: 1, selector: { matchLabels: { app: "redis-cart" } } }, status: { readyReplicas: 1 } }] },
+};
+const get = async (p) => { const k = Object.keys(cluster).find((x) => p === x || p.startsWith(`${x}?`)); if (!k) throw new Error("404"); return cluster[k]; };
+const preflight = async () => ({ summary: { total: 22, pass: 22, warning: 0, fail: 0 }, checks: [], allOLMOperators: [] });
+
+describe("upgrade assessment flow", () => {
+  beforeEach(() => STORE._resetStore());
+
+  it("runs, saves with an ID, and links callers from the knowledge graph", async () => {
+    const rec = await runAssessment({ cluster: "cluster01", targetVersion: "4.17.12", conversationId: "conv-1", get, preflight, callersFor: async () => ["cartservice"] });
+    assert.match(rec.id, /^UPG-\d{4}-\d{4}$/);
+    assert.equal(rec.fromVersion, "4.16.21");
+    assert.equal(rec.verdict, "ready_with_impact");
+    assert.equal(rec.vm.restart[0].name, "db-vm-01");
+    assert.deepEqual(rec.apps.affected[0].callers, ["cartservice"]);
+    assert.equal(rec.conversationId, "conv-1");
+    assert.equal((await STORE.getAssessment(rec.id)).id, rec.id);
+    assert.equal(assessmentToken(rec), `@@UPGRADE_ASSESSMENT|{"id":"${rec.id}","cluster":"cluster01","targetVersion":"4.17.12"}@@`);
+  });
+
+  it("requires a target version", async () => {
+    await assert.rejects(runAssessment({ get, preflight }), /target version/);
+  });
+
+  it("raises the change with impact text and attachments, then follows approval", async () => {
+    const rec = await runAssessment({ cluster: "c1", targetVersion: "4.17.12", get, preflight });
+    let sent = null; const attached = [];
+    const snow = { configured: true, create: async (p) => { sent = p; return { result: { number: "CHG0031207", sys_id: "abc", state: "-4" } }; }, attach: async (_t, _s, name) => attached.push(name) };
+    const out = await raiseChange(rec.id, { snow, who: "karuppu" });
+    assert.equal(out.change.number, "CHG0031207");
+    assert.equal(out.change.status, "pending");
+    assert.equal(out.change.state, "Assess");
+    assert.match(sent.description, /db-vm-01/);
+    assert.match(sent.shortDescription, new RegExp(rec.id));
+    assert.match(sent.backoutPlan, /does not support version downgrade/);
+    assert.equal(attached.length, 3);
+    // Raising twice returns the same change.
+    assert.equal((await raiseChange(rec.id, { snow })).change.number, "CHG0031207");
+    // CAB approves; the status persists on the assessment.
+    const approved = await refreshChange(rec.id, { getRecord: async () => ({ result: { state: "-2", approval: "approved", start_date: "2026-12-15 02:00:00" } }) });
+    assert.equal(approved.change.status, "approved");
+    assert.equal(approved.change.plannedStart, "2026-12-15 02:00:00");
+    assert.equal((await STORE.getAssessment(rec.id)).change.status, "approved");
+  });
+
+  it("saves locally when ServiceNow is not connected, and refuses a blocked assessment", async () => {
+    const rec = await runAssessment({ cluster: "c1", targetVersion: "4.17.12", get, preflight });
+    const out = await raiseChange(rec.id, { snow: { configured: false } });
+    assert.equal(out.change.status, "local");
+    assert.match(out.change.number, /^LOCAL-UPG-/);
+    const blocked = await STORE.saveAssessment({ ...rec, id: undefined, targetVersion: "4.17.13", verdict: "blocked" });
+    await assert.rejects(raiseChange(blocked.id, { snow: { configured: false } }), /blockers/);
+  });
+
+  it("maps ServiceNow states", () => {
+    assert.equal(changeStatusOf({ state: "-4" }).status, "pending");
+    assert.equal(changeStatusOf({ state: "-3", approval: "approved" }).status, "approved");
+    assert.equal(changeStatusOf({ state: "4" }).status, "rejected");
+    assert.equal(changeStatusOf({ approval: "rejected" }).status, "rejected");
+    assert.equal(changeStatusOf({ state: "3" }).status, "closed");
+  });
+
+  it("schedules a re-run before the window and on a newer patch, once", () => {
+    const now = Date.parse("2026-12-14T02:30:00Z");
+    const list = [
+      { id: "UPG-2026-0001", cluster: "c1", targetVersion: "4.17.12", status: "current", change: { status: "approved", plannedStart: "2026-12-15 02:00:00" } },
+      { id: "UPG-2026-0002", cluster: "c2", targetVersion: "4.16.30", status: "current", change: null },
+      { id: "UPG-2026-0003", cluster: "c3", targetVersion: "4.17.12", status: "current", auto: "before-window", change: { status: "approved", plannedStart: "2026-12-15 02:00:00" } },
+      { id: "UPG-2026-0004", cluster: "c4", targetVersion: "4.17.12", status: "superseded", change: { status: "approved", plannedStart: "2026-12-15 02:00:00" } },
+    ];
+    const due = dueReruns(list, { now, updates: { c2: ["4.16.31", "4.16.32", "4.17.1"] } });
+    assert.deepEqual(due, [
+      { id: "UPG-2026-0001", cluster: "c1", targetVersion: "4.17.12", reason: "before-window" },
+      { id: "UPG-2026-0002", cluster: "c2", targetVersion: "4.16.32", reason: "new-version" },
+    ]);
+    // Window more than a day away: not yet.
+    assert.equal(dueReruns(list.slice(0, 1), { now: Date.parse("2026-12-13T00:00:00Z") }).length, 0);
+  });
+
+  it("answers follow-ups from the open report, and only about what is in it", async () => {
+    const { answerFromAssessment } = await import("../../src/services/upgrade-assessment-flow.js");
+    const rec = await runAssessment({ cluster: "c1", targetVersion: "4.17.12", get, preflight, callersFor: async () => ["cartservice"] });
+    assert.match(answerFromAssessment(rec, "why will db-vm-01 restart?"), /will restart.*ReadWriteOnce/s);
+    assert.match(answerFromAssessment(rec, "and web-1?"), /live-migrates/);
+    assert.match(answerFromAssessment(rec, "what happens to redis-cart during the upgrade?"), /Single replica.*cartservice/s);
+    assert.match(answerFromAssessment(rec, "how long is the window?"), /Window needed/);
+    assert.equal(answerFromAssessment(rec, "show me pods in kube-system"), null);
+  });
+
+  it("a re-run supersedes, keeps the change and lists what changed", async () => {
+    const a = await runAssessment({ cluster: "c1", targetVersion: "4.17.12", conversationId: "conv-9", get, preflight });
+    await STORE.updateAssessment(a.id, { change: { number: "CHG1", status: "approved" } });
+    cluster["/apis/apps/v1/deployments"].items[0].spec.replicas = 2;
+    const b = await runAssessment({ cluster: "c1", targetVersion: "4.17.12", auto: "before-window", get, preflight });
+    cluster["/apis/apps/v1/deployments"].items[0].spec.replicas = 1;
+    assert.equal(b.supersedes, a.id);
+    assert.equal(b.change.number, "CHG1");
+    assert.equal(b.conversationId, "conv-9");
+    assert.ok(b.changes.some((c) => /redis-cart/.test(c.item) && c.kind === "fixed"));
+    assert.match(rerunMessage(b, "before-window"), /Re-assessed before the change window \(CHG1\)/);
+    assert.match(rerunMessage(b, "before-window"), /@@UPGRADE_ASSESSMENT\|/);
+  });
+});
