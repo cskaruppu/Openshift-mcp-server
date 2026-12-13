@@ -1997,7 +1997,8 @@ export async function autoPromoteDetections(detections = [], { cluster = "local"
   for (const d of detections) {
     if (!d.autoTicketEligible) { skipped.push({ signature: d.signature, why: d.autoTicketBlockedBy || "not-eligible" }); continue; }
     if (managed.has(d.signature) || managed.has(problemOf(d.signature))) { skipped.push({ signature: d.signature, why: "already-managed" }); continue; }
-    if (!ticketBudgetAvailable()) { skipped.push({ signature: d.signature, why: "rate-limited" }); continue; }
+    // The hourly ticket limit holds back ServiceNow tickets, not incidents: the incident is still
+    // raised and shown (with "No ticket — rate limit reached"), and its ticket is retried later.
     try {
       const s = await promoteDetection(d, { cluster, actor: "auto-detect", unattended: true });
       promoted.push({ signature: d.signature, sessionId: s.id, state: s.state, incidentNumber: s.incidentNumber || null });

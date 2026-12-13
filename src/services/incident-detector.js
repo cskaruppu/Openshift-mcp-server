@@ -101,7 +101,9 @@ const chronicHours = () => parseInt(process.env.INCIDENT_CHRONIC_HOURS || "24", 
 
 // Only these severities are eligible for UNATTENDED ticket creation. Everything
 // else is still detected and can be promoted by hand.
-const autoSeverityFloor = () => (process.env.INCIDENT_AUTO_SEVERITY_FLOOR || "SEV-2").toUpperCase();
+// SEV-1 to SEV-3 open an incident on their own (image pull, not ready, pending, volume issues are SEV-3);
+// SEV-4/5 stay as signals. INCIDENT_AUTO_SEVERITY_FLOOR=SEV-2 keeps only the serious ones.
+const autoSeverityFloor = () => (process.env.INCIDENT_AUTO_SEVERITY_FLOOR || "SEV-3").toUpperCase();
 
 // Should current restart velocity override the age-based chronic classification?
 // On by default: an actively churning workload is a live incident, not a Problem.
