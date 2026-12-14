@@ -719,11 +719,17 @@ async function sopPlanFor(s, { ai = true } = {}) {
   const LIB = await import("./services/sop-library.js");
   const RAG = await import("./services/sop-rag.js");
   const ORCH = await import("./services/incident-orchestrator.js");
-  const docs = await LIB.listDocuments();
+  const SIG = await import("./services/sop-signatures.js");
+  const LP = await import("./services/log-patterns.js");
+  // SOPs with their active log signatures; the incident's new / surging log templates.
+  const docs = await SIG.withSignatures(await LIB.listDocuments());
+  const templates = (s.rca?.logPatterns?.changed || []).filter((t) => t.status === "new" || t.status === "surging");
+  const common = templates.length ? await LP.commonTemplates(s.cluster).catch(() => new Set()) : new Set();
   const version = await clusterVersionOf(s.cluster).catch(() => null);
   const deps = s.namespace && s.target ? await dependsCached(s.cluster, s.namespace, s.target).catch(() => null) : null;
   const graphNames = [...(deps?.callers || []).map((c) => c.name), ...(deps?.calls || []).map((c) => c.name || c.workload), deps?.workload?.name].filter(Boolean);
-  const r = await RAG.retrieve(s, { docs, vectors: await LIB.vectorsOf(), embed: await sopEmbedFn(), rerank: sopRerankFn(), graph: { names: graphNames }, cluster: s.cluster, version });
+  const r = await RAG.retrieve(s, { docs, vectors: await LIB.vectorsOf(), embed: await sopEmbedFn(), rerank: sopRerankFn(), graph: { names: graphNames }, cluster: s.cluster, version, templates, common });
+  if (r.match?.template?.exact && r.match.sop) await SIG.recordMatch(r.match.sop, r.match.template.signatureId, s.incidentNumber || s.id).catch(() => {});
   const proven = RAG.provenOf(s, await ORCH.listSessions({}), sameCluster);
   let workloadExists = null;
   const plural = { deployment: "deployments", statefulset: "statefulsets", daemonset: "daemonsets" }[String(s.remediation?.workloadKind || "deployment").toLowerCase()];
@@ -752,7 +758,7 @@ async function sopPlanFor(s, { ai = true } = {}) {
     else if (p2) { aiPlan = p2; engine = other.engine; model = other.model; }
     if (p1 && p2) { const c = RAG.comparePlans(p1, p2); second = { engine: other.engine, model: other.model, ...c, summary: p2.summary }; }
   }
-  const plan = { ...RAG.planFix(s, { hits: r.hits, docs, proven, workloadExists, version, ai: aiPlan }), retrieval: { method: r.method, considered: r.considered, query: r.query.slice(0, 200), match: r.match, requeried: !!r.requeried },
+  const plan = { ...RAG.planFix(s, { hits: r.hits, docs, proven, workloadExists, version, ai: aiPlan }), retrieval: { method: r.method, considered: r.considered, query: r.query.slice(0, 200), match: r.match, requeried: !!r.requeried, signals: r.signals || [] },
     engine: aiPlan ? engine : "SOP", model, secondOpinion: second, restricted: ctx.restricted, confidential: conf.length ? conf : undefined, guard, library: LIB.libraryVersion() };
   if (second && !second.agrees) { plan.confidence.penalties.push({ points: 5, why: `${second.engine === "azure" ? "Azure OpenAI" : "the second model"} planned it differently` }); plan.confidence.total = Math.max(0, plan.confidence.total - 5); }
   await ORCH.saveInsights(s.id, { sopPlan: plan });
@@ -830,6 +836,15 @@ async function sopUpdatesFromIncidents() {
     const docId = (x.sopPlan.sources || []).find((y) => y.kind === "sop")?.docId;
     const doc = docId ? await LIB.getDocument(docId) : null;
     const p = RAG.sopUpdateFor(x, doc);
+    // Verified fix: the incident's new log templates are proposed as signatures of the SOP (a person approves).
+    if (doc && x.resolvedAt && !["rolled_back", "failed"].includes(x.state) && (x.rca?.logPatterns?.changed || []).some((t) => t.status === "new")) {
+      try {
+        const SIG = await import("./services/sop-signatures.js");
+        const LP = await import("./services/log-patterns.js");
+        const got = await SIG.propose(doc, x.rca.logPatterns.changed, { incident: x.incidentNumber || x.id, common: await LP.commonTemplates(x.cluster) });
+        if (got.length) logAuditTrailEvent({ type: "action_taken", severity: "info", title: `${got.length} log signature(s) proposed for SOP ${docId} from ${x.incidentNumber || x.id}`, details: { templates: got.map((g) => g.template) }, username: "system", source: "sop-library" });
+      } catch (e) { console.error("[sop-signatures]", e.message); }
+    }
     if (p && !list.some((y) => y.key === p.key && y.status === "proposed")) {
       list.push({ ...p, id: `upd-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`, status: "proposed", at: new Date().toISOString(), source: doc.source });
       added++;
@@ -5114,6 +5129,18 @@ async function startSSE() {
           }
           return sendJson(res, 405, { error: "Method not allowed" });
         }
+        // Log signatures of an SOP: approve / reject a proposed one, remove or restore an active one.
+        const sg = url.pathname.match(/^\/api\/sop-library\/doc\/([^/]+?)\/signatures\/(T[0-9a-f]{10})$/);
+        if (sg && req.method === "POST") {
+          if (!checkPermission(req, "write")) return sendJson(res, 403, { error: "Operators only" });
+          const doc = await LIB.getDocument(decodeURIComponent(sg[1]));
+          if (!doc || !GUARD.canRead(doc, reader)) return sendJson(res, 404, { error: "Document not found" });
+          const b = await readJsonBody(req).catch(() => ({}));
+          const SIG = await import("./services/sop-signatures.js");
+          const out = await SIG.decide(doc, sg[2], { action: String(b.action || ""), by: who });
+          logAuditTrailEvent({ type: "action_taken", severity: "info", title: `SOP ${doc.id} log signature ${sg[2]}: ${b.action}`, details: { template: out.template }, username: who, source: "sop-library" });
+          return sendJson(res, 200, { signature: out, signatures: await SIG.signaturesOf(doc) });
+        }
         const dm = url.pathname.match(/^\/api\/sop-library\/doc\/([^/]+?)(\.md)?(\/check|\/decide)?$/);
         if (dm) {
           const id = decodeURIComponent(dm[1]);
@@ -5138,7 +5165,10 @@ async function startSSE() {
             if (doc.source === "git" || doc.source === "servicenow") return sendJson(res, 400, { error: "Remove it from its source; it leaves the library at the next sync" });
             return sendJson(res, 200, { ok: await LIB.deleteDocument(id) });
           }
-          if (!dm[3] && req.method === "GET") return sendJson(res, 200, { ...doc, chunks: undefined, raw: undefined, drift: _sopDrift.get(`${id}|${clusterKeyOf(cluster)}`) || null });
+          if (!dm[3] && req.method === "GET") {
+            const SIG = await import("./services/sop-signatures.js");
+            return sendJson(res, 200, { ...doc, chunks: undefined, raw: undefined, drift: _sopDrift.get(`${id}|${clusterKeyOf(cluster)}`) || null, signatures: await SIG.signaturesOf(doc).catch(() => doc.signatures || []) });
+          }
           return sendJson(res, 405, { error: "Method not allowed" });
         }
         return sendJson(res, 404, { error: "Not found" });

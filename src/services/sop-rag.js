@@ -17,6 +17,7 @@
  */
 
 import { usableFor, fence, FENCE_RULE, checkAiText } from "./sop-guard.js";
+import { signatureScores } from "./log-templates.js";
 
 const STOP = new Set("a an the and or of to in on for is are was be by with as at it this that from if not no do does can will its into your you we our".split(" "));
 export const tokens = (t = "") => String(t).toLowerCase().replace(/[^a-z0-9.\-_/]+/g, " ").split(/\s+/).filter((w) => w.length > 1 && !STOP.has(w));
@@ -133,7 +134,7 @@ export async function retrieve(s, opts = {}) {
   return { ...better, method: `${better.method}+requery`, requeried: true };
 }
 
-async function search(s, rawQuery, { docs = [], vectors = new Map(), embed = null, rerank = null, graph = null, cluster = null, version = null, k = 8 } = {}) {
+async function search(s, rawQuery, { docs = [], vectors = new Map(), embed = null, rerank = null, graph = null, cluster = null, version = null, k = 8, templates = [], common = new Set() } = {}) {
   const q = expandQuery(rawQuery);
   const keys = incidentKeys(s);
   const live = docs.filter((d) => d.status !== "draft" && d.status !== "quarantined");
@@ -170,13 +171,18 @@ async function search(s, rawQuery, { docs = [], vectors = new Map(), embed = nul
       }
     } catch { dense = null; }
   }
-  // Fusion. Hybrid: Reciprocal Rank Fusion (rank-based, so keyword and meaning
-  // scores need no tuning against each other), scaled to 0..1.
+  // Log template (Drain): an SOP whose log signature matches a template that is new
+  // or surging in this incident. Document-level: every chunk of that SOP carries it.
+  const sig = templates.length ? signatureScores(usable.filter((d) => d.kind === "sop"), templates, { common }) : new Map();
+  const tpl = sig.size ? chunks.map((c) => sig.get(c.doc.id)?.score ?? null) : null;
+  if (tpl) method = method === "hybrid" ? "hybrid+template" : "keyword+template";
+  // Fusion. Hybrid: Reciprocal Rank Fusion (rank-based, so keyword, meaning and
+  // log-template scores need no tuning against each other), scaled to 0..1.
   let base = bm.map((x) => x / bmMax);
-  if (dense) {
+  if (dense || tpl) {
     const rankOf = (vals) => { const r = new Array(vals.length).fill(null); vals.map((v, i) => [v, i]).filter(([v]) => v != null && v > 0).sort((a, b) => b[0] - a[0]).forEach(([, i], n) => { r[i] = n + 1; }); return r; };
-    const rb = rankOf(bm), rd = rankOf(dense), K = 60;
-    const rrf = chunks.map((_, i) => (rb[i] ? 1 / (K + rb[i]) : 0) + (rd[i] ? 1 / (K + rd[i]) : 0));
+    const rb = rankOf(bm), rd = dense ? rankOf(dense) : [], rt = tpl ? rankOf(tpl) : [], K = 60;
+    const rrf = chunks.map((_, i) => (rb[i] ? 1 / (K + rb[i]) : 0) + (rd[i] ? 1 / (K + rd[i]) : 0) + (rt[i] ? 1 / (K + rt[i]) : 0));
     const hi = Math.max(...rrf), lo = Math.min(...rrf);
     base = rrf.map((x) => (hi > lo ? (x - lo) / (hi - lo) : 0));
   }
@@ -184,6 +190,8 @@ async function search(s, rawQuery, { docs = [], vectors = new Map(), embed = nul
     let sc = base[i];
     const why = [];
     if (c.doc.kind === "sop" && c.doc.appliesTo.some((a) => keys.includes(a))) { sc += 0.6; why.push("covers this alert"); }
+    const sm = sig.get(c.doc.id);
+    if (sm) { sc += sm.exact ? 0.45 : 0.25; why.push(sm.exact ? "log signature matched" : "log signature similar"); }
     const low = `${c.doc.title} ${c.text}`.toLowerCase();
     const hitNames = [...names].filter((n) => n.length > 2 && low.includes(n));
     if (c.doc.service && names.has(String(c.doc.service).toLowerCase())) { sc += 0.2; why.push("service card of this workload"); }
@@ -217,7 +225,7 @@ async function search(s, rawQuery, { docs = [], vectors = new Map(), embed = nul
       const all = terms.reduce((a, w) => a + idf(w), 0);
       match.coverage = all ? Math.round((terms.filter((w) => mine.has(w)).reduce((a, w) => a + idf(w), 0) / all) * 100) / 100 : 0;
       const denseBest = Math.max(...top.filter((x) => x.chunk.doc.id === bestSop.id).map((x) => x.dense ?? 0), 0);
-      match.strength = match.coverage >= MATCH_MIN || denseBest >= 0.62 ? "strong" : "weak";
+      match.strength = match.coverage >= MATCH_MIN || denseBest >= 0.62 || sig.get(bestSop.id)?.exact ? "strong" : "weak";
     }
   }
   const weak = match.strength !== "declared" && match.strength !== "strong";
@@ -243,7 +251,17 @@ async function search(s, rawQuery, { docs = [], vectors = new Map(), embed = nul
     source: x.chunk.doc.source, sourceRef: x.chunk.doc.sourceRef, owner: x.chunk.doc.owner, updatedAt: x.chunk.doc.updatedAt,
     level: x.chunk.doc.access?.level || "internal",
   }));
-  return { query: q, hits, method, considered: usable.length, match, weak };
+  // Per-signal view for the UI ("How the SOP was found"): each signal's best SOP and its score.
+  const bestBy = (score) => { let b = null; chunks.forEach((c, i) => { const v = score(i); if (c.doc.kind === "sop" && v != null && v > 0 && (!b || v > b.v)) b = { v, doc: c.doc }; }); return b; };
+  const kb = bestBy((i) => bm[i] / bmMax), dn = dense ? bestBy((i) => dense[i]) : null;
+  const tb = sig.size ? [...sig.entries()].sort((a, b) => b[1].score - a[1].score)[0] : null;
+  const signals = [
+    { signal: "keywords", label: "Keywords (BM25)", sop: kb?.doc.id || null, title: kb?.doc.title || null, score: kb && bestSop && kb.doc.id === bestSop.id ? match.coverage : kb ? Math.round(kb.v * 100) / 100 : 0 },
+    ...(dn ? [{ signal: "meaning", label: "Meaning (embeddings, kNN)", sop: dn.doc.id, title: dn.doc.title, score: Math.round(dn.v * 100) / 100 }] : []),
+    ...(tb ? [{ signal: "template", label: "Log template (Drain)", sop: tb[0], title: usable.find((d) => d.id === tb[0])?.title || tb[0], score: tb[1].score, exact: tb[1].exact, signature: { id: tb[1].signature.id, template: tb[1].signature.template, source: tb[1].signature.source || "sop" }, template: { id: tb[1].template.id, status: tb[1].template.status } }] : []),
+  ];
+  if (sig.get(match.sop)) match.template = { exact: sig.get(match.sop).exact, score: sig.get(match.sop).score, signatureId: sig.get(match.sop).signature.id, templateId: sig.get(match.sop).template.id };
+  return { query: q, hits, method, considered: usable.length, match, weak, signals };
 }
 
 /* ───────────── the fix plan ───────────── */
@@ -482,7 +500,7 @@ related: [${s.incidentNumber || ""}]
 
 ## 1. Symptoms
 - ${ph(s.rca?.impact || s.title || "")}
-
+${(s.rca?.logPatterns?.changed || []).filter((t) => t.status === "new").slice(0, 3).length ? `\nLog lines seen (mined into log signatures on approval):\n\n\`\`\`\n${(s.rca.logPatterns.changed.filter((t) => t.status === "new").slice(0, 3).map((t) => ph(t.template))).join("\n")}\n\`\`\`\n` : ""}
 ## 2. Confirm
 ${ev.join("\n") || "1. **Check:** the evidence the incident was raised on."}
 

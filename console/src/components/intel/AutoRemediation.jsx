@@ -254,6 +254,37 @@ export function PolicyNote({ s }) {
   );
 }
 
+const hhmmss = (iso) => (iso ? String(iso).slice(11, 19) : "");
+/** Log patterns: the workload's logs mined into templates (Drain); only the ones that changed. */
+export function LogPatterns({ lp }) {
+  if (!lp || !lp.changed) return null;
+  const tpl = (t) => String(t).split("<*>").flatMap((part, i, a) => (i < a.length - 1 ? [part, <span key={i} className="lp-v">&lt;*&gt;</span>] : [part]));
+  const max = Math.max(1, ...lp.changed.flatMap((t) => t.buckets || [0]));
+  return (
+    <div className="lp">
+      <div className="vgf-label">Log patterns</div>
+      <div className="lp-flow">
+        <span><b>{lp.lines.toLocaleString()} log lines</b> {lp.window?.minutes ? `last ${lp.window.minutes} min` : ""} · {lp.pods} pod{lp.pods === 1 ? "" : "s"}</span><i>→</i>
+        <span><b>Drain template mining</b> IPs, IDs, numbers masked as &lt;*&gt;</span><i>→</i>
+        <span><b>{lp.templates} templates</b> {lp.baselineDays ? `vs ${lp.baselineDays}-day baseline` : "vs the logs before the incident"}</span><i>→</i>
+        <span className={lp.changed.length ? "hot" : ""}><b>{lp.changed.filter((t) => t.status === "new").length} new · {lp.changed.filter((t) => t.status === "surging").length} surging</b> {lp.changed.some((t) => t.evidence) ? `evidence ${lp.changed.filter((t) => t.evidence).map((t) => t.evidence).join(", ")}` : ""}</span>
+      </div>
+      {lp.changed.length === 0 ? <p className="gr-muted">No new or surging log pattern: the logs look as usual.</p> : (
+        <table className="lp-t"><thead><tr><th>#</th><th>Template</th><th>Count</th><th>Trend</th><th>Status</th></tr></thead>
+          <tbody>{lp.changed.map((t) => (
+            <tr key={t.id}><td><b>{t.evidence || "—"}</b></td>
+              <td><div className="lp-tpl">{tpl(t.template)}</div>{t.example && <div className="lp-raw">e.g. {t.example}</div>}</td>
+              <td><b>{t.count.toLocaleString()}</b></td>
+              <td><span className="lp-spark">{(t.buckets || []).map((n, i) => <i key={i} className={t.status === "new" && n ? "hot" : ""} style={{ height: `${Math.max(2, Math.round((n / max) * 22))}px` }} />)}</span></td>
+              <td><span className={"kg-tag " + (t.status === "new" ? "r" : "a")}>{t.status === "new" ? "New" : "Surging"}</span><div className="gr-muted">{t.basis}{t.firstAt ? ` · from ${hhmmss(t.firstAt)}` : ""}</div></td></tr>
+          ))}
+            {lp.unchanged > 0 && <tr><td className="gr-muted">—</td><td colSpan={4} className="gr-muted">{lp.unchanged} template{lp.unchanged === 1 ? "" : "s"} unchanged · hidden</td></tr>}
+          </tbody></table>)}
+      <div className="gr-muted">Variables are masked before anything is stored; only templates and counts reach the AI, never raw log lines.</div>
+    </div>
+  );
+}
+
 /** Evidence-first RCA: causes tested, numbered evidence, changes, confidence, feedback. */
 export function RcaEvidence({ s, cluster, canWrite = true }) {
   const r = s.rca || {};
@@ -298,6 +329,7 @@ export function RcaEvidence({ s, cluster, canWrite = true }) {
             <ul className="rcv-ch">{r.changes.slice(0, 6).map((c, i) => <li key={i} className={c.onPath ? "on" : ""}>{c.text}{c.minutesBefore != null ? <span className="gr-muted"> · {c.minutesBefore} min before</span> : null}{c.onPath ? <span className="kg-tag a">on this workload</span> : null}</li>)}</ul>
           </div>
         )}
+        {r.logPatterns && <LogPatterns lp={r.logPatterns} />}
         {r.evidenceItems?.length > 0 && (
           <div>
             <div className="vgf-label">Evidence</div>

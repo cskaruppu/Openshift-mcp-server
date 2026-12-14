@@ -754,7 +754,26 @@ async function buildRCA(d) {
 
   // 3b. More evidence, numbered, and the likely causes tested against it.
   const { extras, facts } = await withSoftTimeout(gatherExtras(d, ev), 15_000, { extras: {}, facts: {} });
+  // Log patterns: the workload's logs mined into templates (Drain); new or surging ones become evidence P#.
+  let logPatterns = null;
+  if (d.namespace && d.target) {
+    try {
+      const LP = await import("./log-patterns.js");
+      const LT = await import("./log-templates.js");
+      logPatterns = await withSoftTimeout(LP.analyseWorkload({
+        cluster: d.cluster || "local", namespace: d.namespace, workload: d.target,
+        incidentAt: Date.parse(d.firstSeen || d.detectedAt || "") || null,
+        listPods: async (ns) => (await ocpGet(`/api/v1/namespaces/${ns}/pods`)).items || [],
+        fetchLog: async (ns, p, c, o) => {
+          const raw = await ocpFetch(`/api/v1/namespaces/${ns}/pods/${encodeURIComponent(p)}/log?container=${encodeURIComponent(c)}&sinceSeconds=${o.sinceSeconds}&tailLines=${o.tailLines}&timestamps=true${o.previous ? "&previous=true" : ""}`, { headers: { Accept: "text/plain" } });
+          return typeof raw === "string" ? raw : "";
+        },
+      }), 15_000, null);
+      if (logPatterns?.changed?.length) extras.patterns = logPatterns.changed.slice(0, 6).map((t) => ({ text: LT.evidenceText({ ...t, firstAt: t.firstAt ? Date.parse(t.firstAt) : null }), templateId: t.id }));
+    } catch { /* log patterns optional */ }
+  }
   const items = RE.indexEvidence(evidenceBundle, extras);
+  if (logPatterns?.changed) for (const t of logPatterns.changed) t.evidence = items.find((i) => i.kind === "P" && i.data?.templateId === t.id)?.id || null;
   // History: was the memory limit raised by earlier fixes and is it back at the old value?
   if (d.rule === "oomKilled" || d.rule === "crashLoop") {
     try {
@@ -858,6 +877,7 @@ async function buildRCA(d) {
     trend: facts.memorySeries ? { memorySeries: facts.memorySeries, growthMiPerH: Math.round(facts.memoryGrowthMiPerH * 10) / 10, lastMi: facts.memorySeries[facts.memorySeries.length - 1][1] } : null,
     hypotheses,
     evidenceItems: items.map(({ id, kind, text }) => ({ id, kind, text })),
+    logPatterns,
     changes: extras.changes || [],
     impactFacts: { tier: facts.tier || null, dataClass: facts.dataClass || null, business: facts.business || null },
     claims: aiRaw ? { checked: checked.claims?.checked || 0, verified: checked.claims?.verified || 0, removed: (checked.claims?.unverified || []).slice(0, 6), rootCauseRejected: !!checked.rootCauseUnsupported } : null,

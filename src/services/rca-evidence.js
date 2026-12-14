@@ -5,7 +5,8 @@
  *
  * Evidence ids: E events · L log lines · X exit codes · R resource limits ·
  * M metric trends · C changes · N node facts · S scheduling/quota · G business
- * impact (namespace labels / knowledge graph).
+ * impact (namespace labels / knowledge graph) · P log patterns (templates new or
+ * surging during the incident, from log-templates.js).
  */
 import { checkAnswer, removeUnverified } from "./answer-grounding.js";
 
@@ -22,6 +23,7 @@ export function indexEvidence(ev = {}, extras = {}) {
   for (const n of extras.node || []) add("N", n.text, n);
   for (const s of extras.scheduling || []) add("S", s.text, s);
   for (const g of extras.impact || []) add("G", g.text, g);
+  for (const p of extras.patterns || []) add("P", p.text, p);
   return items;
 }
 

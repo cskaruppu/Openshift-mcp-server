@@ -11771,3 +11771,23 @@ select.ist-chip { padding-right: 8px; }
 .upa-icon.rm { opacity: 0; } .upa-si:hover .upa-icon.rm, .upa-si:focus-within .upa-icon.rm { opacity: 1; } .upa-icon.rm:hover { color: #d9363e; }
 .upa-card-h .upa-icon { margin-left: 2px; }
 .upa-btn svg { flex: none; }
+
+/* ── Log patterns (Drain templates) and log signatures (additive) ── */
+.lp { margin: 6px 0 10px; }
+.lp-flow { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 4px 0 10px; font-size: .8rem; }
+.lp-flow span { border: 1px solid var(--border); border-radius: 9px; padding: 5px 10px; color: var(--text2); }
+.lp-flow span b { display: block; color: var(--text); font-size: .82rem; }
+.lp-flow span.hot { border-color: #d9363e66; } .lp-flow span.hot b { color: #d9363e; }
+.lp-flow i { color: var(--text2); font-style: normal; font-weight: 800; }
+.lp-t { width: 100%; border-collapse: collapse; font-size: .8rem; margin: 4px 0 8px; }
+.lp-t th { text-align: left; font-size: .66rem; letter-spacing: .05em; text-transform: uppercase; color: var(--text2); padding: 5px; border-bottom: 1px solid var(--border); }
+.lp-t td { padding: 7px 5px; border-bottom: 1px solid var(--border); vertical-align: top; color: var(--text); }
+.lp-t tr.on td { background: #2f6fed0d; } .lp-t tr.prop td { background: #b7791f10; } .lp-t tr.off td { opacity: .55; }
+.lp-tpl { font-family: "SF Mono", "Fira Code", monospace; font-size: .76rem; line-height: 1.5; word-break: break-word; }
+.lp-tpl.sm { font-size: .7rem; color: var(--text2); margin-top: 2px; }
+.lp-v { background: #2f6fed1c; color: #2f6fed; border-radius: 4px; padding: 0 3px; font-weight: 700; }
+.lp-raw { font-family: "SF Mono", "Fira Code", monospace; font-size: .72rem; color: var(--text2); margin-top: 3px; word-break: break-word; }
+.lp-spark { display: inline-flex; align-items: flex-end; gap: 2px; height: 22px; } .lp-spark i { display: block; width: 5px; background: #8a96a866; border-radius: 1px; } .lp-spark i.hot { background: #d9363e; }
+.sop-how { margin: 8px 0 10px; border: 1px solid var(--border); border-radius: 10px; padding: 8px 12px; }
+.sop-how summary { cursor: pointer; font-weight: 700; font-size: .84rem; }
+.sop-bar { height: 7px; border-radius: 5px; background: #8a96a822; overflow: hidden; margin-bottom: 2px; } .sop-bar i { display: block; height: 100%; background: #2f6fed; } .sop-bar i.g { background: #16884a; }

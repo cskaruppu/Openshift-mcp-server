@@ -25,6 +25,55 @@ const PART = [["documented", "Documented"], ["proven", "Proven"], ["applies", "A
 
 /* ───────────── incident page → Fix ───────────── */
 
+/** How the SOP was found: each retrieval signal's best SOP and score, and the fused result. */
+export function HowFound({ r }) {
+  const chosen = r.match?.sop;
+  return (
+    <details className="sop-how" open={!!r.match?.template?.exact}>
+      <summary>How the SOP was found <span className="gr-muted">{r.signals.length} signal{r.signals.length === 1 ? "" : "s"} · fused by rank (RRF){r.match?.template?.exact ? " · log signature matched" : ""}</span></summary>
+      <table className="lp-t"><thead><tr><th>Signal</th><th>Best SOP</th><th style={{ width: 160 }}>Score</th></tr></thead>
+        <tbody>{r.signals.map((x) => (
+          <tr key={x.signal} className={x.sop && x.sop === chosen ? "on" : ""}><td>{x.label}</td><td>{x.sop ? `${x.sop}${x.title && x.title !== x.sop ? ` · ${x.title}` : ""}` : <span className="gr-muted">none</span>}{x.signal === "template" && x.signature && <div className="lp-tpl sm">{x.signature.template}</div>}</td>
+            <td><div className="sop-bar"><i className={x.signal === "template" ? "g" : ""} style={{ width: `${Math.round((x.score || 0) * 100)}%` }} /></div><span className="gr-muted">{(x.score || 0).toFixed(2)}{x.exact ? " · exact template" : ""}</span></td></tr>))}
+          <tr><td colSpan={2}><b>Fused → {chosen || "no SOP"}</b></td><td><span className={"kg-tag " + (r.match?.strength === "declared" || r.match?.strength === "strong" ? "g" : "a")}>{r.match?.strength === "declared" ? "Declared" : r.match?.strength === "strong" ? "Strong match" : r.match?.strength === "weak" ? "Weak — not used" : "None"}</span></td></tr>
+        </tbody></table>
+    </details>
+  );
+}
+
+/** SOP → Log signatures: written in Symptoms, learned from verified fixes (approved first). */
+export function LogSignatures({ d, cluster, canWrite = true }) {
+  const [list, setList] = useState(d.signatures || []);
+  const [busy, setBusy] = useState(null);
+  useEffect(() => { setList(d.signatures || []); }, [d.id]);
+  const act = async (sig, action) => {
+    setBusy(sig.id);
+    try { const j = await call(clusterUrl(`/api/sop-library/doc/${encodeURIComponent(d.id)}/signatures/${sig.id}`, cluster), { method: "POST", body: { action } }); setList(j.signatures); showToast(`Signature ${action === "approve" ? "approved" : action === "reject" ? "rejected" : action === "remove" ? "removed" : "restored"}`, "ok"); }
+    catch (e) { showToast(e.message, "err"); }
+    setBusy(null);
+  };
+  const shown = list.filter((s) => s.state !== "rejected");
+  const tpl = (t) => String(t).split("<*>").flatMap((part, i, a) => (i < a.length - 1 ? [part, <span key={i} className="lp-v">&lt;*&gt;</span>] : [part]));
+  return (
+    <section className="vc-card" style={{ marginTop: 12 }}>
+      <div className="ny-k">Log signatures <span>log templates that identify this problem · a third search signal next to keywords and meaning</span></div>
+      {!shown.length ? <p className="gr-muted">None yet. Paste the error lines into the SOP's <b>Symptoms</b> section (as a code block), or approve one learned from a verified fix.</p> : (
+        <table className="lp-t"><thead><tr><th>Log signature (template)</th><th>Source</th><th>Matched</th><th>State</th><th /></tr></thead>
+          <tbody>{shown.map((s) => (
+            <tr key={s.id} className={s.state === "proposed" ? "prop" : s.state === "removed" ? "off" : ""}>
+              <td><div className="lp-tpl">{tpl(s.template)}</div></td>
+              <td>{s.source === "sop" ? "Written in the SOP (Symptoms)" : s.proposedFrom ? `Learned from ${s.proposedFrom}` : "Learned from a verified fix"}</td>
+              <td>{s.matched ? <><b>{s.matched} incident{s.matched === 1 ? "" : "s"}</b><div className="gr-muted">last {day(s.lastMatched)}</div></> : <span className="gr-muted">not yet</span>}</td>
+              <td><span className={"kg-tag " + (s.state === "active" ? "g" : s.state === "proposed" ? "a" : "")}>{s.state === "active" ? "Active" : s.state === "proposed" ? "Proposed" : "Removed"}</span>{s.decidedBy && <div className="gr-muted">{s.state === "removed" ? "removed" : "approved"} by {s.decidedBy}</div>}{s.state === "proposed" && <div className="gr-muted">needs a reviewer</div>}</td>
+              <td style={{ whiteSpace: "nowrap" }}>{canWrite && (s.state === "proposed" ? <><button className="vc-btn primary sm" disabled={busy === s.id} onClick={() => act(s, "approve")}>Approve</button> <button className="vc-btn ghost sm" disabled={busy === s.id} onClick={() => act(s, "reject")}>Reject</button></>
+                : s.state === "active" ? <button className="vc-btn ghost sm" disabled={busy === s.id} onClick={() => act(s, "remove")}>Remove</button>
+                  : <button className="vc-btn ghost sm" disabled={busy === s.id} onClick={() => act(s, "restore")}>Restore</button>)}</td></tr>))}
+          </tbody></table>)}
+      <div className="gr-muted">Templates also seen in healthy workloads are never used. A match raises confidence; it never replaces the SOP's own checks. Baselines are per cluster.</div>
+    </section>
+  );
+}
+
 export function SopFixPlan({ s, id, cluster }) {
   const [plan, setPlan] = useState(s?.sopPlan || null);
   const [busy, setBusy] = useState(false);
@@ -45,6 +94,7 @@ export function SopFixPlan({ s, id, cluster }) {
       <div className="sop-h"><div className="ny-k">Checked three ways</div><span className="ny-sp" />
         <span className="gr-muted">{plan.engine === "SOP" ? "plan from the SOP (no AI model answered)" : `plan by ${ENG[plan.engine] || "AI"}${plan.model ? ` (${plan.model})` : ""} from the SOP`} · {/^keyword/.test(plan.retrieval?.method || "") ? "keyword search" : `search by meaning (${plan.retrieval?.method})`}{plan.retrieval?.match ? ` · ${MATCH[plan.retrieval.match.strength] || ""}${plan.retrieval.match.strength === "strong" ? ` (${Math.round(plan.retrieval.match.coverage * 100)}% of the problem's words)` : ""}` : ""}{plan.retrieval?.requeried ? " · searched again with the incident's evidence" : ""}{plan.restricted ? " · 🔒 PCI / restricted: Private AI Factory only" : ""}</span>
         <button className="vc-btn ghost sm" disabled={busy} onClick={replan}>{busy ? "…" : "Re-check"}</button></div>
+      {plan.retrieval?.signals?.length > 0 && <HowFound r={plan.retrieval} />}
       <div className="sop-agree">
         {[["documented", "Documented"], ["proven", "Proven"], ["applies", "Applies now"]].map(([k, l]) => (
           <div key={k} className={"sop-ag " + (c[k]?.ok ? "ok" : "no")}><b>{c[k]?.ok ? "✓" : "!"} {l}</b><span>{c[k]?.text}</span></div>
@@ -242,6 +292,7 @@ function DocView({ id, cluster, canManage, onClose, onChanged }) {
         </section>
       )}
       {drift && !drift.findings?.length && <p className="ny-ok" style={{ marginTop: 10 }}>✓ Every step matches this cluster.</p>}
+      {d.kind === "sop" && <LogSignatures d={d} cluster={cluster} />}
       <section className="vc-card" style={{ marginTop: 12 }}><DocDiagrams id={d.id} canManage={canManage} onChanged={onChanged} /></section>
       <div className="sop-g" style={{ marginTop: 12 }}>
         <section className="vc-card"><div className="ny-k">Sections</div>

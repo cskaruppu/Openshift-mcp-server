@@ -156,6 +156,7 @@ function Card({ s, cluster, busy, onAct, onInsights }) {
                 <span key={x.docId} className="ny-chip doc" title={`${x.title} — ${x.heading || ""}\n“${x.quote}”`}>📄 {x.docId} {x.section}{x.heading ? ` · ${x.heading}` : ""}</span>
               ))}
               {plan && !plan.checks?.documented?.ok && <span className="ny-chip none" title="No SOP covers this problem yet; a draft SOP is created once the fix is verified">no SOP yet</span>}
+              {plan?.retrieval?.match?.template?.exact && <span className="ny-chip ok" title="The SOP lists a log signature that is new in this incident (Drain log templates)">✓ matched by log signature</span>}
               {plan?.checks?.proven?.ok && <span className="ny-chip ok">✓ {plan.checks.proven.text}</span>}
               {s.dryRunOk ? <span className="ny-chip ok">✓ dry run passed</span> : rem.command && <span className="ny-chip">dry run not run yet</span>}
               {plan && plan.engine !== "SOP" && <span className="ny-chip ai" title={plan.model ? `Model: ${plan.model}` : ""}>✍ {ENGINE_SHORT[plan.engine] || "AI"}{plan.model ? ` · ${plan.model}` : ""}</span>}

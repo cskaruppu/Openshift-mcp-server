@@ -17,6 +17,7 @@ import { cleanText, scanDocument, accessOf } from "./sop-guard.js";
 import { DOC_EXT, IMG_EXT, MAX_IMAGE_BYTES, mimeOf, diagramLabels, sanitizeSvg, imagesFor, docxImages, diagramsSection } from "./sop-diagrams.js";
 import yaml from "js-yaml";
 import { createHash } from "node:crypto";
+import { signaturesFromText } from "./log-templates.js";
 
 const MAX_CHUNK = 1400;
 
@@ -168,6 +169,8 @@ export function parseDocument({ name = "document", text = "", source = "upload",
     diagrams: diagrams.map((d) => ({ name: d.name, alt: d.alt || "", labels: (d.labels || []).length })),
     indexedAt: new Date().toISOString(),
     access: accessOf(meta),
+    // Log signatures: log lines written in the Symptoms section, mined into templates (Drain).
+    signatures: sections.filter((s) => /symptom|signs|error message|log/i.test(s.heading || "")).flatMap((s) => signaturesFromText(s.text)).slice(0, 20),
   };
   // Instructions aimed at an AI, hidden links, encoded payloads or dangerous commands:
   // the document waits for an admin's review and is not used until then.
