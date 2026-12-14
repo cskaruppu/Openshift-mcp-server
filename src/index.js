@@ -1210,9 +1210,22 @@ async function upgradeAssessmentRoute(req, res, url, cluster, who) {
       return sendJson(res, 200, next);
     }
     if (action === "change") {
-      const out = await FLOW.raiseChange(rec.id, { snow: await upgradeSnow(), who, startDate: String(b.startDate || ""), endDate: String(b.endDate || "") });
-      logAuditTrailEvent({ type: "action_taken", severity: "info", title: `Change ${out.change?.number || ""} raised from upgrade assessment ${rec.id}`, details: { id: rec.id, change: out.change?.number }, username: who, source: "ai-ops" });
-      return sendJson(res, 200, out);
+      // Accepting the risk of a failed pre-check needs the role set by UPGRADE_RISK_ACCEPT_ROLE
+      // (default "manage" = administrators; "write" lets operators accept it too).
+      const acceptRisk = b.acceptRisk && typeof b.acceptRisk === "object" ? b.acceptRisk : null;
+      if (acceptRisk && rec.verdict === "blocked" && !checkPermission(req, process.env.UPGRADE_RISK_ACCEPT_ROLE || "manage")) {
+        return sendJson(res, 403, { error: "Only an administrator can accept the risk of a failed pre-check", code: "risk_acceptance_forbidden" });
+      }
+      try {
+        const out = await FLOW.raiseChange(rec.id, { snow: await upgradeSnow(), who, startDate: String(b.startDate || ""), endDate: String(b.endDate || ""), acceptRisk });
+        const ra = out.change?.riskAccepted;
+        logAuditTrailEvent({ type: "action_taken", severity: ra ? "warning" : "info",
+          title: ra ? `RISK ACCEPTED: change ${out.change?.number || ""} raised from blocked upgrade assessment ${rec.id}` : `Change ${out.change?.number || ""} raised from upgrade assessment ${rec.id}`,
+          details: { id: rec.id, change: out.change?.number, ...(ra ? { reason: ra.reason, blockers: ra.blockers } : {}) }, username: who, source: "ai-ops" });
+        return sendJson(res, 200, out);
+      } catch (e) {
+        return sendJson(res, e.status || 500, { error: e.message, code: e.code || null, blockers: e.blockers || undefined });
+      }
     }
     return sendJson(res, 404, { error: "Unknown assessment action" });
   } catch (e) {

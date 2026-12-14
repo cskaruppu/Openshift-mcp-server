@@ -30,7 +30,20 @@ status every minute while it awaits approval; the server re-reads ServiceNow eve
 ## Change request
 `Raise change with impact` creates a ServiceNow change with the impact written into the description,
 implementation / backout / test plans, and attaches the HTML report and the VM and application CSVs.
-A **blocked** assessment cannot be sent. Without ServiceNow it is saved locally (`LOCAL-UPG-…`).
+Without ServiceNow it is saved locally (`LOCAL-UPG-…`).
+
+### Raising a change although the pre-check failed (risk acceptance)
+A **blocked** assessment can still go to the change board: **Raise change anyway…** lists the
+blockers and asks for a reason (at least 15 characters) and an explicit acknowledgement. The change
+is raised as **high risk**, its title starts with `[RISK ACCEPTED]`, and the description lists who
+accepted, when, why and the blockers. The same is kept on the assessment (Change tab) and written to
+the audit trail as a warning. Accepting the risk needs the role in `UPGRADE_RISK_ACCEPT_ROLE`
+(default `manage` = administrators; set `write` to let operators accept it).
+
+After the change is approved, `proceed with upgrade` runs as usual; the upgrade step only re-checks
+that the version is a valid upgrade path. OpenShift itself still refuses a **minor** upgrade while an
+operator reports `Upgradeable=False`; that needs the vendor fix or an explicit force, which is a
+separate decision.
 
 ## Automatic re-runs (posted into the same chat)
 - **Before the window**: when the change is approved or pending and its planned start is within

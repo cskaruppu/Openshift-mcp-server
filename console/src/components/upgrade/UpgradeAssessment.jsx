@@ -46,10 +46,14 @@ function useAssessment(id, cluster) {
 
 function useActions(rec, cluster, setRec) {
   const [busy, setBusy] = useState(null);
-  const raise = async () => {
+  const raise = async (acceptRisk = null) => {
     setBusy("change");
-    try { const d = await call(`/api/upgrade/assessments/${rec.id}/change`, cluster, "POST", {}); setRec(d); changed(); showToast(`Change ${d.change?.number || ""} raised with the impact attached`, "ok"); }
-    catch (e) { showToast(e.message, "error"); } finally { setBusy(null); }
+    try {
+      const d = await call(`/api/upgrade/assessments/${rec.id}/change`, cluster, "POST", acceptRisk ? { acceptRisk } : {});
+      setRec(d); changed();
+      showToast(`Change ${d.change?.number || ""} raised${d.change?.riskAccepted ? " (risk accepted)" : ""} with the impact attached`, d.change?.riskAccepted ? "warn" : "ok");
+      return true;
+    } catch (e) { showToast(e.message, "error"); return false; } finally { setBusy(null); }
   };
   const rerun = async () => {
     setBusy("rerun");
@@ -65,7 +69,7 @@ function useActions(rec, cluster, setRec) {
 
 function ChangePill({ change }) {
   if (!change) return null;
-  return <span className={`upa-pill ${change.status === "approved" || change.status === "closed" ? "ok" : change.status === "rejected" ? "bad" : "info"}`}>{change.number} · {CHANGE[change.status] || change.state}</span>;
+  return <><span className={`upa-pill ${change.status === "approved" || change.status === "closed" ? "ok" : change.status === "rejected" ? "bad" : "info"}`}>{change.number} · {CHANGE[change.status] || change.state}</span>{change.riskAccepted && <span className="upa-pill bad" title={`Accepted by ${change.riskAccepted.by}: ${change.riskAccepted.reason}`}>Risk accepted</span>}</>;
 }
 
 function Tiles({ rec }) {
@@ -90,10 +94,32 @@ function Verdict({ rec, compact }) {
   );
 }
 
+/** Raise the change although the pre-check failed: list the blockers, ask for a reason and an acknowledgement. */
+function RiskAccept({ rec, act, onCancel }) {
+  const [reason, setReason] = useState("");
+  const [ack, setAck] = useState(false);
+  const ok = reason.trim().length >= 15 && ack;
+  return (
+    <div className="upa-risk">
+      <div className="upa-k">Raise the change anyway: accept the risk</div>
+      <div className="upa-muted">The pre-check found {rec.blockers?.length || 0} blocker{rec.blockers?.length === 1 ? "" : "s"}. The change goes to the board as <b>high risk</b>, marked <b>RISK ACCEPTED</b>, with your name, your reason and these blockers. It is recorded in the audit trail.</div>
+      <ul className="upa-ol" style={{ margin: "6px 0" }}>{(rec.blockers || []).slice(0, 6).map((b, i) => <li key={i}>{b}</li>)}</ul>
+      <textarea className="upa-input" rows={3} placeholder="Why go ahead? e.g. vendor confirmed support for 4.17 in writing; security fix needed before Friday" value={reason} onChange={(e) => setReason(e.target.value)} />
+      <label className="upa-check"><input type="checkbox" checked={ack} onChange={(e) => setAck(e.target.checked)} /> I understand the upgrade may fail or be refused by OpenShift, and I accept the risk for this change.</label>
+      <div style={{ display: "flex", gap: 7, marginTop: 8 }}>
+        <button className="upa-btn danger" disabled={!ok || act.busy === "change"} onClick={async () => { if (await act.raise({ reason: reason.trim(), acknowledged: true })) onCancel(); }}>{act.busy === "change" ? "Raising…" : "Accept risk and raise change"}</button>
+        <button className="upa-btn" onClick={onCancel}>Cancel</button>
+        {!ok && <span className="upa-muted" style={{ alignSelf: "center" }}>Reason of at least 15 characters and the acknowledgement are required.</span>}
+      </div>
+    </div>
+  );
+}
+
 /** The card in the conversation. */
 export function AssessmentCard({ data, cluster, onQuery }) {
   const { rec, err, setRec } = useAssessment(data?.id, cluster);
   const act = useActions(rec || {}, cluster, setRec);
+  const [accepting, setAccepting] = useState(false);
   if (err && !rec) return <div className="upa-card"><div className="upa-card-h"><span className="ttl">Upgrade assessment {data?.id}</span></div><div className="upa-muted" style={{ padding: 14 }}>Could not load: {err}</div></div>;
   if (!rec) return <div className="upa-card"><div className="upa-muted" style={{ padding: 14 }}>Loading assessment {data?.id}…</div></div>;
   const superseded = rec.status === "superseded";
@@ -118,11 +144,13 @@ export function AssessmentCard({ data, cluster, onQuery }) {
       {rec.doFirst?.length > 0 && <div className="upa-todo"><b>Do first:</b> {rec.doFirst.slice(0, 3).join(" · ")}{rec.doFirst.length > 3 ? ` · +${rec.doFirst.length - 3} more` : ""} · window needed: <b>{fmtMin(rec.window?.totalMin)}</b> <span className="upa-muted">(estimate)</span></div>}
       <div className="upa-foot">
         <button className="upa-btn p" onClick={() => openAssessment(rec.id)}>Open full report</button>
-        {!superseded && !rec.change && <button className="upa-btn" disabled={act.busy === "change" || rec.verdict === "blocked"} title={rec.verdict === "blocked" ? "Resolve the blockers first" : ""} onClick={act.raise}>{act.busy === "change" ? "Raising…" : "Raise change with impact"}</button>}
+        {!superseded && !rec.change && rec.verdict !== "blocked" && <button className="upa-btn" disabled={act.busy === "change"} onClick={() => act.raise()}>{act.busy === "change" ? "Raising…" : "Raise change with impact"}</button>}
+        {!superseded && !rec.change && rec.verdict === "blocked" && <button className="upa-btn warn" onClick={() => setAccepting((x) => !x)}>Raise change anyway…</button>}
         {!superseded && <button className="upa-btn" disabled={act.busy === "rerun"} onClick={act.rerun}>{act.busy === "rerun" ? "Re-running…" : "Re-run"}</button>}
         <a className="upa-btn" href={clusterUrl(`/api/upgrade/assessments/${rec.id}/report.html`, cluster)} target="_blank" rel="noopener noreferrer">Download PDF</a>
         <span className="upa-meta">computed checks · AI wrote the summary only</span>
       </div>
+      {accepting && !rec.change && <RiskAccept rec={rec} act={act} onCancel={() => setAccepting(false)} />}
       {!superseded && onQuery && (
         <div className="upa-next">
           {[...(rec.vm?.restart || []), ...(rec.vm?.blocks || [])].slice(0, 1).map((v) => <button key={v.name} onClick={() => { openAssessment(rec.id); onQuery(`why will ${v.name} restart?`); }}>Why will {v.name} restart?</button>)}
@@ -140,6 +168,7 @@ export function AssessmentPanel({ id, cluster, onClose }) {
   const act = useActions(rec || {}, cluster, setRec);
   const [tab, setTab] = useState("summary");
   const [all, setAll] = useState(false);
+  const [accepting, setAccepting] = useState(false);
   useEffect(() => { setTab("summary"); setAll(false); }, [id]);
   const v = rec ? (VERDICT[rec.verdict] || VERDICT.ready) : null;
   return (
@@ -200,13 +229,16 @@ export function AssessmentPanel({ id, cluster, onClose }) {
             <div className="upa-muted">State: {rec.change.state}{rec.change.approval ? ` · approval: ${rec.change.approval}` : ""}{rec.change.plannedStart ? ` · window starts ${rec.change.plannedStart}` : ""}</div>
             <div className="upa-muted">Raised by {rec.change.raisedBy} · {when(rec.change.raisedAt)} · last checked {when(rec.change.updatedAt)}</div>
             {rec.change.attached?.length > 0 && <div className="upa-muted">Attached: {rec.change.attached.join(" · ")}</div>}
+            {rec.change.riskAccepted && <div className="upa-risk" style={{ marginTop: 8 }}><div className="upa-k">Risk accepted</div><div className="upa-muted">By {rec.change.riskAccepted.by} · {when(rec.change.riskAccepted.at)}</div><div style={{ fontSize: ".8rem" }}>{rec.change.riskAccepted.reason}</div><ul className="upa-ol" style={{ marginTop: 4 }}>{rec.change.riskAccepted.blockers.map((b, i) => <li key={i}>{b}</li>)}</ul></div>}
             <p className="upa-muted">This assessment stays here until the change closes. The night before the window it is re-run automatically and any difference is posted into this chat.</p>
           </div>) : (
-          <div className="upa-box"><div className="upa-k">No change raised yet</div><p className="upa-muted">Raise a ServiceNow change with this impact written in, and the report and VM / application lists attached.</p></div>))}
+          <div className="upa-box"><div className="upa-k">No change raised yet</div><p className="upa-muted">Raise a ServiceNow change with this impact written in, and the report and VM / application lists attached.{rec.verdict === "blocked" ? " The pre-check did not pass: you can still raise it by accepting the risk." : ""}</p>
+            {rec.verdict === "blocked" && rec.status !== "superseded" && (accepting ? <RiskAccept rec={rec} act={act} onCancel={() => setAccepting(false)} /> : <button className="upa-btn warn" onClick={() => setAccepting(true)}>Raise change anyway…</button>)}</div>))}
       </div>
       {rec && (
         <div className="upa-pf">
-          {!rec.change && rec.status !== "superseded" && <button className="upa-btn p" disabled={act.busy === "change" || rec.verdict === "blocked"} onClick={act.raise}>{act.busy === "change" ? "Raising…" : "Raise change with impact"}</button>}
+          {!rec.change && rec.status !== "superseded" && rec.verdict !== "blocked" && <button className="upa-btn p" disabled={act.busy === "change"} onClick={() => act.raise()}>{act.busy === "change" ? "Raising…" : "Raise change with impact"}</button>}
+          {!rec.change && rec.status !== "superseded" && rec.verdict === "blocked" && <button className="upa-btn warn" onClick={() => { setTab("change"); setAccepting(true); }}>Raise change anyway…</button>}
           <a className="upa-btn" href={clusterUrl(`/api/upgrade/assessments/${rec.id}/report.html`, cluster)} target="_blank" rel="noopener noreferrer">Download PDF</a>
           <a className="upa-btn" href={clusterUrl(`/api/upgrade/assessments/${rec.id}/vms.csv`, cluster)}>VM CSV</a>
           <a className="upa-btn" href={clusterUrl(`/api/upgrade/assessments/${rec.id}/apps.csv`, cluster)}>App CSV</a>

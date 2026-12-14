@@ -65,7 +65,26 @@ describe("upgrade assessment flow", () => {
     assert.equal(out.change.status, "local");
     assert.match(out.change.number, /^LOCAL-UPG-/);
     const blocked = await STORE.saveAssessment({ ...rec, id: undefined, targetVersion: "4.17.13", verdict: "blocked" });
-    await assert.rejects(raiseChange(blocked.id, { snow: { configured: false } }), /blockers/);
+    await assert.rejects(raiseChange(blocked.id, { snow: { configured: false } }), (e) => e.code === "risk_acceptance_required");
+  });
+
+  it("a blocked assessment can go to the change board only with an accepted risk, recorded everywhere", async () => {
+    const base = await runAssessment({ cluster: "c1", targetVersion: "4.17.12", get, preflight });
+    const blocked = await STORE.saveAssessment({ ...base, id: undefined, targetVersion: "4.17.13", verdict: "blocked", blockers: ["vendor-db 3.1 does not support 4.17.13"] });
+    let sent = null;
+    const snow = { configured: true, create: async (p) => { sent = p; return { result: { number: "CHG9", sys_id: "s9", state: "-5" } }; } };
+    await assert.rejects(raiseChange(blocked.id, { snow }), (e) => e.code === "risk_acceptance_required" && e.status === 409 && e.blockers.length === 1);
+    await assert.rejects(raiseChange(blocked.id, { snow, acceptRisk: { reason: "too short", acknowledged: true } }), /at least 15/);
+    await assert.rejects(raiseChange(blocked.id, { snow, acceptRisk: { reason: "Vendor confirmed 4.17 support in writing", acknowledged: false } }), /accept the risk/);
+    const out = await raiseChange(blocked.id, { snow, who: "admin1", acceptRisk: { reason: "Vendor confirmed 4.17 support in writing", acknowledged: true } });
+    assert.equal(out.change.number, "CHG9");
+    assert.equal(out.change.riskAccepted.by, "admin1");
+    assert.deepEqual(out.change.riskAccepted.blockers, ["vendor-db 3.1 does not support 4.17.13"]);
+    assert.match(sent.shortDescription, /^\[RISK ACCEPTED\]/);
+    assert.equal(sent.risk, "high");
+    assert.match(sent.description, /RISK ACCEPTED — the pre-check did not pass[\s\S]*Vendor confirmed[\s\S]*vendor-db 3\.1/);
+    assert.match(sent.justification, /risk accepted by admin1/);
+    assert.equal((await STORE.getAssessment(blocked.id)).change.riskAccepted.reason, "Vendor confirmed 4.17 support in writing");
   });
 
   it("maps ServiceNow states", () => {

@@ -48,22 +48,43 @@ export function changeStatusOf(record = {}) {
   return { status, state: labels[state] || state || "New", approval: approval || null, plannedStart: record.start_date || null, plannedEnd: record.end_date || null };
 }
 
-/** Raise the ServiceNow change with the impact written in and the report attached. */
-export async function raiseChange(id, { snow = null, who = "operator", startDate = "", endDate = "", store = STORE, now = Date.now } = {}) {
+export const RISK_REASON_MIN = 15;
+
+/**
+ * Raise the ServiceNow change with the impact written in and the report attached.
+ * A blocked assessment can still go to the change board when someone accepts the
+ * risk: `acceptRisk = { reason, acknowledged: true }`. Who, when, why and the
+ * blockers they accepted are recorded on the assessment, in the change and in
+ * the audit trail; the change goes in as high risk, marked RISK ACCEPTED.
+ */
+export async function raiseChange(id, { snow = null, who = "operator", startDate = "", endDate = "", acceptRisk = null, store = STORE, now = Date.now } = {}) {
   const rec = await store.getAssessment(id);
   if (!rec) throw Object.assign(new Error("Assessment not found"), { status: 404 });
   if (rec.change?.number && rec.change.status !== "rejected") return rec;
-  if (rec.verdict === "blocked") throw Object.assign(new Error("Resolve the blockers first: a blocked assessment cannot go to the change board"), { status: 409 });
-  const text = impactText(rec);
   const at = new Date(now()).toISOString();
-  if (!snow?.configured) {
-    return store.updateAssessment(id, { change: { number: `LOCAL-${rec.id}`, sysId: null, status: "local", state: "Saved locally (ServiceNow not connected)", raisedBy: who, raisedAt: at, updatedAt: at } });
+  let riskAccepted = null;
+  if (rec.verdict === "blocked") {
+    const reason = String(acceptRisk?.reason || "").trim();
+    if (!acceptRisk || acceptRisk.acknowledged !== true || reason.length < RISK_REASON_MIN) {
+      throw Object.assign(new Error(`The pre-check found ${rec.blockers.length} blocker${rec.blockers.length === 1 ? "" : "s"}. To raise the change anyway, accept the risk and give a reason (at least ${RISK_REASON_MIN} characters).`), { status: 409, code: "risk_acceptance_required", blockers: rec.blockers });
+    }
+    riskAccepted = { by: who, at, reason: reason.slice(0, 1000), blockers: rec.blockers.slice(0, 20) };
   }
-  const risk = rec.verdict === "fix_first" ? "high" : (rec.vm.restart.length || rec.apps.outages.length) ? "moderate" : "low";
+  const text = impactText(rec) + (riskAccepted ? [
+    "", "RISK ACCEPTED — the pre-check did not pass",
+    `Accepted by ${riskAccepted.by} at ${riskAccepted.at}`,
+    `Reason: ${riskAccepted.reason}`,
+    "Blockers accepted:", ...riskAccepted.blockers.map((b) => `- ${b}`),
+    "Note: for a minor upgrade, OpenShift itself refuses to start while an operator reports Upgradeable=False; that needs the vendor fix or an explicit force at execution, which is a separate decision.",
+  ].join("\n") : "");
+  if (!snow?.configured) {
+    return store.updateAssessment(id, { change: { number: `LOCAL-${rec.id}`, sysId: null, status: "local", state: "Saved locally (ServiceNow not connected)", raisedBy: who, raisedAt: at, updatedAt: at, riskAccepted } });
+  }
+  const risk = riskAccepted || rec.verdict === "fix_first" ? "high" : (rec.vm.restart.length || rec.apps.outages.length) ? "moderate" : "low";
   const created = await snow.create({
-    shortDescription: `Upgrade ${rec.cluster} OpenShift ${rec.fromVersion} → ${rec.targetVersion} (${rec.id})`,
+    shortDescription: `${riskAccepted ? "[RISK ACCEPTED] " : ""}Upgrade ${rec.cluster} OpenShift ${rec.fromVersion} → ${rec.targetVersion} (${rec.id})`,
     description: text,
-    justification: `Keep the cluster on a supported, patched release. Impact assessed by TCS Agentic AI (${rec.id}, score ${rec.score}).`,
+    justification: `Keep the cluster on a supported, patched release. Impact assessed by TCS Agentic AI (${rec.id}, score ${rec.score}).${riskAccepted ? ` The pre-check did not pass; risk accepted by ${riskAccepted.by}: ${riskAccepted.reason}` : ""}`,
     implementationPlan: [...rec.doFirst.map((d, i) => `${i + 1}. ${d}`), `${rec.doFirst.length + 1}. Upgrade ${rec.fromVersion} → ${rec.targetVersion} (control plane, then workers one at a time)`, `${rec.doFirst.length + 2}. Verify version, operators and nodes; re-run the assessment`].join("\n"),
     backoutPlan: "OpenShift does not support version downgrade. If the upgrade fails: stop and investigate with Red Hat support; restore etcd from the pre-upgrade backup only for a failed control plane. Restarted VMs and applications return on their own when their node is back.",
     testPlan: "Cluster version shows the target; all cluster operators Available and not Degraded; all nodes Ready; the VMs listed above running; the applications listed above serving.",
@@ -71,7 +92,7 @@ export async function raiseChange(id, { snow = null, who = "operator", startDate
     startDate, endDate,
   });
   const r = created?.result || created || {};
-  const change = { number: r.number || null, sysId: r.sys_id || null, ...changeStatusOf(r), raisedBy: who, raisedAt: at, updatedAt: at, attached: [] };
+  const change = { number: r.number || null, sysId: r.sys_id || null, ...changeStatusOf(r), raisedBy: who, raisedAt: at, updatedAt: at, attached: [], riskAccepted };
   if (change.sysId && snow.attach) {
     for (const [name, type, body] of [[`${rec.id}-assessment.html`, "text/html", reportHtml({ ...rec, change })], [`${rec.id}-vm-impact.csv`, "text/csv", vmCsv(rec)], [`${rec.id}-app-impact.csv`, "text/csv", appCsv(rec)]]) {
       try { await snow.attach("change_request", change.sysId, name, type, Buffer.from(body)); change.attached.push(name); } catch { /* the change exists; attachments are a bonus */ }
