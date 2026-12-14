@@ -1,5 +1,5 @@
 import { query as dbQuery, isEnabled as dbEnabled } from "../utils/db.js";
-import { sameCluster, clusterAliases } from "../utils/cluster-id.js";
+import { sameCluster, clusterAliases, ownClusterName } from "../utils/cluster-id.js";
 
 // The cluster column, with older rows (no value) counted as the hub's own.
 const CLUSTER_SQL = "LOWER(COALESCE(NULLIF(cluster, ''), 'local'))";
@@ -169,7 +169,7 @@ export async function declareIncident(input = {}) {
         affectedServices,
         linkedAlerts,
         JSON.stringify(timeline),
-        cluster || "local",
+        ownClusterName(cluster),
         now,
       ]
     );
@@ -192,7 +192,7 @@ export async function declareIncident(input = {}) {
     root_cause: null,
     resolution_note: null,
     postmortem: null,
-    cluster: cluster || "local",
+    cluster: ownClusterName(cluster),
     created_at: now,
     updated_at: now,
     resolved_at: null,

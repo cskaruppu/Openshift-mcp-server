@@ -37,6 +37,7 @@
  * already does in this deployment and introduces no new operational concept.
  */
 
+import { ownClusterName, sameCluster } from "../utils/cluster-id.js";
 import { query, isEnabled as dbEnabled } from "../utils/db.js";
 
 /** Longer than the change ledger's 90 days: a migration is a rarer, higher
@@ -128,7 +129,7 @@ export function stagesFrom(plan = {}, status = {}, extra = {}) {
 export async function recordMigration(entry = {}) {
   const rec = {
     id: genId(),
-    cluster: entry.cluster || "local",
+    cluster: ownClusterName(entry.cluster),
     planName: entry.planName || null,
     finishedAt: entry.finishedAt || new Date().toISOString(),
     // migrated | rolled-back | cancelled | failed
@@ -247,7 +248,7 @@ export async function listMigrations({ limit = 50, cluster = null, planName = nu
   // happened here" in different orders is a bug waiting for the day they
   // disagree in front of someone.
   const rows = _mem
-    .filter((m) => (!cluster || m.cluster === cluster) && (!planName || m.planName === planName)
+    .filter((m) => (!cluster || sameCluster(m.cluster, cluster)) && (!planName || m.planName === planName)
       && (includeDismissed || !m.dismissedAt))
     .slice()
     .sort((a, b) => String(b.finishedAt || "").localeCompare(String(a.finishedAt || "")))

@@ -19,6 +19,7 @@
  * person having said yes somewhere.
  */
 
+import { ownClusterName, sameCluster } from "../utils/cluster-id.js";
 import { randomUUID } from "node:crypto";
 import { query, isEnabled as dbEnabled } from "../utils/db.js";
 import { normalizeVMRequest, provisionVMRequest, preflightVMRequest, raiseProvisioningCR } from "./vm-provisioning.js";
@@ -151,7 +152,7 @@ export async function recordDryRunPassed(rawRequest, dryRun, { actor = "operator
   // change board holds it, a fresh dry-run must not silently move the goalposts.
   const rec = (existing && [STATES.DRAFT, STATES.DRY_RUN_PASSED].includes(existing.state))
     ? existing
-    : { id: randomUUID(), cluster, state: STATES.DRAFT, requestedBy: actor, createdAt: nowIso(), history: [] };
+    : { id: randomUUID(), cluster: ownClusterName(cluster), state: STATES.DRAFT, requestedBy: actor, createdAt: nowIso(), history: [] };
 
   rec.request = request;
   rec.fingerprint = fingerprintRequest(request);
@@ -166,7 +167,7 @@ export async function findActiveRequest({ cluster = "local", namespace, name } =
   await hydrate();
   if (!namespace || !name) return null;
   return [..._mem.values()]
-    .filter((r) => (r.cluster || "local") === cluster
+    .filter((r) => sameCluster(r.cluster, cluster)
       && r.request?.namespace === namespace && r.request?.name === name
       && !TERMINAL.has(r.state))
     .sort((a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || ""))[0] || null;

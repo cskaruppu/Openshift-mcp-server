@@ -11,7 +11,28 @@ const hubAgent = () => String(process.env.HUB_AGENT_CLUSTER || "hub-cluster").to
 /** Canonical id: the hub's own cluster becomes "local"; others are lower-cased. */
 export function clusterKey(c) {
   const v = String(c ?? "").trim().toLowerCase();
-  return !v || v === "local" || v === hubAgent() ? "local" : v;
+  if (v === hubAgent()) return "local";
+  // On a spoke, "local" is the spoke itself: compare and key it by its own name,
+  // because its records live in the hub's database where "local" means the hub.
+  if (!v || v === "local") return spokeSelf() || "local";
+  return v;
+}
+
+/** This process's own cluster name (lower-case) when it is a spoke other than the hub's agent; else null. */
+function spokeSelf(env = process.env) {
+  if (String(env.MCP_MODE || "").toLowerCase() !== "spoke" || !env.CLUSTER_NAME) return null;
+  const n = String(env.CLUSTER_NAME).toLowerCase();
+  return n === hubAgent() ? null : n;
+}
+
+/**
+ * A key-value key for per-cluster state that is saved without a cluster in it
+ * (e.g. "watcher_state"). On a spoke it gets the spoke's name so spokes and the
+ * hub never overwrite each other through the shared database.
+ */
+export function scopedKey(base, env = process.env) {
+  const self = spokeSelf(env);
+  return self ? `${base}@${self}` : base;
 }
 
 /** True when a record (its cluster field) belongs to the selected cluster. */

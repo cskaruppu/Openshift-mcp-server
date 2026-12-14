@@ -210,3 +210,41 @@ describe("star, lock and remove", () => {
     assert.equal((await setLock(rec.id, "admin", false, { isAdmin: true })).locked, null);
   });
 });
+
+describe("spoke-aware cluster keys for every store", () => {
+  const withEnv = async (env, fn) => {
+    const keep = { MCP_MODE: process.env.MCP_MODE, CLUSTER_NAME: process.env.CLUSTER_NAME };
+    Object.assign(process.env, env);
+    try { return await fn(); } finally { for (const [k, v] of Object.entries(keep)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; } }
+  };
+  it("on the hub nothing changes", async () => {
+    const C = await import("../../src/utils/cluster-id.js");
+    await withEnv({ MCP_MODE: "control", CLUSTER_NAME: "" }, () => {
+      assert.equal(C.clusterKey("local"), "local");
+      assert.equal(C.clusterKey("hub-cluster"), "local");
+      assert.equal(C.clusterKey("Cluster01"), "cluster01");
+      assert.equal(C.scopedKey("watcher_state"), "watcher_state");
+      assert.ok(C.sameCluster("", "local"));
+    });
+  });
+  it("on a spoke, 'local' is the spoke itself for keys, filters and per-cluster state", async () => {
+    const C = await import("../../src/utils/cluster-id.js");
+    await withEnv({ MCP_MODE: "spoke", CLUSTER_NAME: "Cluster01" }, () => {
+      assert.equal(C.clusterKey("local"), "cluster01");
+      assert.equal(C.clusterKey(""), "cluster01");
+      assert.ok(C.sameCluster("Cluster01", "local"));       // its own records
+      assert.ok(!C.sameCluster("hub-cluster", "local"));    // never the hub's
+      assert.deepEqual(C.clusterAliases("local"), ["cluster01"]);
+      assert.equal(C.ownClusterName("local"), "Cluster01");
+      assert.equal(C.scopedKey("watcher_state"), "watcher_state@cluster01");
+    });
+  });
+  it("the hub's own agent still keys as the hub", async () => {
+    const C = await import("../../src/utils/cluster-id.js");
+    await withEnv({ MCP_MODE: "spoke", CLUSTER_NAME: "hub-cluster" }, () => {
+      assert.equal(C.clusterKey("local"), "local");
+      assert.equal(C.ownClusterName("local"), "local");
+      assert.equal(C.scopedKey("watcher_state"), "watcher_state");
+    });
+  });
+});

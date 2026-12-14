@@ -1,4 +1,5 @@
 import { query, isEnabled as dbEnabled } from "../utils/db.js";
+import { ownClusterName, clusterAliases } from "../utils/cluster-id.js";
 import { getRecord, cancelChangeRequest } from "../utils/servicenow-client.js";
 
 const PENDING_STATUSES = ["submitted", "approved", "scheduled"];
@@ -71,7 +72,7 @@ export async function trackCR({
       scheduledDate || null,
       preflightReport ? JSON.stringify(preflightReport) : null,
       metadata ? JSON.stringify(metadata) : null,
-      cluster || "local",
+      ownClusterName(cluster),
     ]
   );
 
@@ -120,8 +121,8 @@ export async function getPendingCRs({ cluster } = {}) {
 
   if (cluster && cluster !== "all") {
     const result = await query(
-      `SELECT * FROM change_requests WHERE status = ANY($1) AND cluster = $2 ORDER BY created_at DESC`,
-      [PENDING_STATUSES, cluster]
+      `SELECT * FROM change_requests WHERE status = ANY($1) AND LOWER(cluster) = ANY($2) ORDER BY created_at DESC`,
+      [PENDING_STATUSES, clusterAliases(cluster)]
     );
     return (result?.rows || []).map(mapRow);
   }

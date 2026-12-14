@@ -48,7 +48,7 @@ import { AUTO_REMEDIABLE_RULES } from "./incident-detector.js";
 import * as RE from "./rca-evidence.js";
 import * as AR from "./auto-remediation.js";
 import * as RCAE from "./rca-engine.js";
-import { sameCluster, clusterKey } from "../utils/cluster-id.js";
+import { sameCluster, clusterKey, ownClusterName } from "../utils/cluster-id.js";
 
 export const INCIDENT_STATES = {
   DETECTED: "detected",
@@ -169,7 +169,7 @@ async function persist(session) {
       `INSERT INTO incident_sessions (id, cluster, state, signature, data, updated_at)
        VALUES ($1,$2,$3,$4,$5::jsonb, NOW())
        ON CONFLICT (id) DO UPDATE SET state = $3, data = $5::jsonb, updated_at = NOW()`,
-      [session.id, session.cluster, session.state, session.signature, JSON.stringify(session)]
+      [session.id, ownClusterName(session.cluster), session.state, session.signature, JSON.stringify(session)]
     );
   } catch { /* durability is best-effort; the ServiceNow ticket is the system of record */ }
 }

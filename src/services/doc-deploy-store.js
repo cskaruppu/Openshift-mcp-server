@@ -7,6 +7,7 @@
  * write-through on every state change.
  */
 
+import { ownClusterName, sameCluster } from "../utils/cluster-id.js";
 import { query, isEnabled as dbEnabled } from "../utils/db.js";
 
 const _mem = new Map();
@@ -51,7 +52,7 @@ async function persist(rec) {
          change_request_number = EXCLUDED.change_request_number,
          updated_at = NOW(),
          data = EXCLUDED.data`,
-      [rec.id, rec.cluster || "local", rec.namespace || null, rec.appName || null,
+      [rec.id, ownClusterName(rec.cluster), rec.namespace || null, rec.appName || null,
        rec.status, rec.changeRequestNumber || null, rec.createdAt || new Date().toISOString(),
        JSON.stringify(rec)]
     );
@@ -102,7 +103,7 @@ export async function listDeploymentRecords({ cluster, limit = 30 } = {}) {
     } catch {}
   }
   return [..._mem.values()]
-    .filter((d) => !cluster || (d.cluster || "local") === cluster)
+    .filter((d) => !cluster || sameCluster(d.cluster, cluster))
     .sort((a, b) => (b.createdAt || "").localeCompare(a.createdAt || ""))
     .slice(0, limit);
 }

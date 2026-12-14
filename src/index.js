@@ -432,7 +432,8 @@ async function graphAsk(cluster, pathAndQuery) {
   return KG.ask("local", u.pathname.replace("/api/graph/", ""), { ...p, verb: p.verb || "*", resource: p.resource || "*" });
 }
 /* ── Incident insights helpers: AI through the root cause engine, Problem records ── */
-const clusterKeyOf = (c) => (sameCluster(c, "local") ? "local" : String(c || "local").toLowerCase());
+// Record key for a cluster: the hub's own cluster is "local"; on a spoke, "local" is the spoke's own name (see clusterKey).
+const clusterKeyOf = (c) => clusterKey(c);
 const problemAutoAfter = () => (String(process.env.PROBLEM_AUTO || "on").toLowerCase() === "off" ? null : Math.max(2, Number(process.env.PROBLEM_AUTO_AFTER) || 3));
 
 /** Ask the cluster's root cause engine (Auto: private first, then Azure) for JSON. */

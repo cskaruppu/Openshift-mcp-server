@@ -22,6 +22,7 @@
 // A FACT NOT READ IS NOT A FACT OF ZERO: a VM never scanned shows "not
 // scanned", never "0 CVEs".
 
+import { ownClusterName } from "../utils/cluster-id.js";
 import { readFile, writeFile, mkdir } from "node:fs/promises";
 import { dirname } from "node:path";
 import { query as dbQuery, isEnabled as dbEnabled } from "../utils/db.js";
@@ -40,7 +41,7 @@ let _deps = {
   kev: async () => new Set(),
   epss: async () => new Map(),
   now: () => Date.now(),
-  storeKey: (cluster) => `vm_guard:${cluster || "local"}`,
+  storeKey: (cluster) => `vm_guard:${ownClusterName(cluster)}`,
 };
 export function configureVmGuard(deps) { _deps = { ..._deps, ...deps }; }
 

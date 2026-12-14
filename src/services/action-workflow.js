@@ -18,6 +18,7 @@
  * mode (single-process only, not durable).
  */
 
+import { ownClusterName } from "../utils/cluster-id.js";
 import { query, isEnabled as dbEnabled } from "../utils/db.js";
 import { ocpGet, ocpPatch, ocpDelete, ocpFetch, canI } from "../utils/openshift-client.js";
 import { createChangeRequest, getRecord, updateRecord } from "../utils/servicenow-client.js";
@@ -639,7 +640,7 @@ export async function executeAction(id) {
     namespace: act.namespace,
     success,
     result: fullResult,
-    cluster: act.cluster || "local",
+    cluster: ownClusterName(act.cluster),
   }).catch(() => {});
 
   // Append a follow-up assistant message to the chat so the user sees the

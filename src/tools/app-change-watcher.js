@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { scopedKey } from "../utils/cluster-id.js";
 import { ocpGet, ocpPatch, ocpPost } from "../utils/openshift-client.js";
 import { readFileSync, writeFileSync, mkdirSync } from "fs";
 import { join, dirname } from "path";
@@ -53,7 +54,7 @@ async function saveToConfigMap(nsList) {
 
 async function loadFromDb() {
   try {
-    const result = await dbQuery("SELECT value FROM kv_store WHERE key = $1", ["tracked_namespaces"]);
+    const result = await dbQuery("SELECT value FROM kv_store WHERE key = $1", [scopedKey("tracked_namespaces")]);
     if (result && result.rows && result.rows.length > 0) {
       const val = result.rows[0].value;
       return Array.isArray(val) ? val : [];
@@ -67,7 +68,7 @@ async function saveToDb(nsList) {
     await dbQuery(
       `INSERT INTO kv_store (key, value, updated_at) VALUES ($1, $2, NOW())
        ON CONFLICT (key) DO UPDATE SET value = $2, updated_at = NOW()`,
-      ["tracked_namespaces", JSON.stringify(nsList)]
+      [scopedKey("tracked_namespaces"), JSON.stringify(nsList)]
     );
     return true;
   } catch { return false; }
@@ -138,7 +139,7 @@ async function persistWatcherState() {
     await dbQuery(
       `INSERT INTO kv_store (key, value, updated_at) VALUES ($1, $2, NOW())
        ON CONFLICT (key) DO UPDATE SET value = $2, updated_at = NOW()`,
-      ["watcher_state", JSON.stringify(state)]
+      [scopedKey("watcher_state"), JSON.stringify(state)]
     );
   } catch {}
   try {
@@ -150,7 +151,7 @@ async function persistWatcherState() {
 async function loadWatcherState() {
   let state = null;
   try {
-    const result = await dbQuery("SELECT value FROM kv_store WHERE key = $1", ["watcher_state"]);
+    const result = await dbQuery("SELECT value FROM kv_store WHERE key = $1", [scopedKey("watcher_state")]);
     if (result?.rows?.length > 0) {
       state = typeof result.rows[0].value === "string" ? JSON.parse(result.rows[0].value) : result.rows[0].value;
     }

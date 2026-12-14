@@ -17,7 +17,7 @@
  */
 
 import { query, isEnabled as dbEnabled } from "../utils/db.js";
-import { sameCluster } from "../utils/cluster-id.js";
+import { sameCluster, ownClusterName } from "../utils/cluster-id.js";
 
 const RETENTION_DAYS = parseInt(process.env.CHANGE_LEDGER_RETENTION_DAYS || "90", 10);
 
@@ -140,7 +140,7 @@ export function computeRevert(remediation, ctx = {}) {
 export async function recordChange(entry) {
   const rec = {
     id: genId(),
-    cluster: entry.cluster || "local",
+    cluster: ownClusterName(entry.cluster),
     appliedAt: entry.appliedAt || new Date().toISOString(),
     namespace: entry.namespace || null,
     resourceKind: entry.resourceKind || null,
