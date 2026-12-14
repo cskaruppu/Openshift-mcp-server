@@ -163,3 +163,14 @@ describe("cluster separation: a spoke never stores its records as the hub", () =
     assert.equal((await STORE.listAssessments({ cluster: "Cluster01" })).length, 1);
   });
 });
+
+describe("hub-side correction for spokes on older versions", () => {
+  it("a row saved as local whose conversation belongs to a spoke is filed under the spoke", async () => {
+    const { _effective } = await import("../../src/services/upgrade-assessment-store.js");
+    assert.equal(_effective({ data: { id: "UPG-1", cluster: "local" }, conv_cluster: "Cluster01" }).cluster, "cluster01");
+    assert.equal(_effective({ data: { id: "UPG-2", cluster: "local" }, conv_cluster: "local" }).cluster, "local");
+    assert.equal(_effective({ data: { id: "UPG-3", cluster: "local" }, conv_cluster: "hub-cluster" }).cluster, "local"); // the hub's own agent
+    assert.equal(_effective({ data: { id: "UPG-4", cluster: "cluster02" }, conv_cluster: "Cluster01" }).cluster, "cluster02"); // never re-file a tagged row
+    assert.equal(_effective({ data: { id: "UPG-5", cluster: "local" } }).cluster, "local");
+  });
+});

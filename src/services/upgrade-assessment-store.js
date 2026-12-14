@@ -116,15 +116,45 @@ export async function saveAssessment(rec) {
   return persist(full);
 }
 
+/**
+ * The cluster a stored row really belongs to. A spoke still running an older
+ * image saves its assessments as "local" through the hub's database; its
+ * conversation, created by the hub, carries the right cluster. Such rows are
+ * corrected here (and in the database) every time they are read.
+ */
+function effective(row) {
+  const rec = row?.data;
+  if (!rec) return null;
+  const conv = row.conv_cluster ? clusterKey(row.conv_cluster) : null;
+  if (clusterKey(rec.cluster) === "local" && conv && conv !== "local") {
+    const fixed = { ...rec, cluster: conv };
+    query(`UPDATE upgrade_assessments SET cluster = $2, data = jsonb_set(data, '{cluster}', to_jsonb($2::text)) WHERE id = $1`, [rec.id, conv]).catch(() => {});
+    return fixed;
+  }
+  return rec;
+}
+const SELECT_WITH_CONV = `SELECT a.data, c.cluster AS conv_cluster FROM upgrade_assessments a LEFT JOIN conversations c ON c.id = a.conversation_id`;
+async function selectRows(where = "", params = [], tail = "") {
+  try { return (await query(`${SELECT_WITH_CONV} ${where} ${tail}`, params)).rows || []; }
+  catch { return ((await query(`SELECT data FROM upgrade_assessments a ${where} ${tail}`, params)).rows || []); } // no conversations table
+}
+
 export async function getAssessment(id) {
-  if (_mem.has(id)) return _mem.get(id);
-  if (!(await initTable())) return null;
+  if (!(await initTable())) return _mem.get(id) || null;
   try {
-    const r = await query(`SELECT data FROM upgrade_assessments WHERE id = $1`, [id]);
-    const rec = r.rows?.[0]?.data || null;
+    const rows = await selectRows("WHERE a.id = $1", [id]);
+    const rec = effective(rows[0]);
     if (rec) _mem.set(id, rec);
-    return rec;
-  } catch { return null; }
+    return rec || _mem.get(id) || null;
+  } catch { return _mem.get(id) || null; }
+}
+
+/** Remove an assessment (administrators; e.g. one filed under the wrong cluster). */
+export async function deleteAssessment(id) {
+  _mem.delete(id);
+  if (!(await initTable())) return true;
+  await query(`DELETE FROM upgrade_assessments WHERE id = $1`, [id]);
+  return true;
 }
 
 export async function updateAssessment(id, patch) {
@@ -136,18 +166,18 @@ export async function updateAssessment(id, patch) {
 /** Light rows for the sidebar: newest first. */
 export async function listAssessments({ cluster = null, limit = 30, includeSuperseded = true } = {}) {
   if (cluster) cluster = storeCluster(cluster);
-  let rows = [];
+  const lim = Math.max(1, Math.min(200, Number(limit) || 30));
+  let rows = null;
   if (await initTable()) {
     try {
-      const r = await query(
-        `SELECT data FROM upgrade_assessments ${cluster ? "WHERE cluster = $1" : ""} ORDER BY created_at DESC LIMIT ${Math.max(1, Math.min(200, Number(limit) || 30))}`,
-        cluster ? [cluster] : []
-      );
-      rows = (r.rows || []).map((x) => x.data).filter(Boolean);
-      for (const x of rows) if (!_mem.has(x.id)) _mem.set(x.id, x);
-    } catch { rows = []; }
+      // Read rows tagged with this cluster AND rows tagged "local" (one may belong to a spoke
+      // via its conversation); keep only those whose effective cluster matches.
+      const raw = await selectRows(cluster ? "WHERE a.cluster = $1 OR a.cluster = 'local'" : "", cluster ? [cluster] : [], `ORDER BY a.created_at DESC LIMIT ${Math.min(1000, lim * 5)}`);
+      rows = raw.map(effective).filter(Boolean).filter((x) => !cluster || clusterKey(x.cluster) === cluster).slice(0, lim);
+      for (const x of rows) _mem.set(x.id, x);
+    } catch { rows = null; }
   }
-  if (!rows.length) rows = [..._mem.values()].filter((x) => !cluster || x.cluster === cluster).sort((a, b) => String(b.createdAt || b.at).localeCompare(String(a.createdAt || a.at))).slice(0, limit);
+  if (rows === null) rows = [..._mem.values()].filter((x) => !cluster || clusterKey(x.cluster) === cluster).sort((a, b) => String(b.createdAt || b.at).localeCompare(String(a.createdAt || a.at))).slice(0, lim);
   if (!includeSuperseded) rows = rows.filter((x) => x.status !== "superseded");
   return rows.map(summaryOf);
 }
@@ -172,4 +202,5 @@ export function summaryOf(rec) {
   };
 }
 
+export const _effective = effective;
 export function _resetStore() { _mem.clear(); _tableReady = null; _seq = 0; }

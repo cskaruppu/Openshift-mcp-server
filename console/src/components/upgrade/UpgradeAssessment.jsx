@@ -64,7 +64,13 @@ function useActions(rec, cluster, setRec) {
     const u = new URL(clusterUrl(`/api/upgrade/assessments/${rec.id}/report.html`, cluster), window.location.href).toString();
     navigator.clipboard.writeText(u).then(() => showToast("Report link copied (read-only; needs a console login)", "ok")).catch(() => showToast(u, "info"));
   };
-  return { busy, raise, rerun, copyLink };
+  const remove = async (onDone) => {
+    if (!window.confirm(`Remove ${rec.id}? This cannot be undone.`)) return;
+    setBusy("remove");
+    try { await call(`/api/upgrade/assessments/${rec.id}`, cluster, "DELETE"); changed(); showToast(`${rec.id} removed`, "ok"); onDone?.(); }
+    catch (e) { showToast(e.message, "error"); } finally { setBusy(null); }
+  };
+  return { busy, raise, rerun, copyLink, remove };
 }
 
 function ChangePill({ change }) {
@@ -243,6 +249,7 @@ export function AssessmentPanel({ id, cluster, onClose }) {
           <a className="upa-btn" href={clusterUrl(`/api/upgrade/assessments/${rec.id}/vms.csv`, cluster)}>VM CSV</a>
           <a className="upa-btn" href={clusterUrl(`/api/upgrade/assessments/${rec.id}/apps.csv`, cluster)}>App CSV</a>
           <button className="upa-btn" onClick={act.copyLink}>Copy link</button>
+          <button className="upa-btn" style={{ marginLeft: "auto" }} disabled={act.busy === "remove"} title="Administrators: remove this assessment" onClick={() => act.remove(onClose)}>Remove</button>
         </div>
       )}
     </aside>

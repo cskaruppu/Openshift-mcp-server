@@ -89,6 +89,24 @@ export async function getChat(id) {
   };
 }
 
+/**
+ * Make sure a conversation exists and is tagged with the cluster it is about.
+ * Called by the hub before it forwards a chat to a cluster. A conversation a
+ * cluster agent created as "local" (meaning itself) is re-tagged; an existing
+ * tag for another cluster is never overwritten.
+ */
+export async function tagConversation(id, cluster, title = "") {
+  if (!id || !(await dbEnabled())) return null;
+  const cl = cluster || "local";
+  await query(
+    `INSERT INTO conversations (id, title, cluster) VALUES ($1, $2, $3)
+     ON CONFLICT (id) DO UPDATE SET cluster = EXCLUDED.cluster
+       WHERE (conversations.cluster IS NULL OR conversations.cluster = 'local') AND EXCLUDED.cluster <> 'local'`,
+    [id, truncateTitle(title || "New chat"), cl]
+  );
+  return { id, cluster: cl };
+}
+
 /** Create a new conversation, tagged with the cluster it belongs to. */
 export async function createChat({ id, title, cluster } = {}) {
   const cid = id || newId();

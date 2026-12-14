@@ -384,7 +384,7 @@ export { invokeAgentTool, hasActiveChannel } from "./services/agent-bridge.js";
 
 // Hub/Spoke federation — proxy API calls to spoke MCP servers for identical results
 import { registerSpoke, unregisterSpoke, hasSpoke, getSpokeUrl, proxyToSpoke, proxyChatToSpoke, getSpokeStatus, updateSpokeHeartbeat, getAllSpokes, startSpokeMode, fedFetch } from "./services/spoke-proxy.js";
-import { sameCluster, requestedCluster } from "./utils/cluster-id.js";
+import { sameCluster, requestedCluster, clusterKey } from "./utils/cluster-id.js";
 export { hasSpoke, getSpokeStatus, proxyChatToSpoke };
 
 const MCP_MODE = (process.env.MCP_MODE || "hub").toLowerCase(); // hub | spoke | control | standalone
@@ -1192,6 +1192,12 @@ async function upgradeAssessmentRoute(req, res, url, cluster, who) {
     let rec = await STORE.getAssessment(m[1]);
     if (!rec || rec.cluster !== ck) return sendJson(res, 404, { error: "Assessment not found for this cluster" });
     const action = m[2] || null;
+    if (!action && req.method === "DELETE") {
+      if (!checkPermission(req, "manage")) return sendJson(res, 403, { error: "Only an administrator can remove an assessment" });
+      await STORE.deleteAssessment(rec.id);
+      logAuditTrailEvent({ type: "action_taken", severity: "warning", title: `Upgrade assessment ${rec.id} removed (${rec.cluster} → ${rec.targetVersion})`, details: { id: rec.id, cluster: rec.cluster }, username: who, source: "ai-ops" });
+      return sendJson(res, 200, { removed: rec.id });
+    }
     if (!action && req.method === "GET") {
       if (rec.change?.sysId && Date.now() - Date.parse(rec.change.updatedAt || 0) > 60_000) rec = await FLOW.refreshChange(rec.id, { getRecord: (await upgradeSnow()).getRecord }).catch(() => rec);
       return sendJson(res, 200, rec);
@@ -4018,6 +4024,10 @@ async function startSSE() {
       const p = url.pathname;
       const isHubLocal =
         p.startsWith("/api/chats") ||
+        // Upgrade assessments are hub records: lists, reports and downloads are read here and
+        // filtered by cluster, so a spoke (on any version) never sees another cluster's list.
+        // Running, re-running and raising the change still go to the cluster itself.
+        (p.startsWith("/api/upgrade/assessments") && (req.method === "GET" || req.method === "DELETE")) ||
         p === "/api/chat/feedback" || p === "/api/chat/feedback/stats" ||
         p === "/api/audit" ||
         p.startsWith("/api/audit-log") || p.startsWith("/api/audit-trail") ||
@@ -4066,6 +4076,24 @@ async function startSSE() {
         }
         if (keepHere) _reqCluster = "local";
         else {
+          // A chat forwarded to a cluster: the hub fixes the conversation's id and cluster
+          // BEFORE forwarding, so everything the cluster saves under that conversation
+          // (messages, upgrade assessments, upgrade sessions) is filed under the right
+          // cluster — whatever version that cluster's agent runs.
+          if (req.method === "POST" && /^\/api\/chat(\/stream)?$/.test(p)) {
+            const buf = await bufferRequestBody(req);
+            let out = buf;
+            try {
+              const body = JSON.parse(buf.toString() || "{}");
+              if (body && typeof body.message === "string" && body.message.trim()) {
+                if (!body.conversationId && !body.chatId) body.conversationId = `conv-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+                const { tagConversation } = await import("./services/chat-history.js");
+                await tagConversation(body.conversationId || body.chatId, clusterKey(queryCluster || headerCluster || "local"), body.message).catch(() => {});
+                out = Buffer.from(JSON.stringify(body));
+              }
+            } catch { /* not JSON: forward as received */ }
+            rewindRequestBody(req, out);
+          }
           const proxied = await proxyToSpoke(_reqCluster, req, res, url, { allowFallback: isHubProxy });
           if (proxied) return;
         }
