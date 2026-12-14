@@ -6,6 +6,7 @@
  */
 
 import { query, isEnabled as dbEnabled } from "../utils/db.js";
+import { ownClusterName as ownCluster } from "../utils/cluster-id.js";
 
 function newId() {
   return (
@@ -119,7 +120,7 @@ export async function addMessage(conversationId, { role, content, html, provider
   await query(
     `INSERT INTO conversations (id, title, cluster) VALUES ($1, $2, $3)
      ON CONFLICT (id) DO NOTHING`,
-    [conversationId, role === "user" ? truncateTitle(content) : "New chat", cluster || "local"]
+    [conversationId, role === "user" ? truncateTitle(content) : "New chat", ownCluster(cluster)]
   );
 
   const r = await query(

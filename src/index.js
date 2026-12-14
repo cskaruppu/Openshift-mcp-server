@@ -1175,7 +1175,7 @@ async function upgradeAssessmentRoute(req, res, url, cluster, who) {
   const FLOW = await import("./services/upgrade-assessment-flow.js");
   const STORE = await import("./services/upgrade-assessment-store.js");
   const UI = await import("./services/upgrade-impact.js");
-  const ck = clusterKeyOf(cluster);
+  const ck = STORE.storeCluster(clusterKeyOf(cluster));
   try {
     if (url.pathname === "/api/upgrade/assessments") {
       if (req.method === "GET") return sendJson(res, 200, { assessments: await STORE.listAssessments({ cluster: ck, limit: Number(url.searchParams.get("limit")) || 30 }) });
@@ -1225,21 +1225,26 @@ async function pollUpgradeAssessments() {
   try {
     const FLOW = await import("./services/upgrade-assessment-flow.js");
     const STORE = await import("./services/upgrade-assessment-store.js");
-    const list = await STORE.listAssessments({ limit: 100 });
+    // Only clusters this process can really read: on a spoke, itself; on the hub, its own cluster
+    // and clusters with stored credentials or a live agent channel. Never assess one cluster
+    // through another's API (a spoke reached only by proxy re-runs its own assessments).
+    const reachable = (c) => (String(process.env.MCP_MODE || "").toLowerCase() === "spoke" ? c === STORE.storeCluster("local") : c === "local" || hasCredentials(c) || hasActiveChannel(c));
+    const list = (await STORE.listAssessments({ limit: 100 })).filter((x) => reachable(x.cluster));
     const snow = await upgradeSnow();
     for (const a of list.filter((x) => x.status === "current" && x.change?.sysId && !["closed", "rejected"].includes(x.change.status))) {
       await FLOW.refreshChange(a.id, { getRecord: snow.getRecord }).catch(() => {});
     }
-    const fresh = await STORE.listAssessments({ limit: 100 });
+    const fresh = (await STORE.listAssessments({ limit: 100 })).filter((x) => reachable(x.cluster));
     const updates = {};
     for (const c of [...new Set(fresh.filter((x) => x.status === "current").map((x) => x.cluster))]) {
-      const cv = await inCluster(c, () => ocpGet("/apis/config.openshift.io/v1/clusterversions/version")).catch(() => null);
+      const cv = await inCluster(c === STORE.storeCluster("local") ? "local" : c, () => ocpGet("/apis/config.openshift.io/v1/clusterversions/version")).catch(() => null);
       updates[c] = (cv?.status?.availableUpdates || []).map((u) => u.version);
     }
     const { addMessage } = await import("./services/chat-history.js");
     for (const d of FLOW.dueReruns(fresh, { updates, beforeHours: Number(process.env.UPGRADE_RERUN_BEFORE_HOURS) || 24 })) {
       try {
-        const rec = await FLOW.runAssessment({ cluster: d.cluster, targetVersion: d.targetVersion, auto: d.reason, by: "automatic", ...(await upgradeAssessmentDeps(d.cluster)) });
+        const target = d.cluster === STORE.storeCluster("local") ? "local" : d.cluster;
+        const rec = await FLOW.runAssessment({ cluster: d.cluster, targetVersion: d.targetVersion, auto: d.reason, by: "automatic", ...(await upgradeAssessmentDeps(target)) });
         if (rec.conversationId) await addMessage(rec.conversationId, { role: "assistant", content: FLOW.rerunMessage(rec, d.reason), provider: "built-in", cluster: d.cluster }).catch(() => {});
         console.log(`[upgrade-assessment] ${d.reason} re-run ${rec.id} for ${d.cluster} → ${d.targetVersion}`);
       } catch (e) { console.error(`[upgrade-assessment] re-run ${d.cluster} → ${d.targetVersion}: ${e.message}`); }

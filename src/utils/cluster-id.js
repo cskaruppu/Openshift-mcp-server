@@ -20,6 +20,25 @@ export function sameCluster(recordCluster, selected) {
   return clusterKey(recordCluster) === clusterKey(selected);
 }
 
+/**
+ * The name to STORE for "this cluster". On the hub that is "local". On a spoke,
+ * "local" means the spoke itself, but the spoke writes through the hub's database
+ * (DB relay), where "local" means the hub — so a spoke must store its own name.
+ * Without this, an assessment or upgrade session run on Cluster01 shows up under
+ * the hub cluster.
+ */
+export function ownCluster(c, env = process.env) {
+  const v = String(c ?? "").trim();
+  if ((!v || v.toLowerCase() === "local") && String(env.MCP_MODE || "").toLowerCase() === "spoke" && env.CLUSTER_NAME) return env.CLUSTER_NAME;
+  return v || "local";
+}
+
+/** ownCluster, but the hub's own agent (HUB_AGENT_CLUSTER) still stores "local" like the hub. */
+export function ownClusterName(c, env = process.env) {
+  const n = ownCluster(c, env);
+  return clusterKey(n) === "local" ? "local" : n;
+}
+
 /** The cluster a hub-local request is about: the ?cluster value, else the hub's own. */
 export const requestedCluster = (url) => url.searchParams.get("cluster") || "local";
 

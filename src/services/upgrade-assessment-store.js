@@ -10,6 +10,10 @@
  */
 
 import { query, isEnabled as dbEnabled } from "../utils/db.js";
+import { ownCluster, clusterKey } from "../utils/cluster-id.js";
+
+/** Stored cluster key: lower-case; a spoke stores its own name, never "local" (see ownCluster). */
+export const storeCluster = (c) => clusterKey(ownCluster(c));
 
 const _mem = new Map();
 let _tableReady = null;
@@ -37,11 +41,29 @@ async function initTable() {
     `);
     await query(`CREATE INDEX IF NOT EXISTS upgrade_assessments_cluster_idx ON upgrade_assessments (cluster, created_at DESC)`).catch(() => {});
     _tableReady = true;
+    await repairSpokeRows();
   } catch (e) {
     console.error("[upgrade-assessments] table init failed, using memory only:", e.message);
     _tableReady = false;
   }
   return _tableReady;
+}
+
+/**
+ * One-off repair on the hub: assessments a spoke saved as "local" before the fix
+ * belong to the cluster their conversation is tagged with.
+ */
+async function repairSpokeRows() {
+  if (String(process.env.MCP_MODE || "").toLowerCase() === "spoke") return;
+  const hub = String(process.env.HUB_AGENT_CLUSTER || "hub-cluster").toLowerCase();
+  try {
+    const r = await query(
+      `UPDATE upgrade_assessments a SET cluster = lower(c.cluster), data = jsonb_set(a.data, '{cluster}', to_jsonb(lower(c.cluster)))
+         FROM conversations c
+        WHERE a.conversation_id = c.id AND a.cluster = 'local' AND c.cluster IS NOT NULL AND lower(c.cluster) NOT IN ('local', $1)
+        RETURNING a.id`, [hub]);
+    if (r?.rows?.length) { console.log(`[upgrade-assessments] moved ${r.rows.length} assessment(s) from the hub to their spoke cluster`); _mem.clear(); }
+  } catch { /* conversations table absent: nothing to repair */ }
 }
 
 /** Next readable ID. Uses the highest stored sequence for the year so IDs survive restarts. */
@@ -82,7 +104,7 @@ async function persist(rec) {
 /** Save a new assessment. Marks earlier current assessments for the same cluster+target as superseded. */
 export async function saveAssessment(rec) {
   const id = rec.id || await nextId(new Date(rec.at || Date.now()));
-  const full = { ...rec, id, status: "current", createdAt: rec.createdAt || rec.at || new Date().toISOString() };
+  const full = { ...rec, id, cluster: storeCluster(rec.cluster), status: "current", createdAt: rec.createdAt || rec.at || new Date().toISOString() };
   const earlier = (await listAssessments({ cluster: full.cluster, limit: 50 })).filter((a) => a.id !== id && a.targetVersion === full.targetVersion && a.status === "current");
   for (const a of earlier) {
     const old = await getAssessment(a.id);
@@ -113,6 +135,7 @@ export async function updateAssessment(id, patch) {
 
 /** Light rows for the sidebar: newest first. */
 export async function listAssessments({ cluster = null, limit = 30, includeSuperseded = true } = {}) {
+  if (cluster) cluster = storeCluster(cluster);
   let rows = [];
   if (await initTable()) {
     try {

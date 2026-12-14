@@ -117,3 +117,30 @@ describe("upgrade assessment flow", () => {
     assert.match(rerunMessage(b, "before-window"), /@@UPGRADE_ASSESSMENT\|/);
   });
 });
+
+describe("cluster separation: a spoke never stores its records as the hub", () => {
+  it("ownCluster / ownClusterName / storeCluster", async () => {
+    const { ownCluster, ownClusterName } = await import("../../src/utils/cluster-id.js");
+    const spoke = { MCP_MODE: "spoke", CLUSTER_NAME: "Cluster01" };
+    assert.equal(ownCluster("local", spoke), "Cluster01");
+    assert.equal(ownCluster("", spoke), "Cluster01");
+    assert.equal(ownCluster("cluster02", spoke), "cluster02");
+    assert.equal(ownCluster("local", {}), "local"); // the hub
+    assert.equal(ownClusterName("local", { MCP_MODE: "spoke", CLUSTER_NAME: "hub-cluster" }), "local"); // the hub's own agent
+    assert.equal(ownClusterName("local", spoke), "Cluster01");
+  });
+
+  it("an assessment saved on a spoke is filed under the spoke and listed only there", async () => {
+    STORE._resetStore();
+    const prev = { mode: process.env.MCP_MODE, name: process.env.CLUSTER_NAME };
+    process.env.MCP_MODE = "spoke"; process.env.CLUSTER_NAME = "Cluster01";
+    try {
+      const rec = await runAssessment({ cluster: "local", targetVersion: "4.17.12", get, preflight });
+      assert.equal(rec.cluster, "cluster01");
+      assert.equal((await STORE.listAssessments({ cluster: "local" }))[0].id, rec.id); // the spoke asks for "local" = itself
+    } finally { process.env.MCP_MODE = prev.mode ?? ""; process.env.CLUSTER_NAME = prev.name ?? ""; if (prev.mode === undefined) delete process.env.MCP_MODE; if (prev.name === undefined) delete process.env.CLUSTER_NAME; }
+    // On the hub, the hub's own list does not contain it; the spoke's does.
+    assert.equal((await STORE.listAssessments({ cluster: "local" })).length, 0);
+    assert.equal((await STORE.listAssessments({ cluster: "Cluster01" })).length, 1);
+  });
+});

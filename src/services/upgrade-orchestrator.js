@@ -10,6 +10,7 @@
  */
 
 import { query, isEnabled as dbEnabled } from "../utils/db.js";
+import { ownClusterName as ownCluster } from "../utils/cluster-id.js";
 import { ocpGet, ocpFetch, withRemoteClusterBridge } from "../utils/openshift-client.js";
 import { hasActiveChannel } from "../index.js";
 import { withClusterDirect, hasCredentials } from "../utils/cluster-credentials.js";
@@ -134,6 +135,15 @@ async function ensureTable() {
   await query(`ALTER TABLE upgrade_sessions ADD COLUMN IF NOT EXISTS cluster TEXT NOT NULL DEFAULT 'local'`).catch(() => {});
   await query(`ALTER TABLE upgrade_sessions ADD COLUMN IF NOT EXISTS executed_at TIMESTAMPTZ`).catch(() => {});
   await query(`ALTER TABLE upgrade_sessions ADD COLUMN IF NOT EXISTS completed_at TIMESTAMPTZ`).catch(() => {});
+  // One-off repair on the hub: sessions a spoke created as "local" (through the DB relay)
+  // belong to the cluster their conversation is tagged with.
+  if (String(process.env.MCP_MODE || "").toLowerCase() !== "spoke") {
+    await query(
+      `UPDATE upgrade_sessions s SET cluster = c.cluster FROM conversations c
+        WHERE s.conversation_id = c.id AND s.cluster = 'local' AND c.cluster IS NOT NULL AND lower(c.cluster) NOT IN ('local', $1)`,
+      [String(process.env.HUB_AGENT_CLUSTER || "hub-cluster").toLowerCase()]
+    ).catch(() => {});
+  }
   return true;
 }
 
@@ -154,7 +164,7 @@ function genId() {
 export async function createSession(conversationId, { fromVersion, targetVersion, channel, cluster }) {
   if (!(await init())) return null;
 
-  const clusterName = cluster || "local";
+  const clusterName = ownCluster(cluster);
 
   // Check for active upgrade sessions on this cluster across ALL conversations
   const activeResult = await query(
@@ -199,7 +209,7 @@ export async function getActiveSession(conversationId, cluster) {
       `SELECT * FROM upgrade_sessions
        WHERE conversation_id = $1 AND cluster = $2 AND state NOT IN ('completed','failed','cancelled')
        ORDER BY updated_at DESC LIMIT 1`,
-      [conversationId, cluster]
+      [conversationId, ownCluster(cluster)]
     );
   } else {
     result = await query(
