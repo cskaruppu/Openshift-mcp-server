@@ -78,7 +78,7 @@ export async function raiseChange(id, { snow = null, who = "operator", startDate
     "Note: for a minor upgrade, OpenShift itself refuses to start while an operator reports Upgradeable=False; that needs the vendor fix or an explicit force at execution, which is a separate decision.",
   ].join("\n") : "");
   if (!snow?.configured) {
-    return store.updateAssessment(id, { change: { number: `LOCAL-${rec.id}`, sysId: null, status: "local", state: "Saved locally (ServiceNow not connected)", raisedBy: who, raisedAt: at, updatedAt: at, riskAccepted } });
+    return store.updateAssessment(id, { change: { number: `LOCAL-${rec.id}`, sysId: null, status: "local", state: "Saved locally (ServiceNow not connected)", raisedBy: who, raisedAt: at, updatedAt: at, riskAccepted }, locked: rec.locked || { by: "system", at, reason: `Change LOCAL-${rec.id} raised` } });
   }
   const risk = riskAccepted || rec.verdict === "fix_first" ? "high" : (rec.vm.restart.length || rec.apps.outages.length) ? "moderate" : "low";
   const created = await snow.create({
@@ -98,7 +98,45 @@ export async function raiseChange(id, { snow = null, who = "operator", startDate
       try { await snow.attach("change_request", change.sysId, name, type, Buffer.from(body)); change.attached.push(name); } catch { /* the change exists; attachments are a bonus */ }
     }
   }
-  return store.updateAssessment(id, { change });
+  return store.updateAssessment(id, { change, locked: rec.locked || { by: "system", at, reason: `Change ${change.number || ""} raised` } });
+}
+
+/** Star / unstar for one user (each user has their own stars). */
+export async function setStar(id, who, on = true, { store = STORE } = {}) {
+  const rec = await store.getAssessment(id);
+  if (!rec) throw Object.assign(new Error("Assessment not found"), { status: 404 });
+  const set = new Set(rec.starredBy || []);
+  if (on) set.add(who); else set.delete(who);
+  return store.updateAssessment(id, { starredBy: [...set] });
+}
+
+/**
+ * Lock protects an assessment from removal. Anyone with write access can lock;
+ * the person who locked it or an administrator can unlock. An assessment whose
+ * change is still open is locked by the system and only an administrator can unlock it.
+ */
+export async function setLock(id, who, on = true, { isAdmin = false, reason = "", store = STORE, now = Date.now } = {}) {
+  const rec = await store.getAssessment(id);
+  if (!rec) throw Object.assign(new Error("Assessment not found"), { status: 404 });
+  if (on) {
+    if (rec.locked) return rec;
+    return store.updateAssessment(id, { locked: { by: who, at: new Date(now()).toISOString(), reason: String(reason || "").slice(0, 300) || null } });
+  }
+  if (!rec.locked) return rec;
+  const changeOpen = rec.change && ["pending", "approved"].includes(rec.change.status);
+  if (!isAdmin && (rec.locked.by !== who || changeOpen)) {
+    throw Object.assign(new Error(changeOpen ? `Locked while change ${rec.change.number} is open; only an administrator can unlock it` : `Locked by ${rec.locked.by}; only they or an administrator can unlock it`), { status: 403 });
+  }
+  return store.updateAssessment(id, { locked: null, unlocked: { by: who, at: new Date(now()).toISOString() } });
+}
+
+/** Remove an assessment. A locked one cannot be removed until it is unlocked. */
+export async function removeAssessment(id, who, { store = STORE } = {}) {
+  const rec = await store.getAssessment(id);
+  if (!rec) throw Object.assign(new Error("Assessment not found"), { status: 404 });
+  if (rec.locked) throw Object.assign(new Error(`${rec.id} is locked${rec.locked.by === "system" ? ` (change ${rec.change?.number || ""} raised)` : ` by ${rec.locked.by}`}; unlock it first`), { status: 409, code: "locked" });
+  await store.deleteAssessment(id);
+  return rec;
 }
 
 /** Re-read the change from ServiceNow and persist its status. */

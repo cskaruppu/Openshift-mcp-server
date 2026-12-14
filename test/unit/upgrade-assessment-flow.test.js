@@ -174,3 +174,39 @@ describe("hub-side correction for spokes on older versions", () => {
     assert.equal(_effective({ data: { id: "UPG-5", cluster: "local" } }).cluster, "local");
   });
 });
+
+describe("star, lock and remove", () => {
+  beforeEach(() => STORE._resetStore());
+  it("stars are per user", async () => {
+    const { setStar } = await import("../../src/services/upgrade-assessment-flow.js");
+    const rec = await runAssessment({ cluster: "c1", targetVersion: "4.17.12", get, preflight });
+    await setStar(rec.id, "anu", true);
+    const b = await setStar(rec.id, "ravi", true);
+    assert.deepEqual(b.starredBy.sort(), ["anu", "ravi"]);
+    assert.deepEqual((await setStar(rec.id, "anu", false)).starredBy, ["ravi"]);
+    assert.deepEqual((await STORE.listAssessments({ cluster: "c1" }))[0].starredBy, ["ravi"]);
+  });
+
+  it("a locked assessment cannot be removed; only the locker or an admin unlocks", async () => {
+    const { setLock, removeAssessment } = await import("../../src/services/upgrade-assessment-flow.js");
+    const rec = await runAssessment({ cluster: "c1", targetVersion: "4.17.12", get, preflight });
+    await setLock(rec.id, "anu", true, { reason: "evidence for audit" });
+    await assert.rejects(removeAssessment(rec.id, "ravi"), (e) => e.code === "locked" && /locked by anu/.test(e.message));
+    await assert.rejects(setLock(rec.id, "ravi", false), /only they or an administrator/);
+    assert.equal((await setLock(rec.id, "anu", false)).locked, null);
+    await removeAssessment(rec.id, "ravi");
+    assert.equal(await STORE.getAssessment(rec.id), null);
+  });
+
+  it("raising a change locks the assessment; while the change is open only an admin can unlock", async () => {
+    const { setLock, removeAssessment } = await import("../../src/services/upgrade-assessment-flow.js");
+    const rec = await runAssessment({ cluster: "c1", targetVersion: "4.17.12", get, preflight });
+    const snow = { configured: true, create: async () => ({ result: { number: "CHG77", sys_id: "x", state: "-4" } }) };
+    const out = await raiseChange(rec.id, { snow, who: "anu" });
+    assert.equal(out.locked.by, "system");
+    assert.match(out.locked.reason, /CHG77/);
+    await assert.rejects(removeAssessment(rec.id, "anu"), /locked \(change CHG77 raised\)/);
+    await assert.rejects(setLock(rec.id, "anu", false), /only an administrator/);
+    assert.equal((await setLock(rec.id, "admin", false, { isAdmin: true })).locked, null);
+  });
+});

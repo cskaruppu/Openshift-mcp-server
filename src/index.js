@@ -1178,7 +1178,12 @@ async function upgradeAssessmentRoute(req, res, url, cluster, who) {
   const ck = STORE.storeCluster(clusterKeyOf(cluster));
   try {
     if (url.pathname === "/api/upgrade/assessments") {
-      if (req.method === "GET") return sendJson(res, 200, { assessments: await STORE.listAssessments({ cluster: ck, limit: Number(url.searchParams.get("limit")) || 30 }) });
+      if (req.method === "GET") {
+        // Each user's starred assessments first, then newest first.
+        const list = (await STORE.listAssessments({ cluster: ck, limit: Number(url.searchParams.get("limit")) || 30 })).map((a) => ({ ...a, starred: (a.starredBy || []).includes(who), starredBy: undefined }));
+        list.sort((a, b) => Number(b.starred) - Number(a.starred));
+        return sendJson(res, 200, { assessments: list });
+      }
       if (req.method !== "POST") return sendJson(res, 405, { error: "Method not allowed" });
       const b = await readJsonBody(req).catch(() => ({}));
       const t = String(b.targetVersion || "").trim();
@@ -1187,20 +1192,33 @@ async function upgradeAssessmentRoute(req, res, url, cluster, who) {
       logAuditTrailEvent({ type: "action_taken", severity: "info", title: `Upgrade assessment ${rec.id}: ${ck} → ${t} (${rec.verdict}, ${rec.score})`, details: { id: rec.id }, username: who, source: "ai-ops" });
       return sendJson(res, 200, rec);
     }
-    const m = url.pathname.match(/^\/api\/upgrade\/assessments\/(UPG-\d{4}-\d{4,})(?:\/(rerun|change|report\.html|vms\.csv|apps\.csv))?$/);
+    const m = url.pathname.match(/^\/api\/upgrade\/assessments\/(UPG-\d{4}-\d{4,})(?:\/(rerun|change|star|lock|report\.html|vms\.csv|apps\.csv))?$/);
     if (!m) return sendJson(res, 404, { error: "Unknown assessment action" });
     let rec = await STORE.getAssessment(m[1]);
     if (!rec || rec.cluster !== ck) return sendJson(res, 404, { error: "Assessment not found for this cluster" });
     const action = m[2] || null;
     if (!action && req.method === "DELETE") {
-      if (!checkPermission(req, "manage")) return sendJson(res, 403, { error: "Only an administrator can remove an assessment" });
-      await STORE.deleteAssessment(rec.id);
+      if (!checkPermission(req, "write")) return sendJson(res, 403, { error: "Operators only" });
+      await FLOW.removeAssessment(rec.id, who);
       logAuditTrailEvent({ type: "action_taken", severity: "warning", title: `Upgrade assessment ${rec.id} removed (${rec.cluster} → ${rec.targetVersion})`, details: { id: rec.id, cluster: rec.cluster }, username: who, source: "ai-ops" });
       return sendJson(res, 200, { removed: rec.id });
     }
+    if (action === "star" && req.method === "POST") {
+      const b = await readJsonBody(req).catch(() => ({}));
+      const out = await FLOW.setStar(rec.id, who, b.on !== false);
+      return sendJson(res, 200, { ...out, starred: (out.starredBy || []).includes(who) });
+    }
+    if (action === "lock" && req.method === "POST") {
+      if (!checkPermission(req, "write")) return sendJson(res, 403, { error: "Operators only" });
+      const b = await readJsonBody(req).catch(() => ({}));
+      const on = b.on !== false;
+      const out = await FLOW.setLock(rec.id, who, on, { isAdmin: checkPermission(req, "manage"), reason: b.reason });
+      logAuditTrailEvent({ type: "action_taken", severity: "info", title: `Upgrade assessment ${rec.id} ${on ? "locked" : "unlocked"}`, details: { id: rec.id }, username: who, source: "ai-ops" });
+      return sendJson(res, 200, out);
+    }
     if (!action && req.method === "GET") {
       if (rec.change?.sysId && Date.now() - Date.parse(rec.change.updatedAt || 0) > 60_000) rec = await FLOW.refreshChange(rec.id, { getRecord: (await upgradeSnow()).getRecord }).catch(() => rec);
-      return sendJson(res, 200, rec);
+      return sendJson(res, 200, { ...rec, starred: (rec.starredBy || []).includes(who), starredBy: undefined });
     }
     if (action === "report.html") { const h = UI.reportHtml(rec); res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Content-Length": Buffer.byteLength(h) }); return res.end(h); }
     if (action === "vms.csv" || action === "apps.csv") {
@@ -4027,7 +4045,7 @@ async function startSSE() {
         // Upgrade assessments are hub records: lists, reports and downloads are read here and
         // filtered by cluster, so a spoke (on any version) never sees another cluster's list.
         // Running, re-running and raising the change still go to the cluster itself.
-        (p.startsWith("/api/upgrade/assessments") && (req.method === "GET" || req.method === "DELETE")) ||
+        (p.startsWith("/api/upgrade/assessments") && (req.method === "GET" || req.method === "DELETE" || /\/(star|lock)$/.test(p))) ||
         p === "/api/chat/feedback" || p === "/api/chat/feedback/stats" ||
         p === "/api/audit" ||
         p.startsWith("/api/audit-log") || p.startsWith("/api/audit-trail") ||

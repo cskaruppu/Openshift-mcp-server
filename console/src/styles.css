@@ -11764,3 +11764,10 @@ select.ist-chip { padding-right: 8px; }
 .upa-pb .upa-risk, .upa-box .upa-risk { margin: 8px 0 0; }
 .upa-input { width: 100%; box-sizing: border-box; margin-top: 6px; padding: 7px 9px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg-deep, transparent); color: var(--text); font: inherit; font-size: .8rem; resize: vertical; }
 .upa-check { display: flex; gap: 7px; align-items: flex-start; margin-top: 7px; font-size: .78rem; color: var(--text); }
+.upa-si-row { display: flex; align-items: center; min-width: 0; white-space: nowrap; overflow: hidden; }
+.upa-si-acts { margin-left: auto; display: inline-flex; gap: 2px; padding-left: 4px; }
+.upa-icon { display: inline-grid; place-items: center; width: 20px; height: 20px; border-radius: 6px; border: none; background: transparent; color: var(--text2); cursor: pointer; padding: 0; }
+.upa-icon:hover { background: #8a96a822; color: var(--text); } .upa-icon.on { color: #e0a100; } .upa-icon.static { cursor: default; } .upa-icon.static:hover { background: transparent; color: var(--text2); }
+.upa-icon.rm { opacity: 0; } .upa-si:hover .upa-icon.rm, .upa-si:focus-within .upa-icon.rm { opacity: 1; } .upa-icon.rm:hover { color: #d9363e; }
+.upa-card-h .upa-icon { margin-left: 2px; }
+.upa-btn svg { flex: none; }

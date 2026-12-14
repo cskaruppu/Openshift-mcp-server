@@ -55,3 +55,11 @@ The new run supersedes the old one and keeps the change. Poll interval: `UPGRADE
 ## API
 `GET/POST /api/upgrade/assessments` · `GET /api/upgrade/assessments/:id` · `POST …/:id/rerun` ·
 `POST …/:id/change` · `GET …/:id/report.html | vms.csv | apps.csv` (all take `?cluster=`).
+
+## Star, lock and remove
+- **Star** (per user): your starred assessments are listed first in your own sidebar.
+- **Lock**: protects an assessment from removal (optional reason). Raising a change locks it
+  automatically (it is the change board's evidence). The person who locked it or an administrator
+  can unlock; while its change is open, only an administrator can.
+- **Remove** (operators): removes an unlocked assessment; locked ones must be unlocked first.
+  Lock, unlock and remove are written to the audit trail.

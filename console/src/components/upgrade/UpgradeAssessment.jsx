@@ -18,6 +18,11 @@ const VERDICT = {
 const CHANGE = { pending: "Awaiting approval", approved: "Approved", rejected: "Rejected", closed: "Closed", local: "Saved locally" };
 const fmtMin = (m) => (m == null ? "—" : `${Math.floor(m / 60) ? `${Math.floor(m / 60)} h ` : ""}${m % 60} min`);
 const when = (iso) => { try { return new Date(iso).toLocaleString([], { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }); } catch { return iso || ""; } };
+const IconStar = ({ on }) => <svg width="13" height="13" viewBox="0 0 24 24" fill={on ? "currentColor" : "none"} stroke="currentColor" strokeWidth="2"><polygon points="12 2 15.1 8.6 22 9.3 16.8 14 18.2 21 12 17.3 5.8 21 7.2 14 2 9.3 8.9 8.6 12 2"/></svg>;
+const IconLock = ({ open }) => <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><rect x="4" y="11" width="16" height="10" rx="2"/>{open ? <path d="M8 11V7a4 4 0 0 1 7.5-2"/> : <path d="M8 11V7a4 4 0 0 1 8 0v4"/>}</svg>;
+const IconX = () => <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>;
+const lockText = (l) => (l ? (l.by === "system" ? l.reason || "Locked: change raised" : `Locked by ${l.by}${l.reason ? `: ${l.reason}` : ""}`) : "");
+
 export const openAssessment = (id) => window.dispatchEvent(new CustomEvent("upa:open", { detail: { id } }));
 const changed = () => window.dispatchEvent(new CustomEvent("upa:changed"));
 
@@ -70,7 +75,19 @@ function useActions(rec, cluster, setRec) {
     try { await call(`/api/upgrade/assessments/${rec.id}`, cluster, "DELETE"); changed(); showToast(`${rec.id} removed`, "ok"); onDone?.(); }
     catch (e) { showToast(e.message, "error"); } finally { setBusy(null); }
   };
-  return { busy, raise, rerun, copyLink, remove };
+  const star = async () => {
+    try { const d = await call(`/api/upgrade/assessments/${rec.id}/star`, cluster, "POST", { on: !rec.starred }); setRec({ ...rec, starred: d.starred }); changed(); }
+    catch (e) { showToast(e.message, "error"); }
+  };
+  const lock = async () => {
+    const on = !rec.locked;
+    const reason = on ? (window.prompt(`Lock ${rec.id} so it cannot be removed. Reason (optional):`, "") ?? null) : "";
+    if (on && reason === null) return;
+    setBusy("lock");
+    try { const d = await call(`/api/upgrade/assessments/${rec.id}/lock`, cluster, "POST", { on, reason }); setRec({ ...d, starred: rec.starred }); changed(); showToast(`${rec.id} ${on ? "locked" : "unlocked"}`, "ok"); }
+    catch (e) { showToast(e.message, "error"); } finally { setBusy(null); }
+  };
+  return { busy, raise, rerun, copyLink, remove, star, lock };
 }
 
 function ChangePill({ change }) {
@@ -135,6 +152,8 @@ export function AssessmentCard({ data, cluster, onQuery }) {
         <span className="ttl">{rec.auto === "before-window" ? "Re-assessed before the window" : rec.auto === "new-version" ? "New version assessed" : "Upgrade assessment"} · {rec.cluster} {rec.fromVersion} → {rec.targetVersion}</span>
         <span className="upa-pill">{rec.upgradeType}</span>
         <ChangePill change={rec.change} />
+        {rec.locked && <span className="upa-pill" title={lockText(rec.locked)}><IconLock /> Locked</span>}
+        <button className={`upa-icon${rec.starred ? " on" : ""}`} title={rec.starred ? "Unstar" : "Star"} onClick={act.star}><IconStar on={rec.starred} /></button>
         <span className="upa-id">{rec.id} · {when(rec.at)}{rec.supersedes ? ` · supersedes ${rec.supersedes.replace(/^UPG-\d{4}-/, "")}` : ""}</span>
       </div>
       {superseded && <div className="upa-old">Superseded by {rec.supersededBy}. <button className="upa-link" onClick={() => openAssessment(rec.supersededBy)}>Open the latest</button></div>}
@@ -249,28 +268,42 @@ export function AssessmentPanel({ id, cluster, onClose }) {
           <a className="upa-btn" href={clusterUrl(`/api/upgrade/assessments/${rec.id}/vms.csv`, cluster)}>VM CSV</a>
           <a className="upa-btn" href={clusterUrl(`/api/upgrade/assessments/${rec.id}/apps.csv`, cluster)}>App CSV</a>
           <button className="upa-btn" onClick={act.copyLink}>Copy link</button>
-          <button className="upa-btn" style={{ marginLeft: "auto" }} disabled={act.busy === "remove"} title="Administrators: remove this assessment" onClick={() => act.remove(onClose)}>Remove</button>
+          <button className="upa-btn" style={{ marginLeft: "auto" }} onClick={act.star}><IconStar on={rec.starred} />&nbsp;{rec.starred ? "Starred" : "Star"}</button>
+          <button className="upa-btn" disabled={act.busy === "lock"} title={rec.locked ? lockText(rec.locked) : "Protect from removal"} onClick={act.lock}><IconLock open={!rec.locked} />&nbsp;{rec.locked ? "Unlock" : "Lock"}</button>
+          <button className="upa-btn" disabled={act.busy === "remove" || !!rec.locked} title={rec.locked ? `${lockText(rec.locked)} — unlock to remove` : "Remove this assessment"} onClick={() => act.remove(onClose)}>Remove</button>
         </div>
       )}
     </aside>
   );
 }
 
-/** Saved assessments in the chat sidebar. */
+/** Saved assessments in the chat sidebar: your starred ones first; star, lock state and remove per row. */
 export function AssessmentSidebar({ cluster, activeId }) {
   const [list, setList] = useState([]);
-  const load = useCallback(() => call("/api/upgrade/assessments?limit=8", cluster).then((d) => setList(d.assessments || [])).catch(() => setList([])), [cluster]);
+  const load = useCallback(() => call("/api/upgrade/assessments?limit=12", cluster).then((d) => setList(d.assessments || [])).catch(() => setList([])), [cluster]);
   useEffect(() => { load(); const t = setInterval(load, 60_000); window.addEventListener("upa:changed", load); return () => { clearInterval(t); window.removeEventListener("upa:changed", load); }; }, [load]);
   if (!list.length) return null;
   const dot = (a) => (a.change?.status === "closed" ? "ok" : (VERDICT[a.verdict] || VERDICT.ready).tone);
+  const star = (a) => call(`/api/upgrade/assessments/${a.id}/star`, cluster, "POST", { on: !a.starred }).then(load).catch((e) => showToast(e.message, "error"));
+  const remove = (a) => {
+    if (!window.confirm(`Remove ${a.id}? This cannot be undone.`)) return;
+    call(`/api/upgrade/assessments/${a.id}`, cluster, "DELETE").then(() => { showToast(`${a.id} removed`, "ok"); changed(); if (a.id === activeId) window.dispatchEvent(new CustomEvent("upa:open", { detail: { id: null } })); }).catch((e) => showToast(e.message, "error"));
+  };
   return (
     <div className="upa-side">
       <div className="ac-hist-label">Upgrade assessments</div>
       {list.map((a) => (
-        <button key={a.id} className={`upa-si${a.id === activeId ? " on" : ""}${a.status === "superseded" ? " old" : ""}`} onClick={() => openAssessment(a.id)} title={a.headline}>
-          <span className={`upa-dot ${dot(a)}`} /><b>{a.id.replace(/^UPG-\d{4}-/, "UPG-")}</b> · {a.cluster} → {a.targetVersion}
+        <div key={a.id} role="button" tabIndex={0} className={`upa-si${a.id === activeId ? " on" : ""}${a.status === "superseded" ? " old" : ""}`} onClick={() => openAssessment(a.id)} onKeyDown={(e) => e.key === "Enter" && openAssessment(a.id)} title={a.headline}>
+          <div className="upa-si-row">
+            <span className={`upa-dot ${dot(a)}`} /><b>{a.id.replace(/^UPG-\d{4}-/, "UPG-")}</b>&nbsp;· {a.cluster === "local" ? "hub" : a.cluster} → {a.targetVersion}
+            <span className="upa-si-acts" onClick={(e) => e.stopPropagation()}>
+              {a.locked && <span className="upa-icon static" title={lockText(a.locked)}><IconLock /></span>}
+              <button className={`upa-icon${a.starred ? " on" : ""}`} title={a.starred ? "Unstar" : "Star"} onClick={() => star(a)}><IconStar on={a.starred} /></button>
+              {!a.locked && <button className="upa-icon rm" title="Remove" onClick={() => remove(a)}><IconX /></button>}
+            </span>
+          </div>
           <span className="m">{a.status === "superseded" ? "superseded" : a.change ? `${a.change.number} · ${CHANGE[a.change.status] || a.change.state}` : (VERDICT[a.verdict] || VERDICT.ready).label} · {when(a.at)}</span>
-        </button>
+        </div>
       ))}
     </div>
   );

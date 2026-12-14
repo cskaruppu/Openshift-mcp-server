@@ -188,6 +188,7 @@ export function summaryOf(rec) {
     id: rec.id, cluster: rec.cluster, fromVersion: rec.fromVersion, targetVersion: rec.targetVersion, upgradeType: rec.upgradeType,
     at: rec.at, createdAt: rec.createdAt, verdict: rec.verdict, score: rec.score, headline: rec.headline, impactLine: rec.impactLine,
     status: rec.status, supersedes: rec.supersedes || null, supersededBy: rec.supersededBy || null, auto: rec.auto || null,
+    locked: rec.locked || null, starredBy: rec.starredBy || [],
     change: rec.change || null, conversationId: rec.conversationId || null,
     tiles: {
       platform: { pass: rec.platform?.pass ?? 0, total: rec.platform?.total ?? 0, fail: rec.platform?.fail ?? 0 },
