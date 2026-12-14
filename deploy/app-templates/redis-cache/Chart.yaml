@@ -1,0 +1,8 @@
+apiVersion: v2
+name: redis-cache
+description: Redis cache — StatefulSet with a PVC, internal Service, no Route
+type: application
+version: 2.0.5
+appVersion: "7.2"
+annotations:
+  tcs.io/owner: data-team

@@ -1274,6 +1274,157 @@ async function upgradeAssessmentRoute(req, res, url, cluster, who) {
 }
 
 /** Automatic re-runs: the night before an approved window, and when a newer patch appears. Posts into the chat. */
+// ── App Deployment Agent · bring your own templates ─────────────────────────
+// Catalog (synced from the platform team's Git), Sources, and onboarding runs
+// (plan → review → render → apply now or GitOps pull request). Hub records:
+// the hub renders and checks; the deploy itself still goes through
+// /api/automation/deploy on the target cluster.
+async function untgz(buf) {
+  const { gunzipSync } = await import("node:zlib");
+  const tarStream = (await import("tar-stream")).default;
+  const data = gunzipSync(buf);
+  const files = {};
+  let total = 0;
+  await new Promise((resolve, reject) => {
+    const ex = tarStream.extract();
+    ex.on("entry", (h, stream, next) => {
+      const chunks = [];
+      stream.on("data", (c) => chunks.push(c));
+      stream.on("end", () => {
+        const name = String(h.name || "").replace(/^\.\//, "");
+        if (h.type === "file" && name && !name.includes("..")) {
+          const b = Buffer.concat(chunks);
+          total += b.length;
+          if (total > 8 << 20) return reject(new Error("Chart archive is larger than 8 MB"));
+          files[name] = b.includes(0) ? { b64: b.toString("base64") } : b.toString("utf8");
+        }
+        next();
+      });
+      stream.resume();
+    });
+    ex.on("finish", resolve);
+    ex.on("error", reject);
+    ex.end(data);
+  });
+  return files;
+}
+
+async function appTemplatesRoute(req, res, url, who) {
+  const CAT = await import("./services/app-template-catalog.js");
+  const RUNS = await import("./services/app-template-runs.js");
+  const { toolVersions } = await import("./services/app-template-render.js");
+  const git = await import("./services/remediation/git-providers.js");
+  const p = url.pathname;
+  const isWrite = req.method !== "GET";
+  if (isWrite && !checkPermission(req, "write")) return sendJson(res, 403, { error: "Operators only" });
+  const fail = (e) => sendJson(res, e.status || 400, { error: e.message, ...(e.code ? { code: e.code } : {}), ...(e.errors ? { errors: e.errors } : {}) });
+  try {
+    if (p === "/api/app-templates" && req.method === "GET") {
+      const [list, settings, tools] = await Promise.all([CAT.listCatalog(), CAT.getSettings(), toolVersions()]);
+      const tRepo = settings.templatesRepoUrl ? git.parseRepoUrl(settings.templatesRepoUrl) : null;
+      const aRepo = settings.appsRepoUrl ? git.parseRepoUrl(settings.appsRepoUrl) : null;
+      return sendJson(res, 200, {
+        ...list, tools,
+        settings: { ...settings, templatesToken: tRepo ? { host: tRepo.host, env: tRepo.tokenEnv, configured: tRepo.configured } : null, appsToken: aRepo ? { host: aRepo.host, env: aRepo.tokenEnv, configured: aRepo.configured } : null },
+        approvedCount: list.items.filter((t) => t.state === "approved").length,
+      });
+    }
+    if (p === "/api/app-templates/settings") {
+      if (req.method === "GET") return sendJson(res, 200, await CAT.getSettings());
+      if (req.method !== "PUT" && req.method !== "POST") return sendJson(res, 405, { error: "Method not allowed" });
+      if (!checkPermission(req, "manage")) return sendJson(res, 403, { error: "Only an administrator can change template sources" });
+      const saved = await CAT.saveSettings(await readJsonBody(req).catch(() => ({})), who);
+      logAuditTrailEvent({ type: "config_change", severity: "info", title: "App template sources updated", details: { templatesRepoUrl: saved.templatesRepoUrl, appsRepoUrl: saved.appsRepoUrl, approval: saved.approval }, username: who, source: "ai-ops" });
+      return sendJson(res, 200, saved);
+    }
+    if (p === "/api/app-templates/sync" && req.method === "POST") {
+      const out = await CAT.syncFromGit({ git, by: who });
+      logAuditTrailEvent({ type: "action_taken", severity: "info", title: `App templates synced at ${String(out.commit).slice(0, 12)}: ${out.added} new, ${out.changed} changed, ${out.removed} removed`, details: out, username: who, source: "ai-ops" });
+      return sendJson(res, 200, out);
+    }
+    if (p === "/api/app-templates/upload" && req.method === "POST") {
+      const b = await readJsonBody(req).catch(() => ({}));
+      let files;
+      if (typeof b.yaml === "string" && b.yaml.trim()) files = { [`${String(b.name || "template").replace(/[^\w.-]/g, "-")}.yaml`]: b.yaml.slice(0, 1 << 20) };
+      else if (typeof b.tgz === "string" && b.tgz) files = await untgz(Buffer.from(b.tgz, "base64"));
+      else return sendJson(res, 400, { error: "Paste an OpenShift Template, or upload a packaged Helm chart (.tgz)" });
+      const added = await CAT.addUploaded({ files, by: who });
+      logAuditTrailEvent({ type: "action_taken", severity: "info", title: `App template uploaded: ${added.map((t) => t.id).join(", ")}`, details: { ids: added.map((t) => t.id) }, username: who, source: "ai-ops" });
+      return sendJson(res, 200, { added: added.map(CAT.summary) });
+    }
+    const tm = p.match(/^\/api\/app-templates\/t\/([^/]+)(?:\/(decision|recheck))?$/);
+    if (tm) {
+      const id = decodeURIComponent(tm[1]);
+      if (!tm[2] && req.method === "GET") { const t = await CAT.getTemplate(id); return t ? sendJson(res, 200, t) : sendJson(res, 404, { error: "Template not found" }); }
+      if (tm[2] === "recheck" && req.method === "POST") return sendJson(res, 200, CAT.summary(await CAT.recheck(id)));
+      if (tm[2] === "decision" && req.method === "POST") {
+        const b = await readJsonBody(req).catch(() => ({}));
+        if (!checkPermission(req, process.env.APP_TEMPLATE_APPROVER_ROLE || "manage")) return sendJson(res, 403, { error: "Only a template approver can decide", code: "approver_only" });
+        const t = await CAT.decide(id, { decision: b.decision, reason: b.reason, by: who, isAdmin: checkPermission(req, "manage") });
+        logAuditTrailEvent({ type: "action_taken", severity: t.exception && b.decision === "approve" ? "warning" : "info", title: `App template ${id}: ${b.decision}${t.exception && b.decision === "approve" ? " (exception — checks failed)" : ""}`, details: { id, decision: b.decision, reason: b.reason || null }, username: who, source: "ai-ops" });
+        return sendJson(res, 200, CAT.summary(t));
+      }
+      return sendJson(res, 405, { error: "Method not allowed" });
+    }
+    const cluster = clusterKey(requestedCluster(url) || "local");
+    if (p === "/api/app-templates/runs" && req.method === "GET") return sendJson(res, 200, { runs: await RUNS.listRuns({ cluster, limit: Number(url.searchParams.get("limit")) || 30 }) });
+    if (p === "/api/app-templates/plan" && req.method === "POST") {
+      if (enforceRateLimit(req, res, { burst: 5, refillPerSec: 0.1 })) return;
+      const b = await readJsonBody(req).catch(() => ({}));
+      const run = await RUNS.planRun({
+        requirement: String(b.requirement || "").slice(0, 120000), namespace: String(b.namespace || "").trim(), cluster, by: who,
+        source: { name: b.sourceName ? String(b.sourceName).slice(0, 200) : null, url: b.sourceUrl ? String(b.sourceUrl).slice(0, 2000) : null },
+        extractAI: async (parsed) => (await extractAIS(parsed, {}))?.intent,
+      });
+      logAuditTrailEvent({ type: "action_taken", severity: "info", title: `Onboarding ${run.id} planned: ${run.appName} → ${cluster}/${run.namespace} (${run.tiers.filter((t) => t.template).length}/${run.tiers.length} tiers on templates)`, details: { id: run.id }, username: who, source: "ai-ops" });
+      return sendJson(res, 200, run);
+    }
+    const rm = p.match(/^\/api\/app-templates\/runs\/(ONB-\d{4}-\d{4,})(?:\/(tier|render|delivery|pr))?$/);
+    if (!rm) return sendJson(res, 404, { error: "Unknown templates endpoint" });
+    const existing = await RUNS.getRun(rm[1]);
+    if (!existing || existing.cluster !== cluster) return sendJson(res, 404, { error: "Onboarding not found for this cluster" });
+    const action = rm[2] || null;
+    if (!action && req.method === "GET") return sendJson(res, 200, existing);
+    if (action === "pr" && req.method === "GET") return sendJson(res, 200, await RUNS.refreshPullRequest(existing.id, { git }));
+    if (req.method !== "POST") return sendJson(res, 405, { error: "Method not allowed" });
+    const b = await readJsonBody(req).catch(() => ({}));
+    if (action === "tier") return sendJson(res, 200, await RUNS.updateTier(existing.id, String(b.tier || ""), { template: b.template, set: b.set, unset: b.unset, confirm: b.confirm }, who));
+    if (action === "render") {
+      const out = await RUNS.renderRun(existing.id, { by: who, profile: b.profile });
+      return sendJson(res, 200, { run: out.run, manifests: out.manifests, yaml: out.yaml, namespace: out.run.namespace, appName: out.run.appName });
+    }
+    if (action === "delivery") {
+      const run = await RUNS.recordDelivery(existing.id, { kind: b.kind, ok: b.ok, cluster, deployId: b.deployId, changeRequest: b.changeRequest, by: who });
+      if (b.kind === "applied") logAuditTrailEvent({ type: "action_taken", severity: "info", title: `Onboarding ${run.id} applied to ${cluster}/${run.namespace}`, details: { id: run.id, deployId: b.deployId || null }, username: who, source: "ai-ops" });
+      return sendJson(res, 200, run);
+    }
+    if (action === "pr") {
+      const SN = await import("./utils/servicenow-client.js");
+      const run = await RUNS.openPullRequest(existing.id, { git, snow: process.env.SERVICENOW_INSTANCE ? { createChangeRequest: SN.createChangeRequest } : null, by: who });
+      logAuditTrailEvent({ type: "action_taken", severity: "info", title: `Onboarding ${run.id}: pull request #${run.pr?.number} opened for ${run.appName}`, details: { id: run.id, pr: run.pr?.url, change: run.change?.number || null }, username: who, source: "ai-ops" });
+      return sendJson(res, 200, run);
+    }
+    return sendJson(res, 404, { error: "Unknown action" });
+  } catch (e) { return fail(e); }
+}
+
+/** Sync the template catalog on its schedule and follow open onboarding pull requests. */
+let _appTplLastSync = 0;
+async function pollAppTemplates() {
+  if (String(process.env.MCP_MODE || "").toLowerCase() === "spoke") return;
+  try {
+    const CAT = await import("./services/app-template-catalog.js");
+    const RUNS = await import("./services/app-template-runs.js");
+    const git = await import("./services/remediation/git-providers.js");
+    const s = await CAT.getSettings();
+    if (s.templatesRepoUrl && s.syncMinutes > 0 && Date.now() - _appTplLastSync > s.syncMinutes * 60_000) {
+      _appTplLastSync = Date.now();
+      await CAT.syncFromGit({ git, by: "scheduled sync" }).catch((e) => console.error("[app-templates] sync:", e.message));
+    }
+    for (const id of await RUNS.openPullRequests()) await RUNS.refreshPullRequest(id, { git }).catch(() => {});
+  } catch (e) { console.error("[app-templates] poll:", e.message); }
+}
+
 async function pollUpgradeAssessments() {
   try {
     const FLOW = await import("./services/upgrade-assessment-flow.js");
@@ -4062,6 +4213,9 @@ async function startSSE() {
         // filtered by cluster, so a spoke (on any version) never sees another cluster's list.
         // Running, re-running and raising the change still go to the cluster itself.
         (p.startsWith("/api/upgrade/assessments") && (req.method === "GET" || req.method === "DELETE" || /\/(star|lock)$/.test(p))) ||
+        // App templates: catalog, sources and onboarding runs are hub records; the
+        // deploy itself still goes to the cluster through /api/automation/deploy.
+        p.startsWith("/api/app-templates") ||
         p === "/api/chat/feedback" || p === "/api/chat/feedback/stats" ||
         p === "/api/audit" ||
         p.startsWith("/api/audit-log") || p.startsWith("/api/audit-trail") ||
@@ -10988,6 +11142,12 @@ spec:
       return;
     }
 
+    // App Deployment Agent · bring your own templates (hub records)
+    if (url.pathname === "/api/app-templates" || url.pathname.startsWith("/api/app-templates/")) {
+      const who = req.user?.name || (getAuthMode() === "none" ? "admin" : "operator");
+      return await appTemplatesRoute(req, res, url, who);
+    }
+
     // Upgrade impact assessments (persistent; AI Chat card and side panel)
     if (url.pathname === "/api/upgrade/assessments" || url.pathname.startsWith("/api/upgrade/assessments/")) {
       const who = req.user?.name || (getAuthMode() === "none" ? "admin" : "operator");
@@ -14069,6 +14229,8 @@ spec:
   _upgradePollTimer = setInterval(pollUpgradeSessions, UPGRADE_POLL_INTERVAL);
   // Upgrade assessments: follow change approval and re-run before the window / on a new patch (every 30 min).
   setInterval(pollUpgradeAssessments, Number(process.env.UPGRADE_ASSESSMENT_POLL_MS) || 30 * 60_000).unref?.();
+  // App templates: scheduled catalog sync (APP_TEMPLATES_SYNC_MINUTES) and onboarding pull-request status.
+  setInterval(pollAppTemplates, 5 * 60_000).unref?.();
 
   // ── Autonomous incident loop ────────────────────────────────────────────
   // Runs the threshold detector on a schedule and (a) closes incidents whose

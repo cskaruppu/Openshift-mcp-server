@@ -1,0 +1,22 @@
+name: batch-job
+version: 1.3.0
+owner: platform-team
+description: CronJob with resource limits and a config map
+match:
+  roles: [job, batch]
+kustomize:
+  image: app-image          # the image name in the base that values.image replaces
+  configMap: batch-config   # values.env merges into this generated ConfigMap
+  namePrefix: true          # objects are named <tier>-batch-job
+  bindings:
+    - value: schedule
+      target: { kind: CronJob, name: batch-job }
+      path: /spec/schedule
+schema:
+  type: object
+  additionalProperties: false
+  required: [image]
+  properties:
+    image: { type: string, minLength: 3, not: { pattern: ":latest$" } }
+    schedule: { type: string, default: "0 * * * *", pattern: "^(\\S+\\s+){4}\\S+$" }
+    env: { type: object, additionalProperties: { type: string } }

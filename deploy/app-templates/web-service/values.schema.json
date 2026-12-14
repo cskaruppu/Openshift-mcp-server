@@ -1,0 +1,33 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["image"],
+  "properties": {
+    "fullnameOverride": { "type": "string", "description": "Object names; the agent sets the tier name" },
+    "image": { "type": "string", "minLength": 3, "not": { "pattern": ":latest$" }, "description": "Container image, pinned (no :latest)" },
+    "replicas": { "type": "integer", "minimum": 1, "maximum": 50 },
+    "port": { "type": "integer", "minimum": 1024, "maximum": 65535, "description": "Non-privileged container port" },
+    "env": { "type": "object", "additionalProperties": { "type": "string" } },
+    "resources": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "requests": { "type": "object", "additionalProperties": false, "properties": { "cpu": { "type": "string" }, "memory": { "type": "string" } } },
+        "limits": { "type": "object", "additionalProperties": false, "properties": { "cpu": { "type": "string" }, "memory": { "type": "string" } } }
+      }
+    },
+    "probes": { "type": "object", "additionalProperties": false, "properties": { "path": { "type": "string", "pattern": "^/" } } },
+    "route": { "type": "object", "additionalProperties": false, "properties": { "enabled": { "type": "boolean" }, "host": { "type": "string" } } },
+    "autoscaling": {
+      "type": "object", "additionalProperties": false,
+      "properties": { "enabled": { "type": "boolean" }, "minReplicas": { "type": "integer", "minimum": 2 }, "maxReplicas": { "type": "integer", "maximum": 50 }, "targetCPU": { "type": "integer", "minimum": 10, "maximum": 95 } }
+    },
+    "networkPolicy": { "type": "object", "additionalProperties": false, "properties": { "from": { "type": "array", "items": { "type": "string" } } } }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "route": { "properties": { "enabled": { "const": true } } } } },
+      "then": { "properties": { "replicas": { "minimum": 2, "description": "exposed services run at least 2 replicas" } } }
+    }
+  ]
+}

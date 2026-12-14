@@ -1,0 +1,15 @@
+fullnameOverride: ""
+image: ""
+replicas: 2
+port: 7070
+env: {}
+secretEnv: {}
+resources:
+  requests: { cpu: 100m, memory: 128Mi }
+  limits: { cpu: 500m, memory: 256Mi }
+probes:
+  grpc: true
+pdb:
+  minAvailable: 1
+networkPolicy:
+  from: []

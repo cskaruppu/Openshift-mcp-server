@@ -1,0 +1,5 @@
+owner: platform-team
+match:
+  roles: [frontend]
+  protocols: [http]
+  exposed: true

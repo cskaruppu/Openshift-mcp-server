@@ -1,0 +1,5 @@
+owner: data-team
+match:
+  images: ["redis:*", "*/redis:*", "*redis*"]
+  roles: [database, cache]
+  exposed: false

@@ -1,0 +1,126 @@
+apiVersion: template.openshift.io/v1
+kind: Template
+metadata:
+  name: postgres-statefulset
+  annotations:
+    description: PostgreSQL as a StatefulSet with a PVC and generated credentials
+    openshift.io/display-name: PostgreSQL (StatefulSet)
+    tcs.io/version: 2.2.0
+    tcs.io/owner: data-team
+    tcs.io/match-roles: database
+    tcs.io/match-images: "*postgres*"
+labels:
+  template: postgres-statefulset
+parameters:
+  - name: NAME
+    description: Name of the service and StatefulSet
+    required: true
+  - name: IMAGE
+    description: PostgreSQL image
+    value: quay.io/sclorg/postgresql-16-c9s:c9s
+  - name: PORT
+    value: "5432"
+  - name: REPLICAS
+    value: "1"
+  - name: VOLUME_CAPACITY
+    description: Size of the data volume
+    value: 1Gi
+  - name: MEMORY_REQUEST
+    value: 256Mi
+  - name: MEMORY_LIMIT
+    value: 512Mi
+  - name: CPU_REQUEST
+    value: 100m
+  - name: CPU_LIMIT
+    value: "1"
+  - name: POSTGRESQL_DATABASE
+    value: appdb
+  - name: POSTGRESQL_USER
+    generate: expression
+    from: "user[a-z0-9]{6}"
+  - name: POSTGRESQL_PASSWORD
+    generate: expression
+    from: "[a-zA-Z0-9]{24}"
+objects:
+  - apiVersion: v1
+    kind: Secret
+    metadata:
+      name: ${NAME}-credentials
+    stringData:
+      database-name: ${POSTGRESQL_DATABASE}
+      database-user: ${POSTGRESQL_USER}
+      database-password: ${POSTGRESQL_PASSWORD}
+  - apiVersion: v1
+    kind: ServiceAccount
+    metadata:
+      name: ${NAME}
+    automountServiceAccountToken: false
+  - apiVersion: v1
+    kind: Service
+    metadata:
+      name: ${NAME}
+    spec:
+      selector:
+        app.kubernetes.io/name: ${NAME}
+      ports:
+        - name: postgresql
+          port: ${{PORT}}
+          targetPort: ${{PORT}}
+  - apiVersion: apps/v1
+    kind: StatefulSet
+    metadata:
+      name: ${NAME}
+    spec:
+      serviceName: ${NAME}
+      replicas: ${{REPLICAS}}
+      selector:
+        matchLabels:
+          app.kubernetes.io/name: ${NAME}
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: ${NAME}
+        spec:
+          serviceAccountName: ${NAME}
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: postgresql
+              image: ${IMAGE}
+              ports:
+                - containerPort: ${{PORT}}
+              env:
+                - name: POSTGRESQL_DATABASE
+                  valueFrom: { secretKeyRef: { name: "${NAME}-credentials", key: database-name } }
+                - name: POSTGRESQL_USER
+                  valueFrom: { secretKeyRef: { name: "${NAME}-credentials", key: database-user } }
+                - name: POSTGRESQL_PASSWORD
+                  valueFrom: { secretKeyRef: { name: "${NAME}-credentials", key: database-password } }
+              resources:
+                requests: { cpu: "${CPU_REQUEST}", memory: "${MEMORY_REQUEST}" }
+                limits: { cpu: "${CPU_LIMIT}", memory: "${MEMORY_LIMIT}" }
+              readinessProbe:
+                exec: { command: ["/usr/libexec/check-container"] }
+                initialDelaySeconds: 5
+              livenessProbe:
+                exec: { command: ["/usr/libexec/check-container", "--live"] }
+                initialDelaySeconds: 120
+              volumeMounts:
+                - name: data
+                  mountPath: /var/lib/pgsql/data
+              securityContext:
+                allowPrivilegeEscalation: false
+                runAsNonRoot: true
+                capabilities: { drop: ["ALL"] }
+                seccompProfile: { type: RuntimeDefault }
+      volumeClaimTemplates:
+        - metadata:
+            name: data
+          spec:
+            accessModes: [ReadWriteOnce]
+            resources:
+              requests:
+                storage: ${VOLUME_CAPACITY}

@@ -1,0 +1,52 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "grpc.fullname" . }}
+  labels: {{- include "grpc.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicas }}
+  selector:
+    matchLabels: {{- include "grpc.selector" . | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "grpc.selector" . | nindent 8 }}
+    spec:
+      serviceAccountName: {{ include "grpc.fullname" . }}
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: app
+          image: {{ .Values.image | quote }}
+          ports:
+            - name: grpc
+              containerPort: {{ .Values.port }}
+          {{- if or .Values.env .Values.secretEnv }}
+          env:
+            {{- range $k, $v := .Values.env }}
+            - name: {{ $k }}
+              value: {{ $v | quote }}
+            {{- end }}
+            {{- range $k, $v := .Values.secretEnv }}
+            - name: {{ $k }}
+              valueFrom: { secretKeyRef: { name: {{ $v.secret }}, key: {{ $v.key }} } }
+            {{- end }}
+          {{- end }}
+          resources: {{- toYaml .Values.resources | nindent 12 }}
+          {{- if .Values.probes.grpc }}
+          readinessProbe:
+            grpc: { port: {{ .Values.port }} }
+            periodSeconds: 10
+          livenessProbe:
+            grpc: { port: {{ .Values.port }} }
+            initialDelaySeconds: 15
+          {{- else }}
+          readinessProbe:
+            tcpSocket: { port: grpc }
+          {{- end }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            runAsNonRoot: true
+            capabilities: { drop: ["ALL"] }
+            seccompProfile: { type: RuntimeDefault }

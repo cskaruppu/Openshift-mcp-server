@@ -14,6 +14,7 @@ import KnowledgeGraph from "./graph/KnowledgeGraph";
 import VmFleetAgent from "./vmguard/VmFleetAgent";
 import OpsTwin from "./opstwin/OpsTwin";
 import UserAccess from "./useraccess/UserAccess";
+import { useTemplateInfo, TemplatesView, SourcesView, OnboardingReview, DeliveryChoice, tplApi } from "./templates/AppTemplates";
 
 /**
  * A live plan and an archived run are the same case at two points in its life,
@@ -349,6 +350,13 @@ function SopAgent({ clusters, activeCluster }) {
   const [gitUrl, setGitUrl] = useState("");
   const [gitBusy, setGitBusy] = useState(false);
   const [docSource, setDocSource] = useState(null); // { url, fetchedAt } — deploy provenance
+  // Bring your own templates: the sub-tab, how manifests are built, and the onboarding run.
+  const [view, setView] = useState("deployments"); // deployments | templates | sources
+  const tpl = useTemplateInfo();
+  const [builder, setBuilder] = useState(null);     // "templates" | "builtin" (null = decide from the catalog)
+  const [tplRun, setTplRun] = useState(null);
+  const yamlRef = useRef(null);
+  const useTemplates = (builder || ((tpl.info?.approvedCount || 0) > 0 ? "templates" : "builtin")) === "templates";
 
   const loadFromGit = async () => {
     setGitBusy(true); setError(null);
@@ -406,8 +414,15 @@ function SopAgent({ clusters, activeCluster }) {
   };
 
   const generate = async () => {
-    setLoading(true); setError(null); setGen(null); setDeploy(null); setCisChk(null); setImgChk(null); setVerify(null); setWatch(null);
+    setLoading(true); setError(null); setGen(null); setDeploy(null); setCisChk(null); setImgChk(null); setVerify(null); setWatch(null); setTplRun(null);
     try {
+      if (useTemplates) {
+        // Match each tier to an approved template and fill its values — no YAML yet.
+        const run = await tplApi("/api/app-templates/plan", { method: "POST", cluster, body: { requirement, namespace, sourceName: uploadedName || null, sourceUrl: docSource?.url || null } });
+        setTplRun(run);
+        if (run.namespace && !namespace) setNamespace(run.namespace);
+        return;
+      }
       const res = await fetch("/api/automation/generate-manifest", {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ requirement, namespace }),
@@ -420,6 +435,20 @@ function SopAgent({ clusters, activeCluster }) {
       setEditedYaml(d.yaml || (d.manifests || []).map((m) => toYaml(m)).join("\n---\n") + "\n");
       if (d.namespace && !namespace) setNamespace(d.namespace);
     } catch (e) { setError(e.message); } finally { setLoading(false); }
+  };
+
+  // A rendered onboarding becomes the manifests the existing checks, dry run and deploy work on.
+  const onTemplatesRendered = (d) => {
+    const r = d.run.render;
+    setGen({
+      appName: d.appName, namespace: d.namespace, manifests: d.manifests, yaml: d.yaml, image: "per tier",
+      summary: `Rendered from your approved templates: ${r.tiers.filter((t) => t.template).map((t) => `${t.tier} → ${t.template.name} ${t.template.version}`).join(", ")}${r.tiers.some((t) => !t.template) ? `; built-in generator for ${r.tiers.filter((t) => !t.template).map((t) => t.tier).join(", ")}` : ""}. Namespace baseline (network policies, config) from the built-in generator.`,
+      securityApplied: [`Restricted SCC: ${r.checks.restricted.ok ? "every pod passes" : `${r.checks.restricted.findings.length} finding(s)`}`, `CIS ${r.checks.cis.passed}/${r.checks.cis.total} on the rendered set`, "Security settings come from the templates — values cannot change them"],
+      notes: `Onboarding ${d.run.id}. Editing the YAML below breaks the link to the reviewed values: change values in the review above instead.`,
+      provider: "templates", templateRun: d.run.id,
+    });
+    setEditedYaml(d.yaml);
+    setDeploy(null); setPyramid(null);
   };
 
   const runDeploy = async (dryRun) => {
@@ -437,6 +466,10 @@ function SopAgent({ clusters, activeCluster }) {
       if (d.error) throw new Error(d.error);
       setDeploy({ phase: "done", dryRun, result: d });
       setVerify(null);
+      if (gen?.templateRun && tplRun) {
+        tplApi(`/api/app-templates/runs/${tplRun.id}/delivery`, { method: "POST", cluster: tplRun.cluster, body: { kind: dryRun ? "dry-run" : "applied", ok: !(d.failed || []).length, deployId: d.deployId || null, changeRequest: d.changeRequest || null } })
+          .then((run) => setTplRun(run)).catch(() => {});
+      }
       // Real deploy → auto-start the terminal pod watch below the result.
       if (!dryRun && (d.applied || []).length > 0) setWatch({ on: true });
       showToast(dryRun ? "Dry-run complete" : `Deployed ${d.applied?.length || 0} object(s)`, d.failed?.length ? "err" : "ok");
@@ -635,8 +668,19 @@ function SopAgent({ clusters, activeCluster }) {
     return { steps, current: idx === -1 ? steps.length - 1 : idx };
   })();
 
+  const subTabs = (
+    <div className="byt-subtabs" role="tablist">
+      {[["deployments", "Deployments"], ["templates", `Templates${tpl.info ? ` · ${tpl.info.approvedCount}` : ""}`], ["sources", "Sources"]].map(([k, l]) => (
+        <button key={k} role="tab" aria-selected={view === k} className={view === k ? "on" : ""} onClick={() => setView(k)}>{l}</button>
+      ))}
+    </div>
+  );
+  if (view === "templates") return <div>{subTabs}<TemplatesView info={tpl.info} error={tpl.error} reload={tpl.reload} /></div>;
+  if (view === "sources") return <div>{subTabs}<SourcesView info={tpl.info} reload={tpl.reload} /></div>;
+
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+      {subTabs}
       <div style={{ fontSize: "0.86rem", color: "var(--muted,#5a6373)" }}>Upload a requirement document, or describe/paste the requirement. The agent generates <b>security-hardened, standards-aligned</b> Kubernetes/OpenShift manifests — namespace isolation, least-privilege RBAC, Pod Security "restricted", PVCs, NetworkPolicies and Prometheus monitoring baked in — which you can <b>edit</b>, dry-run, and deploy to any connected cluster.</div>
 
       {/* Journey strip — always tells the user where they are and what's next */}
@@ -686,11 +730,22 @@ function SopAgent({ clusters, activeCluster }) {
       <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
         <input value={namespace} onChange={(e) => setNamespace(e.target.value)} placeholder="namespace (optional)"
           style={{ padding: "8px 12px", borderRadius: 8, border: "1px solid var(--border,#e4e8f1)", background: "var(--card-bg,#fff)", color: "var(--fg,#151a29)", fontSize: "0.86rem" }} />
+        {(tpl.info?.approvedCount || 0) > 0 && (
+          <div className="byt-seg" title="How the manifests are built">
+            <button className={useTemplates ? "on" : ""} onClick={() => setBuilder("templates")}>Your approved templates ({tpl.info.approvedCount})</button>
+            <button className={!useTemplates ? "on" : ""} onClick={() => setBuilder("builtin")}>Built-in generator</button>
+          </div>
+        )}
         <button onClick={generate} disabled={loading || !requirement.trim()} style={{ padding: "9px 18px", borderRadius: 9, border: "none", background: "var(--tcs-blue)", color: "#fff", fontWeight: 700, fontSize: "0.88rem", cursor: "pointer", opacity: loading || !requirement.trim() ? 0.6 : 1 }}>
-          {loading ? "Generating…" : "✨ Generate Manifests"}
+          {loading ? (useTemplates ? "Matching templates…" : "Generating…") : useTemplates ? "✨ Match templates and fill values" : "✨ Generate Manifests"}
         </button>
       </div>
       {error && <div style={{ color: "#dc2626", fontSize: "0.86rem" }}>⚠ {error}</div>}
+      {tplRun && (
+        <OnboardingReview run={tplRun} setRun={setTplRun} info={tpl.info} rendered={!!gen?.templateRun}
+          onRendered={onTemplatesRendered}
+          onViewYaml={() => yamlRef.current?.scrollIntoView({ behavior: "smooth", block: "center" })} />
+      )}
 
       {gen && (
         <div style={{ border: "1px solid var(--border,#e4e8f1)", borderRadius: 12, padding: 16, background: "var(--card-bg,#f6f8fc)" }}>
@@ -731,7 +786,7 @@ function SopAgent({ clusters, activeCluster }) {
             <button onClick={() => setEditedYaml(gen.yaml || (gen.manifests || []).map((m) => toYaml(m)).join("\n---\n") + "\n")}
               style={{ fontSize: "0.72rem", padding: "3px 10px", borderRadius: 7, border: "1px solid var(--border,#e4e8f1)", background: "var(--card-bg,#fff)", color: "var(--muted,#5a6373)", fontWeight: 700, cursor: "pointer" }}>↺ Reset to generated</button>
           </div>
-          <textarea value={editedYaml} onChange={(e) => setEditedYaml(e.target.value)} spellCheck={false} rows={14}
+          <textarea ref={yamlRef} value={editedYaml} onChange={(e) => setEditedYaml(e.target.value)} spellCheck={false} rows={14}
             style={{ width: "100%", maxHeight: 340, background: "#0f172a", color: "#e2e8f0", padding: 12, borderRadius: 8, fontSize: "0.75rem", fontFamily: "'SF Mono','Fira Code',ui-monospace,monospace", lineHeight: 1.5, border: "1px solid var(--border,#e4e8f1)", resize: "vertical", whiteSpace: "pre", overflowWrap: "normal", overflowX: "auto" }} />
           <div style={{ fontSize: "0.72rem", color: "var(--muted,#5a6373)", marginTop: 3 }}>Edit any value above (image tags, replicas, sizes, limits). Your edits are what gets dry-run and deployed.</div>
           {gen.notes && <p style={{ fontSize: "0.8rem", color: "var(--muted,#5a6373)" }}>📝 {gen.notes}</p>}
@@ -991,6 +1046,11 @@ function SopAgent({ clusters, activeCluster }) {
             )}
           </div>
 
+          {gen.templateRun && tplRun && (
+            <DeliveryChoice run={tplRun} setRun={setTplRun} info={tpl.info} cluster={cluster}
+              yamlEdited={editedYaml !== gen.yaml} applyBusy={deploy?.phase === "dry" || deploy?.phase === "apply"}
+              onApply={() => runDeploy(false)} />
+          )}
           <div style={{ display: "flex", gap: 10, alignItems: "center", marginTop: 10, flexWrap: "wrap" }}>
             <label style={{ fontSize: "0.82rem", color: "var(--muted,#5a6373)" }}>Deploy to cluster:</label>
             <select value={cluster} onChange={(e) => setCluster(e.target.value)} style={{ padding: "7px 10px", borderRadius: 8, border: "1px solid var(--border,#e4e8f1)", background: "var(--card-bg,#fff)", color: "var(--fg,#151a29)", fontSize: "0.84rem" }}>

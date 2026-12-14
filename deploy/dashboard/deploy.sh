@@ -280,11 +280,11 @@ if $BUILD; then
   }
   echo "  Building MCP server (BUILD_HASH=$BUILD_HASH) and Dashboard images${CACHE_FLAG:+ (no cache)}..."
   if [ "${BUILD_PARALLEL:-true}" = "true" ]; then
-    build_one "MCP server" "$LOGDIR/mcp.log" $CACHE_FLAG --build-arg BUILD_HASH="$BUILD_HASH" -t "$MCP_IMAGE" -f Dockerfile . & P1=$!
+    build_one "MCP server" "$LOGDIR/mcp.log" $CACHE_FLAG --build-arg BUILD_HASH="$BUILD_HASH" --build-arg TEMPLATE_TOOLS="${TEMPLATE_TOOLS:-true}" -t "$MCP_IMAGE" -f Dockerfile . & P1=$!
     build_one "Dashboard" "$LOGDIR/dash.log" $CACHE_FLAG -t "$DASHBOARD_IMAGE" -f console/Dockerfile console/ & P2=$!
     wait $P1 || exit 1; wait $P2 || exit 1
   else
-    build_one "MCP server" "$LOGDIR/mcp.log" $CACHE_FLAG --build-arg BUILD_HASH="$BUILD_HASH" -t "$MCP_IMAGE" -f Dockerfile . || exit 1
+    build_one "MCP server" "$LOGDIR/mcp.log" $CACHE_FLAG --build-arg BUILD_HASH="$BUILD_HASH" --build-arg TEMPLATE_TOOLS="${TEMPLATE_TOOLS:-true}" -t "$MCP_IMAGE" -f Dockerfile . || exit 1
     build_one "Dashboard" "$LOGDIR/dash.log" $CACHE_FLAG -t "$DASHBOARD_IMAGE" -f console/Dockerfile console/ || exit 1
   fi
 

@@ -309,7 +309,7 @@ if $BUILD; then
     BUILD_HASH="${BUILD_HASH}-$(date +%H%M%S)"
   fi
   echo "  Building MCP server image (BUILD_HASH=$BUILD_HASH)..."
-  $RUNTIME build --build-arg BUILD_HASH="$BUILD_HASH" --no-cache -t "$IMAGE" -f "$REPO_ROOT/Dockerfile" "$REPO_ROOT"
+  $RUNTIME build --build-arg BUILD_HASH="$BUILD_HASH" --build-arg TEMPLATE_TOOLS="${TEMPLATE_TOOLS:-true}" --no-cache -t "$IMAGE" -f "$REPO_ROOT/Dockerfile" "$REPO_ROOT"
   echo "  Pushing image..."
   attempt=0; max=4; delay=2
   while [ $attempt -lt $max ]; do

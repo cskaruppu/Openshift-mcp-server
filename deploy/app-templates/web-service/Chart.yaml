@@ -1,0 +1,8 @@
+apiVersion: v2
+name: web-service
+description: HTTP service with Route, HPA, NetworkPolicy and PodDisruptionBudget
+type: application
+version: 3.4.0
+appVersion: "1.0"
+annotations:
+  tcs.io/owner: platform-team

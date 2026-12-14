@@ -1,0 +1,27 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["auth"],
+  "properties": {
+    "fullnameOverride": { "type": "string" },
+    "image": { "type": "string", "minLength": 3, "not": { "pattern": ":latest$" } },
+    "port": { "type": "integer", "enum": [6379] },
+    "auth": {
+      "type": "object", "additionalProperties": false, "required": ["existingSecret"],
+      "properties": {
+        "existingSecret": { "type": "string", "minLength": 1, "description": "Secret holding the Redis password — the template never runs Redis without one" },
+        "key": { "type": "string", "minLength": 1 }
+      }
+    },
+    "resources": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "requests": { "type": "object", "additionalProperties": false, "properties": { "cpu": { "type": "string" }, "memory": { "type": "string" } } },
+        "limits": { "type": "object", "additionalProperties": false, "properties": { "cpu": { "type": "string" }, "memory": { "type": "string" } } }
+      }
+    },
+    "persistence": { "type": "object", "additionalProperties": false, "properties": { "size": { "type": "string", "pattern": "^[0-9]+(Mi|Gi|Ti)$" }, "storageClass": { "type": "string" } } },
+    "networkPolicy": { "type": "object", "additionalProperties": false, "properties": { "from": { "type": "array", "items": { "type": "string" } } } }
+  }
+}

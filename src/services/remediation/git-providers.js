@@ -112,6 +112,12 @@ export async function defaultBranch(repo, opts) {
   return (await call(repo, "GET", `/projects/${glId(repo)}`, null, opts)).default_branch;
 }
 
+/** The commit a branch or tag points at — what a template is pinned to. */
+export async function headCommit(repo, ref, opts) {
+  if (repo.provider === "github") return (await call(repo, "GET", `/repos/${repo.path}/commits/${encodeURIComponent(ref)}`, null, opts)).sha;
+  return (await call(repo, "GET", `/projects/${glId(repo)}/repository/commits/${encodeURIComponent(ref)}`, null, opts)).id;
+}
+
 /** File paths under `dir` (recursive), capped. */
 export async function listFiles(repo, ref, dir = "", opts, cap = 2000) {
   const clean = String(dir || "").replace(/^\.?\/+/, "").replace(/\/+$/, "");
@@ -195,7 +201,8 @@ export async function openChange(repo, { base, branch, title, body, files, label
   }
   await call(repo, "POST", `/projects/${glId(repo)}/repository/commits`, {
     branch, start_branch: base, commit_message: title,
-    actions: files.map((f) => ({ action: "update", file_path: f.path, content: f.content })),
+    // A new file must be "create" on GitLab; callers that add files say so.
+    actions: files.map((f) => ({ action: f.action || "update", file_path: f.path, content: f.content })),
   }, opts);
   const mr = await call(repo, "POST", `/projects/${glId(repo)}/merge_requests`, {
     source_branch: branch, target_branch: base, title, description: body, remove_source_branch: true, labels: labels.join(","),

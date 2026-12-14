@@ -1,0 +1,20 @@
+fullnameOverride: ""
+image: ""
+replicas: 2
+port: 8080
+env: {}
+resources:
+  requests: { cpu: 50m, memory: 64Mi }
+  limits: { cpu: 200m, memory: 256Mi }
+probes:
+  path: /
+route:
+  enabled: true
+  host: ""
+autoscaling:
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 5
+  targetCPU: 75
+networkPolicy:
+  from: []

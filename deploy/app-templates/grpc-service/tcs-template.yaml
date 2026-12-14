@@ -1,0 +1,5 @@
+owner: platform-team
+match:
+  roles: [app]
+  protocols: [grpc]
+  exposed: false

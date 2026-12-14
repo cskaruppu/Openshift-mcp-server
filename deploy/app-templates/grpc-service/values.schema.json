@@ -1,0 +1,27 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["image"],
+  "properties": {
+    "fullnameOverride": { "type": "string" },
+    "image": { "type": "string", "minLength": 3, "not": { "pattern": ":latest$" } },
+    "replicas": { "type": "integer", "minimum": 1, "maximum": 50 },
+    "port": { "type": "integer", "minimum": 1024, "maximum": 65535 },
+    "env": { "type": "object", "additionalProperties": { "type": "string" } },
+    "secretEnv": {
+      "type": "object",
+      "additionalProperties": { "type": "object", "additionalProperties": false, "required": ["secret", "key"], "properties": { "secret": { "type": "string" }, "key": { "type": "string" } } }
+    },
+    "resources": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "requests": { "type": "object", "additionalProperties": false, "properties": { "cpu": { "type": "string" }, "memory": { "type": "string" } } },
+        "limits": { "type": "object", "additionalProperties": false, "properties": { "cpu": { "type": "string" }, "memory": { "type": "string" } } }
+      }
+    },
+    "probes": { "type": "object", "additionalProperties": false, "properties": { "grpc": { "type": "boolean" } } },
+    "pdb": { "type": "object", "additionalProperties": false, "properties": { "minAvailable": { "type": "integer", "minimum": 0 } } },
+    "networkPolicy": { "type": "object", "additionalProperties": false, "properties": { "from": { "type": "array", "items": { "type": "string" } } } }
+  }
+}
