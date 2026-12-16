@@ -93,7 +93,9 @@ describe("Automatic expiry and per-cluster self-heal", () => {
   it("closes waiting incidents that are no longer on the cluster, keeps the rest, archives finished ones", async () => {
     const r = await ORCH.expireStale({ check: fakeCheck({ gone: { verdict: "gone", detail: "shop/cart no longer exists" }, still: { verdict: "present", detail: "CrashLoopBackOff" } }) });
     assert.deepEqual(r.cleared, ["gone"]);
-    assert.deepEqual(r.kept, ["still"]);
+    // "remote" was only re-analysed an hour ago (updatedAt), never seen again: it is
+    // checked too. Its cluster gives no verdict here, so it is kept.
+    assert.deepEqual(r.kept, ["still", "remote"]);
     assert.equal(r.archived, 1);
     const g = await ORCH.getIncidentSession("gone");
     assert.equal(g.state, "closed"); assert.match(g.verification.summary, /no longer exists/);

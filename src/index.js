@@ -14285,6 +14285,15 @@ spec:
           }
         }
       } catch (e) { console.error("[incident-loop] duplicate merge:", e.message); }
+      // 1c. Incidents about a namespace, workload or node that was deleted: close
+      //     them now (any cluster), instead of waiting for the stale expiry.
+      if (MCP_MODE !== "spoke") {
+        try {
+          const { closeGone } = await import("./services/incident-orchestrator.js");
+          const gone = await closeGone();
+          if (gone.length) console.log(`[incident-loop] closed — resource deleted: ${gone.map((g) => `${g.incidentNumber || g.id} (${g.resourceGone?.detail || ""})`).join(", ")}`);
+        } catch (e) { console.error("[incident-loop] deleted-resource check:", e.message); }
+      }
       const extClosed = await reconcileExternalClosures();
       if (extClosed.length) {
         console.log(`[incident-loop] closed in ServiceNow by a human: ${extClosed.map(s => s.incidentNumber || s.id).join(", ")}`);

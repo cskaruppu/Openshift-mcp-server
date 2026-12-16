@@ -11865,3 +11865,6 @@ select.ist-chip { padding-right: 8px; }
   .byt-g2, .byt-g2.wide, .byt-g3 { grid-template-columns: minmax(0, 1fr); }
   .byt-tiers { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+
+/* Needs you: an open incident the last scan did not see (additive) */
+.ny-live.idle { color: var(--text2, #6b7280); font-weight: 600; }

@@ -1817,6 +1817,12 @@ export async function approveSession(sessionId, { actor = "operator" } = {}) {
   if (session.state !== S.AWAITING_APPROVAL) {
     throw new Error(`Session is ${session.state}, not awaiting approval`);
   }
+  // Never apply a fix to something that is no longer there: close it instead.
+  const here = await checkStillPresent(session).catch(() => ({ verdict: "unknown" }));
+  if (here.verdict === "gone") {
+    await closeAsGone(session, here.detail, actor);
+    throw Object.assign(new Error(`Nothing to fix: ${here.detail}. The incident was closed — the resource was deleted.`), { code: "resource_gone", closed: true });
+  }
   await transition(session, S.APPROVED, { approvedBy: actor, approvedAt: nowIso() });
   await noteOnTicket(session, `Fix approved by ${actor}. Applying: ${session.remediation.command}`);
   // Run apply → verify → close in the background; the UI polls the session.
@@ -1920,7 +1926,15 @@ export async function reconcileSelfHealed(activeSignatures = [], { cluster = "lo
     // "cleared" just because this cluster does not show it.
     if (!sameCluster(session.cluster, cluster)) continue;
     if (!PRE_ACTION.has(session.state)) { _clearedStreak.delete(session.id); continue; }
-    if (active.has(session.signature)) { _clearedStreak.delete(session.id); continue; }
+    if (active.has(session.signature)) {
+      _clearedStreak.delete(session.id);
+      // When the problem was last really seen — "happening now" and stale expiry
+      // read this, not updatedAt (our own re-analysis must not count as activity).
+      const prev = Date.parse(session.lastSeenAt || 0);
+      session.lastSeenAt = nowIso();
+      if (Date.now() - prev > 10 * 60_000) await persist(session).catch(() => {});
+      continue;
+    }
     const streak = (_clearedStreak.get(session.id) || 0) + 1;
     _clearedStreak.set(session.id, streak);
     if (streak < selfHealConfirmScans()) continue; // require confirmation, avoid flapping
@@ -2303,6 +2317,89 @@ export async function checkStillPresent(session) {
   catch (e) { return { verdict: "unknown", detail: e.message }; }
 }
 
+/* ───────────── deleted resources ───────────── */
+
+// Open incidents whose namespace, workload or node was deleted. In-flight fixes
+// (approved / remediating / verifying) are left to finish their own chain.
+const GONE_STATES = new Set([...PRE_ACTION, S.FAILED, S.ROLLED_BACK, S.REJECTED]);
+const _goneStreak = new Map(); // sessionId -> consecutive "workload gone" checks
+
+/** Close one incident because what it is about no longer exists. */
+/** Closure notes for a ticket whose resource was deleted: what was seen, what was found. */
+export function goneClosureNotes(session, detail, at = nowIso()) {
+  const L = [];
+  L.push("CLOSURE — RESOURCE DELETED (closed by TCS Agentic AI)");
+  L.push("");
+  L.push(`Cluster: ${session.cluster || "local"} · Namespace: ${session.namespace || "—"} · Workload: ${session.target || session.node || "—"}`);
+  L.push("");
+  L.push("What the product observed");
+  L.push(`- Detected: ${session.detectedAt || "—"} — ${session.signal || session.title || "condition"}${session.severity ? ` (${session.severity})` : ""}`);
+  if (session.lastSeenAt) L.push(`- Last seen on the cluster: ${session.lastSeenAt}`);
+  if (session.rca?.rootCause) L.push(`- Root cause at the time: ${session.rca.rootCause}`);
+  if (session.remediation?.command || session.sopPlan?.summary) L.push(`- Proposed fix (not applied): ${session.sopPlan?.summary || session.remediation.command}`);
+  L.push("");
+  L.push("What was found at closure");
+  L.push(`- ${at}: ${detail} (checked against the cluster API${/^(namespace|node) /.test(detail) ? "" : " on two consecutive checks"}).`);
+  L.push("- The affected resource no longer exists, so the condition cannot recur from it and there is nothing to remediate.");
+  L.push("");
+  L.push("Action taken");
+  L.push("- No remediation was applied. Incident closed automatically. If the application was deleted by mistake, redeploy it; a new incident is raised if the problem returns.");
+  return L.join("\n");
+}
+
+export async function closeAsGone(session, detail, by = "system") {
+  const summary = `Resource deleted: ${detail}. Nothing to fix — closed automatically. No remediation was applied.`;
+  if (TRANSITIONS[session.state]?.includes(S.RESOLVED)) {
+    await transition(session, S.RESOLVED, { resolvedAt: nowIso(), resourceGone: { at: nowIso(), detail, by }, verification: { ok: true, summary, attempts: 0 } });
+  } else {
+    session.resourceGone = { at: nowIso(), detail, by };
+  }
+  if (ticketLive(session)) {
+    try {
+      await resolveIncident(session.incidentSysId, {
+        closeCode: process.env.INCIDENT_GONE_CLOSE_CODE || "Not Solved (Not Reproducible)",
+        closeNotes: goneClosureNotes(session, detail),
+        workNotes: `TCS Agentic AI: ${detail}. The resource was deleted; nothing to remediate — closing the incident.${by !== "system" ? ` (Detected when ${by} tried to apply the fix.)` : ""}`,
+        resolution: { incidentNumber: session.incidentNumber, severity: session.severity, namespace: session.namespace, deploymentName: session.target, cluster: session.cluster, rootCause: session.rca?.rootCause, evidence: session.rca?.evidence || [] },
+      });
+      await transition(session, S.CLOSED, { closedAt: nowIso(), ticketClosed: true });
+    } catch (e) {
+      await transition(session, S.CLOSED, { closedAt: nowIso(), ticketClosed: false, closeError: e.message });
+    }
+  } else {
+    await transition(session, S.CLOSED, { closedAt: nowIso(), ticketClosed: false });
+  }
+  _clearedStreak.delete(session.id); _goneStreak.delete(session.id);
+  return session;
+}
+
+/**
+ * Check open incidents against their cluster and close the ones whose resource
+ * was deleted. A deleted namespace or node closes at once (the API answers 404);
+ * a deleted workload must be gone on two checks in a row, so a GitOps
+ * delete-and-recreate does not close a live problem. An unreachable cluster
+ * closes nothing. Each incident is checked at most every `everyMs`.
+ */
+export async function closeGone({ now = Date.now(), check = checkStillPresent, everyMs = 5 * 60_000, limit = 25 } = {}) {
+  await hydrate();
+  const closed = [];
+  let checked = 0;
+  for (const s of [..._sessions.values()]) {
+    if (!GONE_STATES.has(s.state)) continue;
+    if (s.goneCheckedAt && now - Date.parse(s.goneCheckedAt) < everyMs) continue;
+    if (checked++ >= limit) break;
+    s.goneCheckedAt = new Date(now).toISOString();
+    const r = await check(s).catch(() => ({ verdict: "unknown" }));
+    if (r.verdict !== "gone") { _goneStreak.delete(s.id); continue; }
+    const definitive = /^(namespace|node) /.test(r.detail || "");
+    const streak = (_goneStreak.get(s.id) || 0) + 1;
+    _goneStreak.set(s.id, streak);
+    if (!definitive && streak < 2) continue;
+    try { closed.push(await closeAsGone(s, r.detail)); } catch { await persist(s).catch(() => {}); }
+  }
+  return closed;
+}
+
 /** Sessions of a cluster that Start fresh would archive (not already archived). */
 export async function sessionsOfCluster(cluster, { before = null } = {}) {
   await hydrate();
@@ -2372,7 +2469,10 @@ export async function expireStale({ staleHours = 24, keepClosedDays = 7, now = D
   await hydrate();
   const out = { cleared: [], kept: [], archived: 0 };
   for (const s of [..._sessions.values()]) {
-    const last = Date.parse(s.lastCheckedAt || s.updatedAt || s.detectedAt || 0);
+    // Real activity only: the last time the problem was seen, a person acted, or
+    // the last check. Background re-analysis updates updatedAt and must not keep
+    // an incident alive forever.
+    const last = Math.max(Date.parse(s.lastCheckedAt || 0) || 0, Date.parse(s.lastSeenAt || 0) || 0, Date.parse(s.approvedAt || 0) || 0, Date.parse(s.detectedAt || 0) || 0);
     if (PRE_ACTION.has(s.state) && now - last > staleHours * 3600000) {
       const r = await check(s);
       s.lastCheckedAt = new Date(now).toISOString();

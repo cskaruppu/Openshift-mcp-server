@@ -114,7 +114,10 @@ function Card({ s, cluster, busy, onAct, onInsights }) {
         <span className="ny-meta">{s.namespace}</span>
         <TicketChip s={s} />
         <span className="ny-sp" />
-        <span className="ny-live"><i />happening now · {since(s.detectedAt)}</span>
+        {/* "happening now" only when the last scan still saw it; otherwise say when. */}
+        {s.lastSeenAt && Date.now() - Date.parse(s.lastSeenAt) < 10 * 60_000
+          ? <span className="ny-live"><i />happening now · {since(s.detectedAt)}</span>
+          : <span className="ny-live idle" title={s.lastSeenAt ? `Last detected ${new Date(s.lastSeenAt).toLocaleString()}` : "Not detected since it was raised"}>{s.lastSeenAt ? `last seen ${since(s.lastSeenAt)} ago` : `open ${since(s.detectedAt)} · not seen since`}</span>}
       </header>
       <div className="ny-cols">
         <section>
