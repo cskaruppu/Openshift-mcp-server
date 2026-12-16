@@ -14,6 +14,7 @@
 // Every fix is a list of ops that fixes.js runs; nothing here touches the cluster.
 
 const SYSTEM_NS = /^(openshift(-.*)?|kube-.*|default|openshift-mcp|hypershift|open-cluster-management.*|multicluster-engine)$/;
+import { fullQuotas, raised } from "./node-rollout.js";
 const items = (r) => (Array.isArray(r) ? r : r?.items || []);
 const matches = (sel = {}, labels = {}) => Object.keys(sel.matchLabels || {}).length > 0 && Object.entries(sel.matchLabels).every(([k, v]) => labels[k] === v);
 const BOOTSTRAP = /^system:(serviceaccount:openshift-machine-config-operator:node-bootstrapper|node:[\w.-]+)$/;
@@ -147,6 +148,33 @@ export function buildItems(rec, { data = {}, preflight = null, certs = null } = 
     add({ id: "vm:room", severity: "impact", source: "Impact · VMs", title: "Not enough free memory for live migration", detail: `Draining ${rec.vm.room.worstNode} needs ${rec.vm.room.needGi} GiB; the other workers have ${rec.vm.room.freeGi} GiB free`, recommendation: "Free capacity before the window (stop non-critical VMs, add a worker), or some VMs will wait or restart", fix: { mode: "guided", label: "Open guided steps", steps: ["Stop or shrink non-critical VMs for the window", "Or add a worker node before the window"] }, alt: { mode: "accept", label: "Accept" } });
   }
 
+  // ── quota headroom: a full quota refuses the replacement of an evicted pod, and the drain stalls ──
+  const appNs = new Set([...items(data.deployments), ...items(data.statefulsets)].map((w) => w.metadata?.namespace).filter((n) => n && !SYSTEM_NS.test(n)));
+  const tight = fullQuotas(items(data.quotas)).filter((q) => appNs.has(q.namespace));
+  if (tight.length) {
+    add({
+      id: "quota:headroom", severity: "blocker", source: "Pre-check · Quota headroom",
+      title: `Quota headroom: ${new Set(tight.map((q) => q.namespace)).size} namespace${new Set(tight.map((q) => q.namespace)).size === 1 ? "" : "s"} would refuse replacement pods`,
+      detail: tight.slice(0, 6).map((q) => `${q.namespace} ${q.resource} ${q.used}/${q.hard}`).join(" · "),
+      recommendation: "Raise them for the window so evicted pods can be recreated during the drain; they are restored after the post-upgrade check",
+      fix: { mode: "window", label: "Raise for the window", ops: tight.slice(0, 10).map((q) => ({ op: "raise-quota", namespace: q.namespace, name: q.name, resource: q.resource, value: raised(q.resource, q.hard), restoreTo: q.hard })), command: tight.slice(0, 4).map((q) => `oc patch resourcequota ${q.name} -n ${q.namespace} --type merge -p '{"spec":{"hard":{"${q.resource}":"${raised(q.resource, q.hard)}"}}}'`).join("\n"), restore: "restored after the post-upgrade check" },
+      alt: { mode: "accept", label: "Accept the risk" },
+    });
+  }
+
+  // ── etcd backup: found (a CronJob or OADP backup in the last 24 h) or confirmed by a person ──
+  const backup = detectEtcdBackup(data);
+  if (!backup && !rec.backup) {
+    add({
+      id: "etcd:backup", severity: "warning", source: "Pre-check · etcd backup",
+      title: "etcd backup not found in the last 24 h",
+      detail: "Looked for: a successful etcd backup CronJob and OADP (Velero) backups. OpenShift cannot be downgraded; an etcd backup is the last-resort recovery for a failed control plane.",
+      recommendation: "Run /usr/local/bin/cluster-backup.sh on one control-plane node (oc debug node/<master>), then confirm the path here",
+      fix: { mode: "confirm-backup", label: "Confirm backup path…" },
+      alt: { mode: "guided", label: "Open guided steps", steps: ["oc debug node/<control-plane-node>", "chroot /host", "/usr/local/bin/cluster-backup.sh /home/core/assets/backup", "Copy the snapshot off the node, then confirm the path here"] },
+    });
+  }
+
   // ── certificates ──
   for (const c of certs?.certs || []) {
     if (c.status !== "blocker" && c.status !== "warning") continue;
@@ -195,3 +223,13 @@ export function verdictFrom(items, rec) {
 }
 
 export const isSystemNs = (ns) => SYSTEM_NS.test(ns || "");
+
+/** A recent etcd backup the cluster shows: a CronJob that succeeded or an OADP backup, within `hours`. */
+export function detectEtcdBackup(data, { now = Date.now(), hours = 24 } = {}) {
+  const within = (t) => t && now - Date.parse(t) < hours * 3600_000;
+  const cj = items(data.cronjobs).find((c) => /etcd/i.test(c.metadata?.name || "") && /backup|snapshot/i.test(c.metadata?.name || "") && within(c.status?.lastSuccessfulTime));
+  if (cj) return { kind: "cronjob", name: `${cj.metadata.namespace}/${cj.metadata.name}`, at: cj.status.lastSuccessfulTime };
+  const vb = items(data.veleroBackups).filter((b) => b.status?.phase === "Completed" && within(b.status?.completionTimestamp)).sort((a, b) => Date.parse(b.status.completionTimestamp) - Date.parse(a.status.completionTimestamp))[0];
+  if (vb) return { kind: "oadp", name: vb.metadata.name, at: vb.status.completionTimestamp };
+  return null;
+}

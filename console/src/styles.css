@@ -11899,3 +11899,13 @@ select.ist-chip { padding-right: 8px; }
 .upa-table td.bad { color: #d9363e; font-weight: 700; }
 .upa-ol li.bad { color: #d9363e; }
 .upa-tabs { overflow-x: auto; scrollbar-width: thin; } .upa-tabs button { white-space: nowrap; }
+
+/* ── Node rollout watch (additive) ──────────────────────────────────────────── */
+.rol-tl { display: grid; grid-template-columns: minmax(118px, 1.6fr) repeat(5, minmax(0, 1fr)) 58px; font-size: .74rem; align-items: center; color: var(--text); }
+.rol-tl .h { font-size: .62rem; font-weight: 800; letter-spacing: .05em; text-transform: uppercase; color: var(--text2); padding: 4px 3px; border-bottom: 1px solid var(--border); }
+.rol-tl .c { padding: 6px 3px; border-bottom: 1px solid var(--border); min-width: 0; }
+.rol-tl .c.bad { color: #d9363e; font-weight: 700; }
+.rol-bar { height: 7px; border-radius: 4px; background: #8a96a822; margin-bottom: 2px; }
+.rol-bar.ok { background: #16884a; } .rol-bar.now { background: #2f6fed; } .rol-bar.st { background: #d9363e; }
+.rol-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 5px; background: #c5ccd8; }
+.rol-dot.ok { background: #16884a; } .rol-dot.bad { background: #d9363e; } .rol-dot.info { background: #2f6fed; }

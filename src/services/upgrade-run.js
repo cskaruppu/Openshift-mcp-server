@@ -26,7 +26,7 @@ export const STAGES = ["readiness", "fix", "change", "window", "upgrade", "monit
 export function stageOf(rec) {
   if (rec.validation?.done) return "done";
   if (rec.execution?.completedAt) return "validate";
-  if (rec.execution?.startedAt) return rec.execution.progress?.phase === "monitor" ? "monitor" : "upgrade";
+  if (rec.execution?.startedAt) return ["canary", "go-no-go", "workers"].includes(rec.execution.phase) || rec.execution.progress?.phase === "monitor" ? "monitor" : "upgrade";
   const its = rec.items || [];
   const open = its.filter((i) => ["blocker", "drain"].includes(i.severity) && i.status === "open").length;
   const accepted = !!rec.change?.riskAccepted;
@@ -92,6 +92,52 @@ export async function runOp(op, { k, dryRun = false, by = "operator" }) {
       await k.put(`/apis/subresources.kubevirt.io/v1/namespaces/${op.namespace}/virtualmachines/${op.name}/${op.op === "vm-stop" ? "stop" : "start"}`, {});
       return `VM ${op.name} ${op.op === "vm-stop" ? "stopped" : "started"}`;
     }
+    case "raise-quota": {
+      const p = `/api/v1/namespaces/${op.namespace}/resourcequotas/${op.name}`;
+      const q = await k.get(p);
+      const before = q.spec?.hard?.[op.resource];
+      await k.patch(dryRun ? DRY(p) : p, { spec: { hard: { [op.resource]: String(op.value) } } }, "application/merge-patch+json");
+      return `${dryRun ? "[dry run] " : ""}ResourceQuota ${op.namespace}/${op.name}: ${op.resource} ${before ?? "—"} → ${op.value}`;
+    }
+    case "patch-pdb": {
+      const p = `/apis/policy/v1/namespaces/${op.namespace}/poddisruptionbudgets/${op.name}`;
+      const spec = op.spec || { minAvailable: null, maxUnavailable: op.maxUnavailable ?? 1 };
+      await k.patch(dryRun ? DRY(p) : p, { spec }, "application/merge-patch+json");
+      return `${dryRun ? "[dry run] " : ""}PDB ${op.namespace}/${op.name}: ${JSON.stringify(spec)}`;
+    }
+    case "force-delete-pod": {
+      const p = `/api/v1/namespaces/${op.namespace}/pods/${op.name}`;
+      if (dryRun) { await k.get(p); return `[dry run] pod ${op.namespace}/${op.name} would be deleted with grace period 0`; }
+      await k.patch(p, { metadata: { finalizers: null } }, "application/merge-patch+json").catch(() => {});
+      await k.del(`${p}?gracePeriodSeconds=0`);
+      return `pod ${op.namespace}/${op.name} force-deleted`;
+    }
+    case "pause-pool": case "unpause-pool": {
+      const p = `/apis/machineconfiguration.openshift.io/v1/machineconfigpools/${op.name}`;
+      await k.patch(dryRun ? DRY(p) : p, { spec: { paused: op.op === "pause-pool" } }, "application/merge-patch+json");
+      return `${dryRun ? "[dry run] " : ""}node pool ${op.name} ${op.op === "pause-pool" ? "paused" : "unpaused"}`;
+    }
+    case "canary-pool": {
+      // Red Hat's canary rollout: a custom pool that takes the worker configs, holding one node.
+      if (dryRun) { await k.get(`/api/v1/nodes/${op.node}`); return `[dry run] node ${op.node} would form pool ${op.pool}`; }
+      await k.post("/apis/machineconfiguration.openshift.io/v1/machineconfigpools", {
+        apiVersion: "machineconfiguration.openshift.io/v1", kind: "MachineConfigPool",
+        metadata: { name: op.pool, labels: { "app.kubernetes.io/managed-by": "tcs-agentic-ai" } },
+        spec: {
+          machineConfigSelector: { matchExpressions: [{ key: "machineconfiguration.openshift.io/role", operator: "In", values: ["worker", op.pool] }] },
+          nodeSelector: { matchLabels: { [`node-role.kubernetes.io/${op.pool}`]: "" } },
+          maxUnavailable: 1,
+        },
+      }).catch((e) => { if (!/409|AlreadyExists/i.test(e.message)) throw e; });
+      await k.patch(`/api/v1/nodes/${op.node}`, { metadata: { labels: { [`node-role.kubernetes.io/${op.pool}`]: "" } } }, "application/merge-patch+json");
+      return `node ${op.node} moved to canary pool ${op.pool}`;
+    }
+    case "remove-canary-pool": {
+      if (dryRun) return `[dry run] canary pool ${op.pool} would be removed`;
+      await k.patch(`/api/v1/nodes/${op.node}`, { metadata: { labels: { [`node-role.kubernetes.io/${op.pool}`]: null } } }, "application/merge-patch+json").catch(() => {});
+      await k.del(`/apis/machineconfiguration.openshift.io/v1/machineconfigpools/${op.pool}`).catch(() => {});
+      return `canary pool ${op.pool} removed; ${op.node} is back in the worker pool`;
+    }
     default: throw new Error(`Unknown fix ${op.op}`);
   }
 }
@@ -100,6 +146,8 @@ export async function runOp(op, { k, dryRun = false, by = "operator" }) {
 export function restoreOp(op) {
   if (op.op === "scale") return { ...op, replicas: op.restoreTo };
   if (op.op === "vm-stop") return { ...op, op: "vm-start" };
+  if (op.op === "raise-quota" && op.restoreTo != null) return { ...op, value: op.restoreTo };
+  if (op.op === "patch-pdb" && op.previous) return { ...op, spec: op.previous };
   return null;
 }
 
@@ -175,12 +223,44 @@ export async function snapshot(k, { probe = null } = {}) {
 /* ───────────────────────────── upgrade ───────────────────────────── */
 
 const minor = (v) => String(v || "").split(".").slice(0, 2).join(".");
+export const CANARY_POOL = "worker-canary";
+const isWorkerPool = (name) => name !== "master" && name !== CANARY_POOL;
+
+/** etcd backup: found on the cluster, or confirmed by a person. Required to start unless turned off or the risk was accepted. */
+export function backupOk(rec) {
+  if (process.env.UPGRADE_REQUIRE_ETCD_BACKUP === "false") return true;
+  return !!(rec.backup || rec.backupDetected || rec.change?.riskAccepted);
+}
+
+/** A person confirms where the etcd backup is. */
+export async function confirmBackup(id, { path, by, store = STORE }) {
+  const rec = await store.getAssessment(id);
+  if (!rec) throw Object.assign(new Error("Upgrade not found"), { status: 404 });
+  const p = String(path || "").trim();
+  if (p.length < 5) throw new Error("Give the backup location (file path or object-store URL)");
+  const at = nowIso();
+  const itemsNext = (rec.items || []).map((x) => (x.id === "etcd:backup" ? { ...x, status: "fixed", fixed: { by, at, output: `Backup confirmed: ${p}` } } : x));
+  return store.updateAssessment(id, { backup: { path: p.slice(0, 500), by, at }, items: itemsNext, ...verdictFrom(itemsNext, rec), history: [...(rec.history || []), { at, by, kind: "backup", text: `etcd backup confirmed: ${p}` }] });
+}
+
+/** The canary: a worker with the fewest pods and no single-replica app on it. */
+export function pickCanary(data, rec) {
+  const workers = items(data.nodes).filter((n) => "node-role.kubernetes.io/worker" in (n.metadata?.labels || {}) && !("node-role.kubernetes.io/master" in (n.metadata?.labels || {})) && cond(n, "Ready")?.status === "True");
+  if (workers.length < 3) return null; // a canary only makes sense with a few workers
+  const single = new Set((rec.apps?.outages || []).filter((a) => a.problem === "single-replica").map((a) => a.node).filter(Boolean));
+  const podsOn = (n) => items(data.pods).filter((p) => p.spec?.nodeName === n.metadata.name && !(p.metadata?.ownerReferences || []).some((o) => o.kind === "DaemonSet")).length;
+  const ranked = workers.filter((n) => !single.has(n.metadata.name)).sort((a, b) => podsOn(a) - podsOn(b));
+  const n = ranked[0] || null;
+  return n ? { node: n.metadata.name, pods: podsOn(n) } : null;
+}
 
 /**
  * Start the upgrade. Needs an approved change (or a locally saved one when
- * ServiceNow is not connected) and no open blocker unless the risk was accepted.
+ * ServiceNow is not connected), no open blocker unless the risk was accepted,
+ * and an etcd backup. Worker pools are paused first so the control plane and
+ * operators update before any worker reboots; one worker forms a canary pool.
  */
-export async function startUpgrade(id, { k, by, force = false, store = STORE, probe = null }) {
+export async function startUpgrade(id, { k, by, force = false, store = STORE, probe = null, canary = true }) {
   const rec = await store.getAssessment(id);
   if (!rec) throw Object.assign(new Error("Upgrade not found"), { status: 404 });
   if (rec.status !== "current") throw new Error("This record was superseded by a newer check — open the latest one");
@@ -189,6 +269,7 @@ export async function startUpgrade(id, { k, by, force = false, store = STORE, pr
   if (!(ch.status === "approved" || ch.status === "local")) throw Object.assign(new Error(ch.number ? `Change ${ch.number} is ${ch.state || ch.status} — it must be approved first` : "Raise the change first"), { status: 409, code: "change_not_approved" });
   const open = (rec.items || []).filter((i) => ["blocker", "drain"].includes(i.severity) && i.status === "open");
   if (open.length && !ch.riskAccepted) throw Object.assign(new Error(`${open.length} blocker(s) are still open`), { status: 409, code: "blockers_open" });
+  if (!backupOk(rec)) throw Object.assign(new Error("Confirm an etcd backup first (or accept the risk on the change)"), { status: 409, code: "backup_missing" });
   const cv = await k.get("/apis/config.openshift.io/v1/clusterversions/version");
   const current = cv.status?.desired?.version;
   if (current === rec.targetVersion) throw new Error(`The cluster is already on ${rec.targetVersion}`);
@@ -206,8 +287,24 @@ export async function startUpgrade(id, { k, by, force = false, store = STORE, pr
   const avail = (cvNow.status?.availableUpdates || []).find((u) => u.version === rec.targetVersion);
   if (!avail && !force) throw Object.assign(new Error(`${rec.targetVersion} is not in the cluster's update graph yet (channel ${cvNow.spec?.channel || channel}) — wait for it, or choose a listed version`), { status: 409, code: "not_in_graph" });
   const baseline = await snapshot(k, { probe });
-  // VM stops scheduled for the start of the upgrade.
   const windowChanges = [...(rec.windowChanges || [])];
+  // Pause worker pools: the control plane and operators go first.
+  const mcps = items(await k.get("/apis/machineconfiguration.openshift.io/v1/machineconfigpools").catch(() => []));
+  const paused = [];
+  for (const m of mcps.filter((x) => isWorkerPool(x.metadata.name) && !x.spec?.paused)) {
+    try { steps.push(await runOp({ op: "pause-pool", name: m.metadata.name }, { k, by })); paused.push(m.metadata.name); } catch (e) { steps.push(`pause ${m.metadata.name}: ${e.message}`); }
+  }
+  // Canary pool with one worker.
+  let can = null;
+  if (canary && process.env.UPGRADE_CANARY !== "false") {
+    const data = { nodes: await k.get("/api/v1/nodes").catch(() => []), pods: await k.get("/api/v1/pods").catch(() => []) };
+    can = pickCanary(data, rec);
+    if (can) {
+      try { steps.push(await runOp({ op: "canary-pool", pool: CANARY_POOL, node: can.node }, { k, by })); }
+      catch (e) { steps.push(`canary: ${e.message} — continuing without a canary`); can = null; }
+    }
+  }
+  // VM stops scheduled for the start of the upgrade.
   for (const w of windowChanges.filter((x) => x.op.when === "upgrade-start" && !x.appliedAt)) {
     try { steps.push(await runOp(w.op, { k, by })); w.appliedAt = nowIso(); } catch (e) { steps.push(`${w.op.op} ${w.op.name}: ${e.message}`); }
   }
@@ -216,49 +313,35 @@ export async function startUpgrade(id, { k, by, force = false, store = STORE, pr
   const at = nowIso();
   return store.updateAssessment(id, {
     windowChanges, baseline,
-    execution: { startedAt: at, by, from: current, channel: cvNow.spec?.channel || channel, steps, progress: { phase: "upgrade", percent: 0, message: "Starting" } },
+    execution: { startedAt: at, by, from: current, channel: cvNow.spec?.channel || channel, steps, paused, canary: can, phase: "control-plane", progress: { phase: "upgrade", percent: 0, message: "Starting" } },
     locked: rec.locked || { by: "system", at, reason: "Upgrade in progress" },
-    history: [...(rec.history || []), { at, by, kind: "upgrade", text: `Upgrade started ${current} → ${rec.targetVersion}` }],
+    history: [...(rec.history || []), { at, by, kind: "upgrade", text: `Upgrade started ${current} → ${rec.targetVersion}${paused.length ? ` · worker pools paused` : ""}${can ? ` · canary ${can.node}` : ""}` }],
   });
 }
 
 /**
- * Follow the upgrade: operators, node pools, and node drains that are stuck
- * on a PodDisruptionBudget — named, with the fix.
+ * Follow the upgrade: operators, and every node of every pool through the
+ * shared rollout watcher — with the reason and fix for any node that waits.
  */
-export async function progressOf(k, rec, { now = Date.now() } = {}) {
-  const [cv, cos, mcps, nodes, pdbs, pods, deps] = await Promise.all([
-    k.get("/apis/config.openshift.io/v1/clusterversions/version"),
+export async function progressOf(k, rec, { now = Date.now(), memory = null } = {}) {
+  const { collectRolloutData, buildView } = await import("./node-rollout.js");
+  const [data, cos] = await Promise.all([
+    collectRolloutData(k),
     k.get("/apis/config.openshift.io/v1/clusteroperators").then(items).catch(() => []),
-    k.get("/apis/machineconfiguration.openshift.io/v1/machineconfigpools").then(items).catch(() => []),
-    k.get("/api/v1/nodes").then(items).catch(() => []),
-    k.get("/apis/policy/v1/poddisruptionbudgets").then(items).catch(() => []),
-    k.get("/api/v1/pods?fieldSelector=status.phase%3DRunning").then(items).catch(() => []),
-    k.get("/apis/apps/v1/deployments").then(items).catch(() => []),
   ]);
+  const cv = data.cv || {};
   const target = rec.targetVersion;
   const h = cv.status?.history?.[0] || {};
   const opsDone = cos.filter((o) => (o.status?.versions || []).some((v) => v.name === "operator" && v.version === target)).length;
-  const pools = mcps.map((m) => ({ name: m.metadata.name, machines: m.status?.machineCount ?? 0, updated: m.status?.updatedMachineCount ?? 0, degraded: cond(m, "Degraded")?.status === "True", updating: cond(m, "Updating")?.status === "True", paused: !!m.spec?.paused }));
+  const view = buildView(data, { now, memory: memory ?? rec.execution?.memory ?? {} });
+  const pools = view.pools.map((p) => ({ ...p }));
   const cvDone = h.version === target && h.state === "Completed";
-  const poolsDone = pools.every((p) => p.updated === p.machines && !p.updating);
+  const poolsDone = pools.every((p) => p.updated === p.machines && !p.updating && !p.paused);
   const failing = cond(cv, "Failing");
-  // Stuck drains: a node cordoned for its update for more than 10 minutes, with a pod whose PDB allows no disruption.
+  // Legacy summary of stuck nodes (kept for older cards): one row per reason with a fix.
   const stuck = [];
-  for (const n of nodes) {
-    const ann = n.metadata?.annotations || {};
-    if (!n.spec?.unschedulable || ann["machineconfiguration.openshift.io/state"] !== "Working") continue;
-    const since = (n.spec?.taints || []).find((t) => t.key === "node.kubernetes.io/unschedulable")?.timeAdded;
-    const mins = since ? Math.round((now - Date.parse(since)) / 60000) : null;
-    if (mins !== null && mins < 10) continue;
-    for (const p of pods.filter((x) => x.spec?.nodeName === n.metadata.name)) {
-      const b = pdbs.find((x) => x.metadata?.namespace === p.metadata?.namespace && (x.status?.disruptionsAllowed ?? 1) === 0 && Object.entries(x.spec?.selector?.matchLabels || {}).every(([kk, v]) => p.metadata?.labels?.[kk] === v) && Object.keys(x.spec?.selector?.matchLabels || {}).length);
-      if (!b) continue;
-      const d = deps.find((x) => x.metadata?.namespace === p.metadata.namespace && Object.entries(x.spec?.selector?.matchLabels || {}).every(([kk, v]) => p.metadata?.labels?.[kk] === v));
-      if (stuck.some((s) => s.pdb === `${b.metadata.namespace}/${b.metadata.name}`)) continue;
-      const reps = d?.spec?.replicas ?? 1;
-      stuck.push({ node: n.metadata.name, minutes: mins, pod: `${p.metadata.namespace}/${p.metadata.name}`, pdb: `${b.metadata.namespace}/${b.metadata.name}`, fix: d ? { op: "scale", kind: "Deployment", namespace: d.metadata.namespace, name: d.metadata.name, replicas: reps + 1, restoreTo: reps } : null });
-    }
+  for (const p of pools) for (const n of p.nodes) for (const r of n.reasons || []) {
+    stuck.push({ node: n.name, minutes: n.since, reason: r.id, kind: r.kind, title: r.title, pod: r.pod || null, pdb: r.kind === "pdb" ? r.id.replace(/^pdb:/, "") : null, fix: r.fix?.op || null });
   }
   const phase = cvDone && poolsDone ? "complete" : cvDone ? "monitor" : "upgrade";
   const percent = Math.round(((cos.length ? opsDone / cos.length : 0) * 70) + (pools.length ? (pools.reduce((a, p) => a + (p.machines ? p.updated / p.machines : 1), 0) / pools.length) * 30 : 0));
@@ -268,27 +351,123 @@ export async function progressOf(k, rec, { now = Date.now() } = {}) {
     failing: failing?.status === "True" ? (failing.message || failing.reason || "failing") : null,
     version: h.version || null, state: h.state || null,
     operators: { updated: opsDone, total: cos.length, degraded: cos.filter((o) => cond(o, "Degraded")?.status === "True").map((o) => o.metadata.name) },
-    pools, stuck,
+    pools, stuck, memory: view.memory, cvDone, opsDone: cos.length > 0 && opsDone === cos.length,
   };
 }
 
-/** Poll and store progress. */
+/** Canary go / no-go: the canary node back Ready on the target, its pods back, no new restarts. */
+export async function canaryChecks(k, rec) {
+  const node = rec.execution?.canary?.node;
+  if (!node) return null;
+  const [n, pods, vmis] = await Promise.all([
+    k.get(`/api/v1/nodes/${node}`).catch(() => null),
+    k.get("/api/v1/pods").then(items).catch(() => []),
+    k.get("/apis/kubevirt.io/v1/virtualmachineinstances").then(items).catch(() => []),
+  ]);
+  const on = pods.filter((p) => p.spec?.nodeName === node && !(p.metadata?.ownerReferences || []).some((o) => o.kind === "DaemonSet") && !["Succeeded", "Failed"].includes(p.status?.phase));
+  const readyPods = on.filter((p) => p.status?.phase === "Running" && (p.status?.containerStatuses || []).every((c) => c.ready));
+  const since = Date.parse((n?.status?.conditions || []).find((c) => c.type === "Ready")?.lastTransitionTime || 0);
+  const restarts = on.reduce((a, p) => a + (p.status?.containerStatuses || []).filter((c) => c.lastState?.terminated && Date.parse(c.lastState.terminated.finishedAt || 0) > since).length, 0);
+  const ann = n?.metadata?.annotations || {};
+  const vmOn = vmis.filter((v) => v.status?.nodeName === node);
+  const rows = [
+    { check: "Node Ready on the new config", ok: cond(n, "Ready")?.status === "True" && ann["machineconfiguration.openshift.io/state"] === "Done" && ann["machineconfiguration.openshift.io/currentConfig"] === ann["machineconfiguration.openshift.io/desiredConfig"], detail: cond(n, "Ready")?.lastTransitionTime || "" },
+    { check: "Pods back and ready", ok: on.length === 0 || readyPods.length === on.length, detail: `${readyPods.length}/${on.length}` },
+    { check: "Restarts since its reboot", ok: restarts === 0, detail: String(restarts) },
+    { check: "VMs running on it", ok: vmOn.every((v) => v.status?.phase === "Running"), detail: `${vmOn.filter((v) => v.status?.phase === "Running").length}/${vmOn.length}` },
+  ];
+  return { node, at: nowIso(), rows, ok: rows.every((r) => r.ok) };
+}
+
+/**
+ * Poll and store progress, and move the phases on:
+ *   control-plane → canary → go / no-go (a person decides; a failed check holds) → workers → complete
+ */
 export async function refreshProgress(id, { k, store = STORE }) {
   const rec = await store.getAssessment(id);
   if (!rec?.execution?.startedAt || rec.execution.completedAt) return rec;
   const p = await progressOf(k, rec);
-  const execution = { ...rec.execution, progress: p };
-  if (p.phase === "complete") execution.completedAt = p.at;
-  return store.updateAssessment(id, { execution });
+  const ex = { ...rec.execution, progress: { ...p, memory: undefined }, memory: p.memory };
+  const hist = [...(rec.history || [])];
+  const note = (text) => hist.push({ at: nowIso(), by: "system", kind: "upgrade", text });
+  const master = p.pools.find((x) => x.name === "master");
+  const masterDone = !master || (master.updated === master.machines && !master.updating);
+  const canaryPool = p.pools.find((x) => x.name === CANARY_POOL);
+  if (ex.phase === "control-plane" && masterDone && p.opsDone) {
+    ex.phase = ex.canary && canaryPool ? "canary" : "workers";
+    note(ex.phase === "canary" ? `Control plane and operators on ${rec.targetVersion} — canary ${ex.canary.node} updating` : "Control plane and operators done — unpausing worker pools");
+    if (ex.phase === "workers" && !ex.held) for (const name of ex.paused || []) { try { await runOp({ op: "unpause-pool", name }, { k, by: "system" }); } catch (e) { note(`unpause ${name}: ${e.message}`); } }
+  }
+  if (ex.phase === "canary" && canaryPool && canaryPool.updated === canaryPool.machines && !canaryPool.updating) {
+    const c = await canaryChecks(k, rec);
+    ex.canaryResult = c;
+    if (c?.ok) { ex.phase = "go-no-go"; note(`Canary ${c.node} healthy — waiting for a person to continue`); }
+    else if (c) { ex.phase = "go-no-go"; ex.held = { by: "system", at: nowIso(), reason: `Canary check failed: ${c.rows.filter((r) => !r.ok).map((r) => r.check).join(", ")}` }; note(ex.held.reason + " — held"); }
+  }
+  if (ex.phase === "workers" && p.pools.filter((x) => isWorkerPool(x.name)).every((x) => x.updated === x.machines && !x.updating)) {
+    if (ex.canary && !ex.canaryRemoved) {
+      try { note(await runOp({ op: "remove-canary-pool", pool: CANARY_POOL, node: ex.canary.node }, { k, by: "system" })); ex.canaryRemoved = true; } catch (e) { note(`canary cleanup: ${e.message}`); }
+    }
+  }
+  const allDone = p.cvDone && p.pools.every((x) => x.updated === x.machines && !x.updating && !x.paused) && (ex.phase === "workers" || !ex.canary);
+  if (allDone) { ex.completedAt = p.at; ex.phase = "complete"; note(`Upgrade complete: ${rec.targetVersion} on every node`); }
+  ex.progress.phase = allDone ? "complete" : ex.progress.phase;
+  return store.updateAssessment(id, { execution: ex, history: hist.slice(-200) });
 }
 
-/** Scale for a stuck drain, as a window change. */
+/** Go: the canary is healthy — unpause the worker pools. */
+export async function goAfterCanary(id, { k, by, store = STORE }) {
+  const rec = await store.getAssessment(id);
+  const ex = rec?.execution;
+  if (!ex || ex.phase !== "go-no-go") throw Object.assign(new Error("Nothing waiting for a go / no-go"), { status: 409 });
+  const steps = [];
+  for (const name of ex.paused || []) steps.push(await runOp({ op: "unpause-pool", name }, { k, by }));
+  const at = nowIso();
+  return store.updateAssessment(id, { execution: { ...ex, phase: "workers", held: null, go: { by, at } }, history: [...(rec.history || []), { at, by, kind: "upgrade", text: `Go after canary by ${by} — ${steps.join("; ")}` }] });
+}
+
+/** Hold: pause the worker pools (the node in progress finishes). Resume: unpause them. */
+export async function holdUpgrade(id, { k, by, reason = "", store = STORE }) {
+  const rec = await store.getAssessment(id);
+  const ex = rec?.execution;
+  if (!ex?.startedAt || ex.completedAt) throw Object.assign(new Error("No upgrade running"), { status: 409 });
+  const mcps = items(await k.get("/apis/machineconfiguration.openshift.io/v1/machineconfigpools").catch(() => []));
+  const steps = [];
+  for (const m of mcps.filter((x) => x.metadata.name !== "master" && !x.spec?.paused)) steps.push(await runOp({ op: "pause-pool", name: m.metadata.name }, { k, by }));
+  const at = nowIso();
+  return store.updateAssessment(id, { execution: { ...ex, held: { by, at, reason: String(reason || "").slice(0, 300), pools: mcps.filter((x) => x.metadata.name !== "master" && !x.spec?.paused).map((x) => x.metadata.name) } }, history: [...(rec.history || []), { at, by, kind: "upgrade", text: `Held by ${by}${reason ? `: ${reason}` : ""} — ${steps.join("; ") || "pools already paused"}` }] });
+}
+export async function resumeUpgrade(id, { k, by, store = STORE }) {
+  const rec = await store.getAssessment(id);
+  const ex = rec?.execution;
+  if (!ex?.held) throw Object.assign(new Error("Not held"), { status: 409 });
+  const steps = [];
+  const pools = ex.phase === "control-plane" ? [] : ex.phase === "canary" || ex.phase === "go-no-go" ? (ex.held.pools || []).filter((n) => n === CANARY_POOL) : [...new Set([...(ex.held.pools || []), ...(ex.paused || [])])];
+  for (const name of pools) steps.push(await runOp({ op: "unpause-pool", name }, { k, by }));
+  const at = nowIso();
+  return store.updateAssessment(id, { execution: { ...ex, held: null }, history: [...(rec.history || []), { at, by, kind: "upgrade", text: `Resumed by ${by}${steps.length ? ` — ${steps.join("; ")}` : ""}` }] });
+}
+
+/** Fix a stuck-node reason during the upgrade (dry run first); window changes are undone after the check. */
+export async function rolloutFix(id, reasonId, { k, by, dryRun = true, useAlt = false, isAdmin = false, store = STORE }) {
+  const rec = await store.getAssessment(id);
+  const reason = (rec?.execution?.progress?.pools || []).flatMap((p) => p.nodes || []).flatMap((n) => n.reasons || []).find((r) => r.id === reasonId);
+  if (!reason) throw Object.assign(new Error("That reason is no longer current — refresh"), { status: 409 });
+  const f = useAlt ? reason.alt : reason.fix;
+  if (!f?.op) throw new Error("No automatic fix for this reason");
+  if (f.mode === "admin" && !isAdmin) throw Object.assign(new Error("Only an administrator can do this"), { status: 403 });
+  const output = await runOp(f.op, { k, by, dryRun });
+  if (dryRun) return { dryRun: true, output };
+  const at = nowIso();
+  return store.updateAssessment(id, { windowChanges: [...(rec.windowChanges || []), { itemId: `rollout:${reasonId}`, op: f.op, appliedAt: at, by, restore: restoreOp(f.op) }], history: [...(rec.history || []), { at, by, kind: "fix", text: output }] });
+}
+
+/** Kept for older cards: scale for a PDB-stuck drain. */
 export async function fixStuckDrain(id, pdb, { k, by, store = STORE }) {
   const rec = await store.getAssessment(id);
-  const s = rec?.execution?.progress?.stuck?.find((x) => x.pdb === pdb);
-  if (!s?.fix) throw new Error("No automatic fix for this drain");
-  const out = await runOp(s.fix, { k, by });
-  return store.updateAssessment(id, { windowChanges: [...(rec.windowChanges || []), { itemId: `drain:${pdb}`, op: s.fix, appliedAt: nowIso(), by, restore: restoreOp(s.fix) }], history: [...(rec.history || []), { at: nowIso(), by, kind: "fix", text: `Drain on ${s.node}: ${out}` }] });
+  const s = rec?.execution?.progress?.stuck?.find((x) => x.pdb === pdb && x.fix);
+  if (!s) throw new Error("No automatic fix for this drain");
+  return rolloutFix(id, s.reason, { k, by, dryRun: false, store });
 }
 
 /**

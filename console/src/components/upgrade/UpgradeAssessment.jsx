@@ -1,6 +1,7 @@
 import { useEffect, useState, useCallback } from "react";
 import { clusterUrl } from "../../api/client";
 import { showToast } from "../../store/toastStore";
+import { NodeTimeline, ReasonRow } from "./NodeRollouts";
 
 /*
  * Upgrade impact assessment in AI Chat: the card in the conversation, the full
@@ -135,7 +136,14 @@ function useItemActions(rec, cluster, setRec) {
     try { const d = await call(`/api/upgrade/assessments/${rec.id}/items/${encodeURIComponent(it.id)}/accept`, cluster, "POST", { reason }); setRec({ ...d, starred: rec.starred }); changed(); showToast("Recorded", "ok"); }
     catch (e) { showToast(e.message, "error"); } finally { setBusy(null); }
   };
-  return { busy, preview, dry, apply, accept };
+  const confirmBackup = async (it) => {
+    const path = window.prompt("Where is the etcd backup? (file path on the node or object-store URL)", "/home/core/assets/backup/snapshot_");
+    if (!path) return;
+    setBusy(it.id);
+    try { const d = await call(`/api/upgrade/assessments/${rec.id}/confirm-backup`, cluster, "POST", { path }); setRec({ ...d, starred: rec.starred }); changed(); showToast("Backup confirmed", "ok"); }
+    catch (e) { showToast(e.message, "error"); } finally { setBusy(null); }
+  };
+  return { busy, preview, dry, apply, accept, confirmBackup };
 }
 
 function ItemRow({ it, rec, ia, full }) {
@@ -152,6 +160,7 @@ function ItemRow({ it, rec, ia, full }) {
       {pv && <pre className={`upa-term${pv.ok ? "" : " bad"}`}>{`# dry run — nothing applied yet\n${it.fix?.command || ""}\n${pv.ok ? "✓ " : "✕ "}${pv.text}`}</pre>}
       {!done && rec.status !== "superseded" && !rec.execution?.startedAt && (
         <div className="upa-blk-a">
+          {it.fix?.mode === "confirm-backup" && <button className="upa-btn p" disabled={ia.busy === it.id} onClick={() => ia.confirmBackup(it)}>{it.fix.label}</button>}
           {it.fix?.mode === "procure" && <button className="upa-btn p" onClick={() => openCert(rec.id, it.certId)}>{it.fix.label}</button>}
           {it.fix?.mode === "procure" && <button className="upa-btn" onClick={() => openCert(rec.id, it.certId)}>Trace</button>}
           {["auto", "window"].includes(it.fix?.mode) && (pv?.ok
@@ -424,7 +433,7 @@ function RunSummary({ rec }) {
     <div className={`upa-verdict ${tone}`}>
       <div className="upa-score" style={{ fontSize: ".8rem" }}>{v?.done ? (v.ok ? "✓" : "!") : `${p.percent ?? 0}%`}</div>
       <div><b>{v?.done ? (v.ok ? "Upgrade done — post-upgrade check passed" : "Upgrade done — the post-upgrade check found differences") : rec.execution.completedAt ? "Upgrade complete — run the post-upgrade check" : p.failing ? `Upgrade needs attention: ${p.failing}` : `Upgrading to ${rec.targetVersion}`}</b>
-        <p>{v?.done ? `Checked ${when(v.at)} by ${v.by}` : `${p.operators ? `operators ${p.operators.updated}/${p.operators.total} updated` : "starting"}${p.stuck?.length ? ` · ${p.stuck.length} node drain${p.stuck.length > 1 ? "s" : ""} waiting` : ""} · started ${when(rec.execution.startedAt)} by ${rec.execution.by}`}</p></div>
+        <p>{v?.done ? `Checked ${when(v.at)} by ${v.by}` : `${p.operators ? `operators ${p.operators.updated}/${p.operators.total} updated` : "starting"}${(() => { const n = new Set((p.stuck || []).map((x) => x.node)).size; return n ? ` · ${n} node${n > 1 ? "s" : ""} waiting` : ""; })()}${rec.execution.held ? " · held" : ""} · started ${when(rec.execution.startedAt)} by ${rec.execution.by}`}</p></div>
     </div>
   );
 }
@@ -559,52 +568,82 @@ function CertRequest({ id, cluster, busy, act, pem, setPem }) {
   );
 }
 
+const PHASES = [["control-plane", "Control plane"], ["canary", "Canary"], ["go-no-go", "Go / no-go"], ["workers", "Workers"], ["complete", "Done"]];
+
 function ProgressTab({ rec, cluster, setRec }) {
   const [busy, setBusy] = useState(null);
   const ex = rec.execution;
   useEffect(() => {
     if (!ex?.startedAt || ex.completedAt) return undefined;
-    const t = setInterval(() => call(`/api/upgrade/assessments/${rec.id}/progress`, cluster).then((d) => setRec({ ...d, starred: rec.starred })).catch(() => {}), 30_000);
+    const tick = () => call(`/api/upgrade/assessments/${rec.id}/progress`, cluster).then((d) => setRec({ ...d, starred: rec.starred })).catch(() => {});
+    const t = setInterval(tick, 30_000);
     return () => clearInterval(t);
   }, [ex?.startedAt, ex?.completedAt, rec.id, cluster]);
   const post = async (path, body, label) => {
     setBusy(path);
-    try { const d = await call(`/api/upgrade/assessments/${rec.id}/${path}`, cluster, "POST", body); setRec({ ...d, starred: rec.starred }); changed(); showToast(label, "ok"); }
-    catch (e) { showToast(e.message, "error"); } finally { setBusy(null); }
+    try { const d = await call(`/api/upgrade/assessments/${rec.id}/${path}`, cluster, "POST", body); setRec({ ...d, starred: rec.starred }); changed(); if (label) showToast(label, "ok"); return d; }
+    catch (e) { showToast(e.message, "error"); throw e; } finally { setBusy(null); }
   };
   if (!ex?.startedAt) {
     const open = (rec.items || []).filter((i) => ["blocker", "drain"].includes(i.severity) && i.status === "open");
     const changeOk = rec.change && ["approved", "local"].includes(rec.change.status);
-    const ready = changeOk && (!open.length || rec.change?.riskAccepted) && rec.status === "current";
+    const backup = rec.backup || rec.backupDetected;
+    const backupOk = !!(backup || rec.change?.riskAccepted);
+    const ready = changeOk && (!open.length || rec.change?.riskAccepted) && backupOk && rec.status === "current";
+    const confirm = async () => {
+      const path = window.prompt("Where is the etcd backup? (file path on the node or object-store URL)", "/home/core/assets/backup/snapshot_");
+      if (path) await post("confirm-backup", { path }, "Backup confirmed").catch(() => {});
+    };
     return (
-      <div className="upa-box"><div className="upa-k">Start the upgrade</div>
-        <ul className="upa-ol">
-          <li className={changeOk ? "" : "bad"}>Change {rec.change ? `${rec.change.number}: ${CHANGE[rec.change.status] || rec.change.state}` : "not raised yet"}</li>
-          <li className={!open.length || rec.change?.riskAccepted ? "" : "bad"}>{open.length ? `${open.length} blocker(s) open${rec.change?.riskAccepted ? " — risk accepted on the change" : ""}` : "No open blockers"}</li>
-          <li>{(rec.windowChanges || []).filter((w) => w.op.when === "upgrade-start").length} VM stop(s) run at the start · {(rec.windowChanges || []).filter((w) => w.appliedAt).length} temporary change(s) in place</li>
-          <li>Channel switched automatically for a minor upgrade; the target must be in the cluster's update graph</li>
-          <li>Before starting, the cluster's state is recorded to compare with after the upgrade</li>
-        </ul>
-        <button className="upa-btn p" disabled={!ready || busy} onClick={() => window.confirm(`Start upgrading ${rec.cluster} to ${rec.targetVersion}? OpenShift does not support going back.`) && post("start", {}, "Upgrade started")}>{busy ? "Starting…" : `Start upgrade to ${rec.targetVersion}`}</button>
-        {!ready && <span className="upa-muted" style={{ marginLeft: 8 }}>{!changeOk ? "Needs an approved change" : rec.status !== "current" ? "Open the latest record" : "Fix the blockers or accept the risk on the change"}</span>}
+      <div className="upa-box"><div className="upa-k">Safe start</div>
+        <table className="upa-table"><tbody>
+          <tr><td>{changeOk ? "✓" : "✕"}</td><td>Change {rec.change ? `${rec.change.number}: ${CHANGE[rec.change.status] || rec.change.state}` : "not raised yet"}</td></tr>
+          <tr><td>{!open.length || rec.change?.riskAccepted ? "✓" : "✕"}</td><td>{open.length ? `${open.length} blocker(s) open${rec.change?.riskAccepted ? " — risk accepted on the change" : ""}` : "No open blockers"}</td></tr>
+          <tr><td>{backupOk ? "✓" : "✕"}</td><td>etcd backup {rec.backup ? `confirmed by ${rec.backup.by}: ${rec.backup.path}` : rec.backupDetected ? `found: ${rec.backupDetected.kind === "oadp" ? "OADP backup" : "CronJob"} ${rec.backupDetected.name} · ${when(rec.backupDetected.at)}` : rec.change?.riskAccepted ? "not found — risk accepted on the change" : "not found"}{!backup && <> <button className="upa-link" onClick={confirm}>Confirm backup path…</button></>}</td></tr>
+          <tr><td>✓</td><td>Worker pools paused first — the control plane and operators update before any worker reboots</td></tr>
+          <tr><td>✓</td><td>Canary: one worker (fewest pods, no single-replica app) updates first; you decide go / no-go</td></tr>
+          <tr><td>✓</td><td>{(rec.windowChanges || []).filter((w) => w.op.when === "upgrade-start").length} VM stop(s) at the start · {(rec.windowChanges || []).filter((w) => w.appliedAt).length} temporary change(s) in place · cluster state recorded to compare after</td></tr>
+        </tbody></table>
+        <button className="upa-btn p" disabled={!ready || !!busy} onClick={() => window.confirm(`Start upgrading ${rec.cluster} to ${rec.targetVersion}? OpenShift does not support going back.`) && post("start", {}, "Upgrade started").catch(() => {})}>{busy ? "Starting…" : `Start upgrade to ${rec.targetVersion}`}</button>
+        {!ready && <span className="upa-muted" style={{ marginLeft: 8 }}>{!changeOk ? "Needs an approved change" : rec.status !== "current" ? "Open the latest record" : !backupOk ? "Confirm an etcd backup" : "Fix the blockers or accept the risk on the change"}</span>}
       </div>
     );
   }
   const p = ex.progress || {};
+  const cur = Math.max(0, PHASES.findIndex(([k]) => k === (ex.phase || "control-plane")));
+  const runFix = async (reason, { dryRun, alt }) => {
+    const r = await fetch(clusterUrl(`/api/upgrade/assessments/${rec.id}/rollout-fix`, cluster), { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ reasonId: reason.id, dryRun, alt }) });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+    if (!dryRun) { setRec({ ...d, starred: rec.starred }); changed(); }
+    return d;
+  };
+  const stuckNodes = (p.pools || []).flatMap((x) => (x.nodes || []).filter((n) => n.stuck).map((n) => ({ ...n, pool: x.name })));
   return (<>
     <RunSummary rec={rec} />
+    {!ex.completedAt && <div className="upa-steps" style={{ borderRadius: 10, marginBottom: 8 }}>{PHASES.map(([k, l], i) => <div key={k} className={`upa-step${i < cur || ex.phase === "complete" ? " done" : i === cur ? " cur" : ""}`}><i>{i < cur || ex.phase === "complete" ? "✓" : i + 1}</i>{l}</div>)}</div>}
+    {ex.held && (
+      <div className="upa-blk bad"><b>Held · {when(ex.held.at)} by {ex.held.by}</b><div className="upa-muted">{ex.held.reason || "no reason given"} — worker pools paused: the node in progress finishes, no further reboots</div>
+        <div className="upa-blk-a"><button className="upa-btn p" disabled={!!busy} onClick={() => post("resume", {}, "Resumed").catch(() => {})}>Resume</button></div></div>
+    )}
+    {ex.phase === "go-no-go" && ex.canaryResult && (
+      <div className="upa-box"><div className="upa-k">Canary {ex.canaryResult.node} · go / no-go</div>
+        <table className="upa-table"><tbody>{ex.canaryResult.rows.map((r) => <tr key={r.check}><td>{r.check}</td><td>{/^\d{4}-\d\d-\d\dT/.test(r.detail || "") ? when(r.detail) : r.detail}</td><td><span className={`upa-st ${r.ok ? "ok" : "bad"}`}>{r.ok ? "✓" : "✕"}</span></td></tr>)}</tbody></table>
+        <div className="upa-blk-a"><button className="upa-btn p" disabled={!!busy || !!ex.held && !ex.canaryResult.ok} onClick={() => post("go", {}, "Continuing with the worker pools").catch(() => {})}>Go — continue the worker pools</button>{!ex.held && <button className="upa-btn" disabled={!!busy} onClick={() => post("hold", { reason: "Canary review" }, "Held").catch(() => {})}>Hold</button>}</div>
+      </div>
+    )}
     <div className="upa-box"><div className="upa-k">Progress {p.at ? `· ${when(p.at)}` : ""}</div>
       <div className="upa-bar"><i className="ok" style={{ width: `${p.percent || 0}%` }} /></div>
-      <div className="upa-muted" style={{ marginTop: 5 }}>{p.message}</div>
-      {ex.steps?.length > 0 && <ul className="upa-ol" style={{ marginTop: 6 }}>{ex.steps.map((s, i) => <li key={i}>{s}</li>)}</ul>}
-      {p.pools?.length > 0 && <table className="upa-table"><thead><tr><th>Node pool</th><th>Updated</th><th>State</th></tr></thead><tbody>{p.pools.map((x) => <tr key={x.name}><td>{x.name}</td><td>{x.updated}/{x.machines}</td><td>{x.degraded ? <span className="upa-st bad">degraded</span> : x.paused ? <span className="upa-st warn">paused</span> : x.updating ? "updating" : x.updated === x.machines ? <span className="upa-st ok">done</span> : "waiting"}</td></tr>)}</tbody></table>}
+      <div className="upa-muted" style={{ marginTop: 5 }}>{p.message}{p.operators ? ` · operators ${p.operators.updated}/${p.operators.total} on ${rec.targetVersion}` : ""}</div>
+      {ex.steps?.length > 0 && <details style={{ marginTop: 6 }}><summary className="upa-muted">Start steps ({ex.steps.length})</summary><ul className="upa-ol">{ex.steps.map((s, i) => <li key={i}>{s}</li>)}</ul></details>}
       {p.operators?.degraded?.length > 0 && <div className="upa-muted">Degraded operators: {p.operators.degraded.join(", ")}</div>}
-      {(p.stuck || []).map((s) => (
-        <div key={s.pdb} className="upa-blk drain"><b>! {s.node} drain waiting{s.minutes ? ` ${s.minutes} min` : ""}</b><div className="upa-muted">PDB {s.pdb} allows 0 disruptions · pod {s.pod}</div>
-          {s.fix && <button className="upa-btn p" disabled={!!busy} onClick={() => post("drain-fix", { pdb: s.pdb }, "Scaled for the window")}>Scale {s.fix.name} to {s.fix.replicas} for the window</button>}</div>
-      ))}
     </div>
-    {ex.completedAt && !rec.validation?.done && <button className="upa-btn p" disabled={!!busy} onClick={() => post("validate", {}, "Post-upgrade check done")}>{busy ? "Checking…" : "Run post-upgrade check and undo temporary changes"}</button>}
+    {(p.pools || []).filter((x) => x.machines > 0).sort((a, b) => (a.name === "master" ? 1 : 0) - (b.name === "master" ? 1 : 0)).map((pool) => <div key={pool.name} className="upa-box"><NodeTimeline pool={pool} canary={ex.canary?.node} /></div>)}
+    {stuckNodes.map((n) => (
+      <div key={n.name} className="upa-box"><div className="upa-k">Why {n.name} waits · {n.since} min</div>{(n.reasons || []).map((r) => <ReasonRow key={r.id} r={r} run={runFix} disabled={!!ex.completedAt} />)}</div>
+    ))}
+    {!ex.completedAt && !ex.held && ex.phase !== "go-no-go" && <button className="upa-btn upa-risk-btn" disabled={!!busy} onClick={() => { const reason = window.prompt("Hold: pause the worker pools — the node in progress finishes, no further reboots. Reason:", ""); if (reason !== null) post("hold", { reason }, "Held").catch(() => {}); }}>Hold the upgrade</button>}
+    {ex.completedAt && !rec.validation?.done && <button className="upa-btn p" disabled={!!busy} onClick={() => post("validate", {}, "Post-upgrade check done").catch(() => {})}>{busy ? "Checking…" : "Run post-upgrade check and undo temporary changes"}</button>}
     {rec.validation?.done && (
       <div className="upa-box"><div className="upa-k">After the upgrade, compared with before</div>
         <table className="upa-table"><thead><tr><th>Check</th><th>Before</th><th>After</th><th></th></tr></thead><tbody>{rec.validation.rows.map((r) => <tr key={r.check}><td>{r.check}{r.detail ? <div className="upa-muted">{r.detail}</div> : null}</td><td>{r.before}</td><td>{r.after}</td><td><span className={`upa-st ${r.result === "worse" ? "bad" : "ok"}`}>{r.result === "worse" ? "worse" : "✓"}</span></td></tr>)}</tbody></table>

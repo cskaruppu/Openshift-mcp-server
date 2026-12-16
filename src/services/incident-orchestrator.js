@@ -1361,6 +1361,9 @@ export async function promoteDetection(detection, { cluster = "local", actor = "
     affected: detection.affected || [],
     evidence: detection.evidence || [],
     predicted: !!detection.predicted,
+    // Raised by another watcher (e.g. a stuck node rollout): it decides when the problem is over.
+    source: detection.source || null,
+    rolloutId: detection.rolloutId || null,
     state: S.DETECTED,
     detectedAt: nowIso(),
     createdAt: nowIso(),
@@ -1925,6 +1928,7 @@ export async function reconcileSelfHealed(activeSignatures = [], { cluster = "lo
     // Only the scanned cluster's incidents: another cluster's signal is not
     // "cleared" just because this cluster does not show it.
     if (!sameCluster(session.cluster, cluster)) continue;
+    if (session.source === "node-rollout") continue; // the rollout watcher closes it, not the detector
     if (!PRE_ACTION.has(session.state)) { _clearedStreak.delete(session.id); continue; }
     if (active.has(session.signature)) {
       _clearedStreak.delete(session.id);
@@ -2315,6 +2319,35 @@ export async function checkStillPresent(session) {
   };
   try { return (await _clusterRunner(session.cluster, run)) || { verdict: "unknown", detail: "cluster not reachable" }; }
   catch (e) { return { verdict: "unknown", detail: e.message }; }
+}
+
+/* ───────────── incidents owned by another watcher ───────────── */
+
+/** Still happening: keeps stale expiry and "happening now" right. */
+export async function touchManaged(sessionId, now = Date.now()) {
+  await hydrate();
+  const s = _sessions.get(sessionId);
+  if (!s) return null;
+  const prev = Date.parse(s.lastSeenAt || 0);
+  s.lastSeenAt = new Date(now).toISOString();
+  if (now - prev > 10 * 60_000) await persist(s);
+  return s;
+}
+
+/** The watcher that raised it says the problem is over: resolve and close, with its summary on the ticket. */
+export async function closeManaged(sessionId, summary) {
+  await hydrate();
+  const s = _sessions.get(sessionId);
+  if (!s || TERMINAL.has(s.state)) return s || null;
+  const verification = { ok: true, summary, attempts: 0 };
+  if (TRANSITIONS[s.state]?.includes(S.RESOLVED)) await transition(s, S.RESOLVED, { resolvedAt: nowIso(), verification });
+  if (ticketLive(s)) {
+    try {
+      await resolveIncident(s.incidentSysId, { closeCode: "Solved (Permanently)", closeNotes: `${summary}\n\n${renderRCADocument(s)}`, workNotes: `Closed by TCS Agentic AI: ${summary}`, resolution: { incidentNumber: s.incidentNumber, severity: s.severity, cluster: s.cluster, rootCause: s.rca?.rootCause, evidence: s.rca?.evidence || [] } });
+      await transition(s, S.CLOSED, { closedAt: nowIso(), ticketClosed: true });
+    } catch (e) { await transition(s, S.CLOSED, { closedAt: nowIso(), ticketClosed: false, closeError: e.message }); }
+  } else if (s.state === S.RESOLVED) await transition(s, S.CLOSED, { closedAt: nowIso(), ticketClosed: false });
+  return s;
 }
 
 /* ───────────── deleted resources ───────────── */

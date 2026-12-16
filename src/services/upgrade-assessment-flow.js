@@ -8,7 +8,7 @@
 
 import { collectImpactData, buildAssessment, diffAssessments, impactText, vmCsv, appCsv, reportHtml } from "./upgrade-impact.js";
 import * as STORE from "./upgrade-assessment-store.js";
-import { buildItems, carryDecisions, verdictFrom } from "./upgrade-blockers.js";
+import { buildItems, carryDecisions, verdictFrom, detectEtcdBackup } from "./upgrade-blockers.js";
 import { collectCertData, buildCertInventory } from "./cert-inventory.js";
 
 /** The unified list drives the verdict; the text fields the change and report read follow it. */
@@ -57,6 +57,8 @@ export async function runAssessment({ cluster = "local", targetVersion, fromVers
   const prev = (await store.listAssessments({ cluster, limit: 50 })).find((a) => a.targetVersion === targetVersion && a.status === "current");
   const approvedBase = prev ? await store.getAssessment(prev.id) : null;
   const certs = certData ? buildCertInventory(certData, { now: now(), windowAt: approvedBase?.change?.plannedStart || null }) : null;
+  rec.backupDetected = detectEtcdBackup(data);
+  if (approvedBase?.backup) rec.backup = approvedBase.backup;
   let its = buildItems(rec, { data, preflight: pf, certs });
   if (approvedBase?.items) its = carryDecisions(its, approvedBase.items);
   rec = applyItems(rec, its);

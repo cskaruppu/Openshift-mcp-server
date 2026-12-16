@@ -6,6 +6,7 @@ import { showToast } from "../store/toastStore";
 import { ChatMessageBody, computeResponseWidth } from "./ChatTokens";
 import DeeperAnswer from "../components/DeeperAnswer";
 import { AssessmentPanel, AssessmentSidebar } from "../components/upgrade/UpgradeAssessment";
+import { RolloutPanel, RolloutSidebar } from "../components/upgrade/NodeRollouts";
 
 const PROVIDER_META = {
   private:   { icon: "PA", color: "#1559b4",  label: "Private AI",        desc: "Auto-routed · your GPUs" },
@@ -195,11 +196,18 @@ export function ChatView() {
   // Upgrade assessment open in the side panel (chat follow-ups are answered from it).
   const [upaId, setUpaId] = useState(null);
   useEffect(() => {
-    const on = (e) => setUpaId(e.detail?.id || null);
+    const on = (e) => { setUpaId(e.detail?.id || null); if (e.detail?.id) setRolId(null); };
     window.addEventListener("upa:open", on);
     return () => window.removeEventListener("upa:open", on);
   }, []);
-  useEffect(() => { setUpaId(null); }, [cluster]);
+  // Node rollouts open in the same place beside the chat (one panel at a time).
+  const [rolId, setRolId] = useState(null);
+  useEffect(() => {
+    const on = (e) => { setRolId(e.detail?.id || null); if (e.detail?.id) setUpaId(null); };
+    window.addEventListener("rol:open", on);
+    return () => window.removeEventListener("rol:open", on);
+  }, []);
+  useEffect(() => { setUpaId(null); setRolId(null); }, [cluster]);
   const [toolCalls, setToolCalls] = useState([]);
   const [toolProgress, setToolProgress] = useState("");
   const [followUps, setFollowUps] = useState([]);
@@ -1040,6 +1048,7 @@ export function ChatView() {
           <input type="text" placeholder="Search chats" value={sidebarSearch} onChange={(e) => setSidebarSearch(e.target.value)} />
         </div>
         <AssessmentSidebar cluster={cluster} activeId={upaId} />
+        <RolloutSidebar cluster={cluster} activeId={rolId} />
         <div className="ac-sidebar-list">
           {totalChats === 0 && (
             <div className="ac-sidebar-empty">
@@ -1463,6 +1472,7 @@ export function ChatView() {
 
       {/* ── Upgrade assessment report (opened from a chat card or the sidebar) ── */}
       {upaId && <AssessmentPanel id={upaId} cluster={cluster} onClose={() => setUpaId(null)} />}
+      {rolId && !upaId && <RolloutPanel id={rolId} cluster={cluster} onClose={() => setRolId(null)} />}
 
       {/* ── Right Panel: workload confirmations only ──
          CR / ServiceNow lifecycle lives in Audit → Change Requests (single

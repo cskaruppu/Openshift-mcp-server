@@ -1235,7 +1235,7 @@ async function upgradeAssessmentRoute(req, res, url, cluster, who) {
       return sendJson(res, 200, rec);
     }
     // Merged upgrade: fix blockers, start, follow, check after (cluster actions run on the cluster).
-    const um = url.pathname.match(/^\/api\/upgrade\/assessments\/(UPG-\d{4}-\d{4,})\/(?:items\/([^/]+)\/(fix|accept)|(start|progress|drain-fix|validate))$/);
+    const um = url.pathname.match(/^\/api\/upgrade\/assessments\/(UPG-\d{4}-\d{4,})\/(?:items\/([^/]+)\/(fix|accept)|(start|progress|drain-fix|validate|hold|resume|go|rollout-fix|confirm-backup))$/);
     if (um) {
       const RUN = await import("./services/upgrade-run.js");
       const { tlsProbe } = await import("./services/cert-providers.js");
@@ -1268,6 +1268,22 @@ async function upgradeAssessmentRoute(req, res, url, cluster, who) {
           return sendJson(res, 200, withStage(out));
         }
         if (um[4] === "drain-fix") return sendJson(res, 200, withStage(await RUN.fixStuckDrain(rec0.id, String(b.pdb || ""), { k, by: who })));
+        if (um[4] === "rollout-fix") {
+          const out = await RUN.rolloutFix(rec0.id, String(b.reasonId || ""), { k, by: who, dryRun: b.dryRun !== false, useAlt: !!b.alt, isAdmin: checkPermission(req, "manage") });
+          if (out.dryRun) return sendJson(res, 200, out);
+          logAuditTrailEvent({ type: "action_taken", severity: "warning", title: `Upgrade ${rec0.id}: stuck-node fix applied — ${b.reasonId}`, details: { id: rec0.id, reason: b.reasonId }, username: who, source: "ai-ops" });
+          return sendJson(res, 200, withStage(out));
+        }
+        if (um[4] === "hold" || um[4] === "resume" || um[4] === "go") {
+          const out = um[4] === "hold" ? await RUN.holdUpgrade(rec0.id, { k, by: who, reason: b.reason }) : um[4] === "resume" ? await RUN.resumeUpgrade(rec0.id, { k, by: who }) : await RUN.goAfterCanary(rec0.id, { k, by: who });
+          logAuditTrailEvent({ type: "action_taken", severity: "warning", title: `Upgrade ${rec0.id}: ${um[4] === "go" ? "go after canary" : um[4]}${b.reason ? ` — ${b.reason}` : ""}`, details: { id: rec0.id }, username: who, source: "ai-ops" });
+          if (out.change?.sysId) {
+            const sn = await upgradeSnow();
+            if (sn.configured) { const SN = await import("./utils/servicenow-client.js"); SN.updateRecord("change_request", out.change.sysId, { work_notes: `TCS Agentic AI (${out.id}): ${um[4] === "go" ? "canary healthy — continuing with the worker pools" : um[4] === "hold" ? `upgrade held by ${who}${b.reason ? `: ${b.reason}` : ""} — no further node reboots` : `upgrade resumed by ${who}`}` }).catch(() => {}); }
+          }
+          return sendJson(res, 200, withStage(out));
+        }
+        if (um[4] === "confirm-backup") return sendJson(res, 200, withStage(await RUN.confirmBackup(rec0.id, { path: b.path, by: who })));
         if (um[4] === "validate") {
           const out = await RUN.validate(rec0.id, { k, by: who, probe });
           const sn = await upgradeSnow();
@@ -1555,6 +1571,80 @@ async function certsRoute(req, res, url, who) {
     }
     return sendJson(res, 404, { error: "Unknown action" });
   } catch (e) { return sendJson(res, e.status || 400, { error: e.message }); }
+}
+
+// ── Node rollouts: every node pool rollout, watched (ROL-…) ─────────────────
+async function rolloutsRoute(req, res, url, who) {
+  const NR = await import("./services/node-rollout.js");
+  const RUN = await import("./services/upgrade-run.js");
+  const cluster = requestedCluster(url) || "local";
+  const ck = clusterKey(cluster);
+  try {
+    if (url.pathname === "/api/rollouts" && req.method === "GET") return sendJson(res, 200, { rollouts: await NR.listRollouts({ cluster: ck }) });
+    const m = url.pathname.match(/^\/api\/rollouts\/(ROL-\d{4}-\d{4,})(?:\/(hold|resume|fix))?$/);
+    if (!m) return sendJson(res, 404, { error: "Unknown rollouts endpoint" });
+    const r = await NR.getRollout(m[1]);
+    if (!r || r.cluster !== ck) return sendJson(res, 404, { error: "Rollout not found for this cluster" });
+    if (!m[2] && req.method === "GET") return sendJson(res, 200, r);
+    if (req.method !== "POST") return sendJson(res, 405, { error: "Method not allowed" });
+    if (!checkPermission(req, "write")) return sendJson(res, 403, { error: "Operators only" });
+    const b = await readJsonBody(req).catch(() => ({}));
+    const k = upgradeK(cluster);
+    let out;
+    if (m[2] === "hold") out = await NR.hold(r.id, { k, runOp: RUN.runOp, by: who, reason: b.reason });
+    else if (m[2] === "resume") out = await NR.resume(r.id, { k, runOp: RUN.runOp, by: who });
+    else {
+      out = await NR.fixReason(r.id, String(b.reasonId || ""), { k, runOp: RUN.runOp, restoreOp: RUN.restoreOp, dryRun: b.dryRun !== false, by: who, useAlt: !!b.alt, isAdmin: checkPermission(req, "manage") });
+      if (out.dryRun) return sendJson(res, 200, out);
+    }
+    logAuditTrailEvent({ type: "action_taken", severity: "warning", title: `Node rollout ${r.id} (${r.pool}): ${m[2]}${b.reasonId ? ` — ${b.reasonId}` : ""}${b.reason ? ` — ${b.reason}` : ""}`, details: { id: r.id }, username: who, source: "ai-ops" });
+    return sendJson(res, 200, out);
+  } catch (e) { return sendJson(res, e.status || 400, { error: e.message }); }
+}
+
+/** Watch node pools on this server's reachable clusters; open / update / close rollout records. */
+async function pollRollouts() {
+  try {
+    const NR = await import("./services/node-rollout.js");
+    const RUN = await import("./services/upgrade-run.js");
+    const STORE = await import("./services/upgrade-assessment-store.js");
+    const spoke = String(process.env.MCP_MODE || "").toLowerCase() === "spoke";
+    let clusters = ["local"];
+    if (!spoke) { try { const CC = await import("./utils/cluster-credentials.js"); clusters = [...clusters, ...((await CC.list()) || []).map((c) => c.name || c.clusterName || c).filter((n) => typeof n === "string" && hasCredentials(n))]; } catch { /* local only */ } }
+    const running = (await STORE.listAssessments({ limit: 50 })).filter((a) => a.execution?.startedAt && !a.execution?.completedAt);
+    for (const c of [...new Set(clusters)]) {
+      const ck = clusterKey(c === "local" ? "local" : c);
+      const up = running.find((a) => a.cluster === STORE.storeCluster(c));
+      await NR.tick({ cluster: ck, k: upgradeK(c), runOp: RUN.runOp, restoreOp: RUN.restoreOp, upgradeId: up?.id || null }).catch((e) => console.error(`[rollouts] ${c}: ${e.message}`));
+    }
+  } catch (e) { console.error("[rollouts]", e.message); }
+}
+
+/** Hub: a rollout stuck for long raises ONE incident, linked; it closes when the rollout moves on. */
+async function linkRolloutIncidents() {
+  if (String(process.env.MCP_MODE || "").toLowerCase() === "spoke") return;
+  try {
+    const NR = await import("./services/node-rollout.js");
+    const ORCH = await import("./services/incident-orchestrator.js");
+    const after = Number(process.env.ROLLOUT_INCIDENT_MIN || 20);
+    for (const row of await NR.listRollouts()) {
+      const r = await NR.getRollout(row.id);
+      if (!r) continue;
+      if (r.incident?.sessionId) {
+        if (r.status === "stuck") { await ORCH.touchManaged(r.incident.sessionId).catch(() => {}); continue; }
+        if (!r.incident.closedAt) {
+          await ORCH.closeManaged(r.incident.sessionId, r.status === "done" ? `Node rollout ${r.id} finished: pool ${r.pool} done` : `Node rollout ${r.id} is moving again (${r.status})`).catch(() => {});
+          r.incident.closedAt = new Date().toISOString(); await NR.saveRollout(r);
+        }
+        continue;
+      }
+      if (r.status !== "stuck" || (row.stuckMin ?? 0) < after) continue;
+      const det = NR.incidentDetection(r);
+      if (!det) continue;
+      const s = await ORCH.promoteDetection(det, { cluster: r.cluster, actor: "rollout watcher" }).catch((e) => { console.error(`[rollouts] incident for ${r.id}: ${e.message}`); return null; });
+      if (s) { r.incident = { sessionId: s.id, number: s.incidentNumber || null, at: new Date().toISOString() }; r.history = [...(r.history || []), { at: new Date().toISOString(), by: "watcher", text: `Stuck over ${after} min — incident ${s.incidentNumber || s.id} raised, linked here` }]; await NR.saveRollout(r); }
+    }
+  } catch (e) { console.error("[rollouts] incidents:", e.message); }
 }
 
 /** Move open certificate requests on (this server's own cluster). */
@@ -4388,6 +4478,8 @@ async function startSSE() {
         p.startsWith("/api/app-templates") ||
         // Certificate provider settings are hub records; inventory and requests run on the cluster.
         p.startsWith("/api/certs/providers") ||
+        // Rollout records are read on the hub; hold / resume / fix run on the cluster.
+        (p.startsWith("/api/rollouts") && req.method === "GET") ||
         p === "/api/chat/feedback" || p === "/api/chat/feedback/stats" ||
         p === "/api/audit" ||
         p.startsWith("/api/audit-log") || p.startsWith("/api/audit-trail") ||
@@ -11314,6 +11406,12 @@ spec:
       return;
     }
 
+    // Node rollouts (ROL-…)
+    if (url.pathname === "/api/rollouts" || url.pathname.startsWith("/api/rollouts/")) {
+      const who = req.user?.name || (getAuthMode() === "none" ? "admin" : "operator");
+      return await rolloutsRoute(req, res, url, who);
+    }
+
     // Certificates: inventory, providers and renewal / procurement requests
     if (url.pathname === "/api/certs" || url.pathname.startsWith("/api/certs/")) {
       const who = req.user?.name || (getAuthMode() === "none" ? "admin" : "operator");
@@ -14411,6 +14509,9 @@ spec:
   setInterval(pollAppTemplates, 5 * 60_000).unref?.();
   // Certificate requests: DigiCert orders, cert-manager issuance, TLS verification.
   setInterval(pollCertRequests, 2 * 60_000).unref?.();
+  // Node rollouts: every pool roll watched (upgrades and config changes); a long stall raises one incident.
+  setInterval(pollRollouts, Number(process.env.ROLLOUT_POLL_MS) || 60_000).unref?.();
+  setInterval(linkRolloutIncidents, 2 * 60_000).unref?.();
   // Upgrades in progress: follow them even when nobody has the chat open.
   setInterval(async () => {
     try {

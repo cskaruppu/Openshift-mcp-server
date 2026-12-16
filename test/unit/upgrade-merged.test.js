@@ -12,6 +12,7 @@ const CP = await import("../../src/services/cert-providers.js");
 const BL = await import("../../src/services/upgrade-blockers.js");
 const RUN = await import("../../src/services/upgrade-run.js");
 const STORE = await import("../../src/services/upgrade-assessment-store.js");
+const NR = await import("../../src/services/node-rollout.js");
 
 const FX = JSON.parse(readFileSync(new URL("./fixtures-certs.json", import.meta.url), "utf8"));
 const b64 = (s) => Buffer.from(s).toString("base64");
@@ -232,6 +233,8 @@ describe("one upgrade record: fix → change → upgrade → monitor → validat
     const k = cluster();
     await assert.rejects(RUN.startUpgrade(r.id, { k, by: "alice" }), /Raise the change/);
     await STORE.updateAssessment(r.id, { change: { number: "CHG0031510", status: "approved" } });
+    await assert.rejects(RUN.startUpgrade(r.id, { k, by: "alice" }), /etcd backup/);
+    await RUN.confirmBackup(r.id, { path: "/home/core/backup/snapshot_2026-12-19.db", by: "alice" });
     const s = await RUN.startUpgrade(r.id, { k, by: "alice" });
     assert.ok(s.execution.startedAt);
     assert.ok(k.calls.some((c) => c[0] === "PUT" && /virtualmachines\/a\/stop$/.test(c[1])));
@@ -240,19 +243,24 @@ describe("one upgrade record: fix → change → upgrade → monitor → validat
     assert.equal(RUN.stageOf(s), "upgrade");
   });
   it("names a node drain stuck on a PodDisruptionBudget, with the fix", async () => {
+    const lbl = { "node-role.kubernetes.io/worker": "" };
     const k = fakeCluster({
       "/apis/config.openshift.io/v1/clusterversions/version": { status: { history: [{ version: "4.19.30", state: "Partial" }], conditions: [{ type: "Progressing", status: "True", message: "Working towards 4.19.30" }] } },
-      "/api/v1/nodes/worker-3": { metadata: { name: "worker-3", annotations: { "machineconfiguration.openshift.io/state": "Working" } }, spec: { unschedulable: true, taints: [{ key: "node.kubernetes.io/unschedulable", timeAdded: new Date(Date.now() - 15 * 60000).toISOString() }] } },
-      "/apis/policy/v1/poddisruptionbudgets/api-pdb": { metadata: { namespace: "payments", name: "api-pdb" }, spec: { selector: { matchLabels: { app: "api" } } }, status: { disruptionsAllowed: 0 } },
-      "/api/v1/pods?fieldSelector=status.phase%3DRunning": { items: [{ metadata: { namespace: "payments", name: "api-1", labels: { app: "api" } }, spec: { nodeName: "worker-3" } }] },
+      "/api/v1/nodes/worker-3": { metadata: { name: "worker-3", labels: lbl, annotations: { "machineconfiguration.openshift.io/state": "Working", "machineconfiguration.openshift.io/currentConfig": "rendered-worker-old", "machineconfiguration.openshift.io/desiredConfig": "rendered-worker-new" } }, spec: { unschedulable: true, taints: [{ key: "node.kubernetes.io/unschedulable", timeAdded: new Date(Date.now() - 15 * 60000).toISOString() }] }, status: { conditions: [{ type: "Ready", status: "True" }] } },
+      "/apis/policy/v1/poddisruptionbudgets/api-pdb": { metadata: { namespace: "payments", name: "api-pdb" }, spec: { minAvailable: 2, selector: { matchLabels: { app: "api" } } }, status: { disruptionsAllowed: 0, currentHealthy: 2 } },
+      "/api/v1/pods/api-1": { metadata: { namespace: "payments", name: "api-6d8-x2", labels: { app: "api" }, ownerReferences: [{ kind: "ReplicaSet", name: "api-6d8" }] }, spec: { nodeName: "worker-3" }, status: { phase: "Running" } },
+      "/apis/apps/v1/replicasets/api-6d8": { metadata: { namespace: "payments", name: "api-6d8", ownerReferences: [{ kind: "Deployment", name: "api" }] } },
       "/apis/apps/v1/deployments/api": { metadata: { namespace: "payments", name: "api" }, spec: { replicas: 2, selector: { matchLabels: { app: "api" } } } },
-      "/apis/machineconfiguration.openshift.io/v1/machineconfigpools/worker": { metadata: { name: "worker" }, status: { machineCount: 5, updatedMachineCount: 2, conditions: [{ type: "Updating", status: "True" }] } },
+      "/apis/machineconfiguration.openshift.io/v1/machineconfigpools/worker": { metadata: { name: "worker" }, spec: { nodeSelector: { matchLabels: lbl }, configuration: { name: "rendered-worker-new" } }, status: { configuration: { name: "rendered-worker-old" }, machineCount: 5, updatedMachineCount: 2, conditions: [{ type: "Updating", status: "True" }] } },
     });
     const p = await RUN.progressOf(k, { targetVersion: "4.19.30" });
     assert.equal(p.phase, "upgrade");
-    assert.equal(p.stuck.length, 1);
+    const n = p.pools.find((x) => x.name === "worker").nodes.find((x) => x.name === "worker-3");
+    assert.equal(n.phase, "draining");
+    assert.ok(n.stuck);
+    const r = n.reasons.find((x) => x.kind === "pdb");
+    assert.deepEqual(r.fix.op, { op: "scale", kind: "Deployment", namespace: "payments", name: "api", replicas: 3, restoreTo: 2 });
     assert.equal(p.stuck[0].pdb, "payments/api-pdb");
-    assert.deepEqual(p.stuck[0].fix, { op: "scale", kind: "Deployment", namespace: "payments", name: "api", replicas: 3, restoreTo: 2 });
   });
   it("post-upgrade check compares with before and undoes the temporary changes", async () => {
     const before = { operators: { healthy: 33, total: 33 }, apps: { ready: 2, total: 2, notReady: [] }, vms: { running: 1, total: 1 }, nodes: { ready: 5, total: 5 }, routes: null };
@@ -294,5 +302,148 @@ describe("local change, ServiceNow later, and remove", () => {
     const it = items.find((i) => i.id === "check:Firing Alerts");
     assert.ok(!/undefined/.test(it.recommendation + it.fix.steps.join(" ")), it.recommendation);
     assert.match(it.recommendation, /KubeJobFailed: job failed/);
+  });
+});
+
+
+describe("node rollout watcher", () => {
+
+  const lbl = { "node-role.kubernetes.io/worker": "" };
+  const now = Date.parse("2026-12-16T10:40:00Z");
+  const node = (name, extra = {}) => ({ metadata: { name, labels: lbl, annotations: { "machineconfiguration.openshift.io/state": "Done", "machineconfiguration.openshift.io/currentConfig": "rendered-old", "machineconfiguration.openshift.io/desiredConfig": "rendered-old", ...(extra.ann || {}) } }, spec: extra.spec || {}, status: { conditions: [{ type: "Ready", status: extra.ready === false ? "False" : "True", lastTransitionTime: "2026-12-16T10:00:00Z", message: extra.msg }] } });
+  const data = () => ({
+    mcps: [{ metadata: { name: "worker" }, spec: { nodeSelector: { matchLabels: lbl }, configuration: { name: "rendered-new", source: [{ name: "99-worker-generated-kubelet" }] } }, status: { configuration: { name: "rendered-old" }, machineCount: 3, updatedMachineCount: 1, conditions: [{ type: "Updating", status: "True", lastTransitionTime: "2026-12-16T10:12:00Z" }] } }],
+    nodes: [
+      node("worker-1", { ann: { "machineconfiguration.openshift.io/currentConfig": "rendered-new", "machineconfiguration.openshift.io/desiredConfig": "rendered-new" } }),
+      node("worker-3", { ann: { "machineconfiguration.openshift.io/state": "Working", "machineconfiguration.openshift.io/desiredConfig": "rendered-new" }, spec: { unschedulable: true, taints: [{ key: "node.kubernetes.io/unschedulable", timeAdded: "2026-12-16T10:20:00Z" }] } }),
+      node("worker-2"),
+    ],
+    pods: [
+      { metadata: { namespace: "shop", name: "cart-7c9-p4", labels: { app: "cart" }, ownerReferences: [{ kind: "ReplicaSet", name: "cart-7c9" }] }, spec: { nodeName: "worker-3" }, status: { phase: "Running" } },
+      { metadata: { namespace: "logging", name: "fluentd-agg-0", deletionTimestamp: "2026-12-16T10:29:00Z", deletionGracePeriodSeconds: 600, finalizers: ["logging.openshift.io/aggregator"] }, spec: { nodeName: "worker-3" }, status: { phase: "Running" } },
+      { metadata: { namespace: "vms", name: "virt-launcher-win-sql-02-abcde", labels: { "kubevirt.io": "virt-launcher", "vm.kubevirt.io/name": "win-sql-02" } }, spec: { nodeName: "worker-3" }, status: { phase: "Running" } },
+      { metadata: { namespace: "x", name: "ds-1", ownerReferences: [{ kind: "DaemonSet", name: "ds" }] }, spec: { nodeName: "worker-3" }, status: { phase: "Running" } },
+    ],
+    pdbs: [], deployments: [{ metadata: { namespace: "shop", name: "cart" }, spec: { replicas: 1 } }], replicasets: [{ metadata: { namespace: "shop", name: "cart-7c9", ownerReferences: [{ kind: "Deployment", name: "cart" }] } }],
+    quotas: [{ metadata: { namespace: "shop", name: "shop-quota" }, spec: { hard: { pods: "20" } }, status: { hard: { pods: "20" }, used: { pods: "20" } } }],
+    vas: [], mcs: [{ metadata: { name: "99-worker-generated-kubelet", creationTimestamp: "2026-12-16T10:11:00Z", managedFields: [{ manager: "machine-config-controller", time: "2026-12-16T10:11:00Z" }] } }],
+    kubeletconfigs: [{ metadata: { name: "set-max-pods", creationTimestamp: "2026-12-16T10:11:30Z", managedFields: [{ manager: "kubectl-client-side-apply", time: "2026-12-16T10:11:30Z" }] }, spec: { kubeletConfig: { maxPods: 300 } } }],
+    cv: { status: { history: [{ state: "Completed" }] } },
+  });
+  it("shows each node's phase and names why a node waits, with the fix", () => {
+    const v = NR.buildView(data(), { now });
+    const pool = v.pools[0];
+    const by = (n) => pool.nodes.find((x) => x.name === n);
+    assert.equal(by("worker-1").phase, "done");
+    assert.equal(by("worker-2").phase, "waiting");
+    const w3 = by("worker-3");
+    assert.equal(w3.phase, "draining");
+    assert.ok(w3.stuck);
+    assert.equal(w3.pods.blocking, 3, "DaemonSet pods do not count");
+    const kinds = w3.reasons.map((r) => r.kind).sort();
+    assert.deepEqual(kinds, ["quota", "terminating", "vm"]);
+    const q = w3.reasons.find((r) => r.kind === "quota");
+    assert.deepEqual(q.fix.op, { op: "raise-quota", namespace: "shop", name: "shop-quota", resource: "pods", value: "22", restoreTo: "20" });
+    assert.equal(w3.reasons.find((r) => r.kind === "terminating").alt.mode, "admin");
+    assert.equal(w3.reasons.find((r) => r.kind === "vm").fix.op.op, "vm-stop");
+  });
+  it("says what started the rollout", () => {
+    const d = data();
+    const t = NR.triggerOf(NR.buildView(d, { now }).pools[0], d);
+    assert.equal(t.kind, "KubeletConfig"); assert.equal(t.name, "set-max-pods"); assert.match(t.detail, /maxPods 300/);
+  });
+  it("a degraded daemon and a node that does not come back are named too", () => {
+    const d = data();
+    d.nodes[1] = node("worker-3", { ann: { "machineconfiguration.openshift.io/state": "Degraded", "machineconfiguration.openshift.io/reason": "failed to render kubelet config: invalid maxPods" } });
+    const v = NR.buildView(d, { now });
+    const w3 = v.pools[0].nodes.find((x) => x.name === "worker-3");
+    assert.equal(w3.reasons[0].kind, "mcd");
+    assert.match(w3.reasons[0].detail, /invalid maxPods/);
+  });
+  it("opens a record when a pool starts rolling, holds, fixes through the runner, and restores when done", async () => {
+    process.env.KV_STATE_DIR = mkdtempSync(path.join(os.tmpdir(), "rollout-"));
+    const d = data();
+    const objs = {};
+    const put = (prefix, list, key = (o) => o.metadata.name) => list.forEach((o) => { objs[`${prefix}/${key(o)}`] = o; });
+    put("/apis/machineconfiguration.openshift.io/v1/machineconfigpools", d.mcps); put("/api/v1/nodes", d.nodes); put("/api/v1/pods", d.pods);
+    put("/apis/apps/v1/deployments", d.deployments); put("/apis/apps/v1/replicasets", d.replicasets); put("/api/v1/resourcequotas", d.quotas);
+    put("/apis/machineconfiguration.openshift.io/v1/machineconfigs", d.mcs); put("/apis/machineconfiguration.openshift.io/v1/kubeletconfigs", d.kubeletconfigs);
+    objs["/apis/config.openshift.io/v1/clusterversions/version"] = d.cv;
+    objs["/api/v1/namespaces/shop/resourcequotas/shop-quota"] = d.quotas[0];
+    const k = fakeCluster(objs);
+    const [r] = await NR.tick({ cluster: "cluster01", k, runOp: RUN.runOp, restoreOp: RUN.restoreOp, now });
+    assert.match(r.id, /^ROL-\d{4}-\d{4}$/);
+    assert.equal(r.status, "stuck");
+    assert.equal(r.trigger.kind, "KubeletConfig");
+    const qid = r.view.pools[0].nodes.find((n) => n.name === "worker-3").reasons.find((x) => x.kind === "quota").id;
+    const dry = await NR.fixReason(r.id, qid, { k, runOp: RUN.runOp, restoreOp: RUN.restoreOp, dryRun: true, by: "alice" });
+    assert.match(dry.output, /pods 20 → 22/);
+    const fixed = await NR.fixReason(r.id, qid, { k, runOp: RUN.runOp, restoreOp: RUN.restoreOp, dryRun: false, by: "alice" });
+    assert.equal(fixed.windowChanges[0].restore.value, "20");
+    const held = await NR.hold(r.id, { k, runOp: RUN.runOp, by: "alice", reason: "checking" });
+    assert.equal(held.status, "held");
+    assert.ok(k.db.get("/apis/machineconfiguration.openshift.io/v1/machineconfigpools/worker").spec.paused);
+    await NR.resume(r.id, { k, runOp: RUN.runOp, by: "alice" });
+    // the pool finishes: every node on the new config
+    for (const n of ["worker-1", "worker-2", "worker-3"]) objs[`/api/v1/nodes/${n}`] = node(n, { ann: { "machineconfiguration.openshift.io/currentConfig": "rendered-new", "machineconfiguration.openshift.io/desiredConfig": "rendered-new" } });
+    const k2 = fakeCluster({ ...objs, "/apis/machineconfiguration.openshift.io/v1/machineconfigpools/worker": { ...d.mcps[0], spec: { ...d.mcps[0].spec, paused: false }, status: { configuration: { name: "rendered-new" }, machineCount: 3, updatedMachineCount: 3, conditions: [] } }, "/api/v1/pods/cart-7c9-p4": d.pods[0] });
+    for (const key of Object.keys(objs)) if (key.startsWith("/api/v1/pods/") && !key.endsWith("cart-7c9-p4")) k2.db.delete(key);
+    const [done] = await NR.tick({ cluster: "cluster01", k: k2, runOp: RUN.runOp, restoreOp: RUN.restoreOp, now: now + 30 * 60000 });
+    assert.equal(done.status, "done");
+    assert.ok(done.windowChanges[0].restoredAt, "quota restored when the pool is done");
+    assert.equal(k2.db.get("/api/v1/namespaces/shop/resourcequotas/shop-quota").spec.hard.pods, "20");
+  });
+  it("raises one linked incident detection for a stuck rollout", () => {
+    const v = NR.buildView(data(), { now });
+    const det = NR.incidentDetection({ id: "ROL-2026-0007", pool: "worker", trigger: { kind: "KubeletConfig", name: "set-max-pods" }, view: v });
+    assert.equal(det.signature, "rolloutStuck:node:worker-3");
+    assert.equal(det.source, "node-rollout");
+    assert.equal(det.rolloutId, "ROL-2026-0007");
+  });
+});
+
+describe("pre-check: quota headroom and etcd backup", () => {
+  it("a full quota in an app namespace is a blocker with a window raise; no backup is a warning to confirm", () => {
+    const items = BL.buildItems({ operators: {}, apps: {}, vm: {} }, { data: { deployments: [{ metadata: { namespace: "shop", name: "cart" } }], quotas: [{ metadata: { namespace: "shop", name: "shop-quota" }, status: { hard: { pods: "20" }, used: { pods: "20" } } }, { metadata: { namespace: "openshift-x", name: "q" }, status: { hard: { pods: "5" }, used: { pods: "5" } } }] } });
+    const q = items.find((i) => i.id === "quota:headroom");
+    assert.equal(q.severity, "blocker");
+    assert.deepEqual(q.fix.ops, [{ op: "raise-quota", namespace: "shop", name: "shop-quota", resource: "pods", value: "22", restoreTo: "20" }]);
+    assert.equal(items.find((i) => i.id === "etcd:backup").fix.mode, "confirm-backup");
+  });
+  it("a recent etcd backup CronJob or OADP backup counts", () => {
+    const now = Date.parse("2026-12-19T22:00:00Z");
+    assert.equal(BL.detectEtcdBackup({ cronjobs: [{ metadata: { namespace: "openshift-etcd", name: "etcd-backup" }, status: { lastSuccessfulTime: "2026-12-19T02:00:00Z" } }] }, { now }).kind, "cronjob");
+    assert.equal(BL.detectEtcdBackup({ veleroBackups: [{ metadata: { name: "nightly" }, status: { phase: "Completed", completionTimestamp: "2026-12-19T03:00:00Z" } }] }, { now }).kind, "oadp");
+    assert.equal(BL.detectEtcdBackup({ cronjobs: [{ metadata: { name: "etcd-backup" }, status: { lastSuccessfulTime: "2026-12-10T02:00:00Z" } }] }, { now }), null);
+  });
+});
+
+describe("upgrade: paused pools, canary, go / no-go, hold", () => {
+  beforeEach(() => STORE._resetStore());
+  it("pauses workers, forms a canary, waits for a person after a healthy canary, then unpauses", async () => {
+    const lbl = { "node-role.kubernetes.io/worker": "" };
+    const ready = [{ type: "Ready", status: "True", lastTransitionTime: "2026-12-16T09:00:00Z" }];
+    const objs = {
+      "/apis/config.openshift.io/v1/clusterversions/version": { spec: { channel: "stable-4.19" }, status: { desired: { version: "4.19.21" }, availableUpdates: [{ version: "4.19.30" }], history: [{ version: "4.19.21", state: "Completed" }] } },
+      "/apis/machineconfiguration.openshift.io/v1/machineconfigpools/worker": { metadata: { name: "worker" }, spec: { nodeSelector: { matchLabels: lbl } }, status: { machineCount: 3, updatedMachineCount: 3 } },
+      "/apis/machineconfiguration.openshift.io/v1/machineconfigpools/master": { metadata: { name: "master" }, spec: {}, status: { machineCount: 3, updatedMachineCount: 3 } },
+      ...Object.fromEntries(["worker-1", "worker-2", "worker-3"].map((n) => [`/api/v1/nodes/${n}`, { metadata: { name: n, labels: lbl }, status: { conditions: ready } }])),
+    };
+    const k = fakeCluster(objs);
+    const r = await STORE.saveAssessment({ cluster: "cluster01", fromVersion: "4.19.21", targetVersion: "4.19.30", items: [], apps: { outages: [] }, change: { number: "CHG1", status: "approved" }, backup: { path: "/b", by: "a" } });
+    const s = await RUN.startUpgrade(r.id, { k, by: "alice" });
+    assert.deepEqual(s.execution.paused, ["worker"]);
+    assert.ok(k.db.get("/apis/machineconfiguration.openshift.io/v1/machineconfigpools/worker").spec.paused);
+    assert.ok(s.execution.canary?.node);
+    assert.ok(k.db.has("/apis/machineconfiguration.openshift.io/v1/machineconfigpools/worker-canary"));
+    assert.equal(s.execution.phase, "control-plane");
+    const held = await RUN.holdUpgrade(r.id, { k, by: "alice", reason: "latency" });
+    assert.equal(held.execution.held.by, "alice");
+    const resumed = await RUN.resumeUpgrade(r.id, { k, by: "alice" });
+    assert.equal(resumed.execution.held, null);
+    await STORE.updateAssessment(r.id, { execution: { ...resumed.execution, phase: "go-no-go" } });
+    const go = await RUN.goAfterCanary(r.id, { k, by: "bob" });
+    assert.equal(go.execution.phase, "workers");
+    assert.equal(k.db.get("/apis/machineconfiguration.openshift.io/v1/machineconfigpools/worker").spec.paused, false);
   });
 });

@@ -17067,6 +17067,22 @@ export async function handleChatAPI(req, res) {
       }
     }
 
+    // ---- Node rollouts: "node rollout status", "why is worker-3 stuck", "mcp status" ----
+    if (/\b(node\s+rollouts?|rollout\s+status|machine\s*config\s*pools?|mcp\s+(status|progress)|why\s+is\s+[\w.-]+\s+(stuck|not\s+reboot))/i.test(userMessage)) {
+      try {
+        const NR = await import("./node-rollout.js");
+        const ckr = String(_remoteClusterContext?.clusterName || _chatCluster || "local").toLowerCase();
+        const list = await NR.listRollouts({ cluster: ckr === String(SELF_CLUSTER_NAME || "").toLowerCase() ? "local" : ckr });
+        const pick = list.find((r) => r.status !== "done") || list[0];
+        const reply = pick
+          ? `${pick.status === "stuck" ? `Node rollout **${pick.id}** is stuck: ${pick.stuckNode} waiting ${pick.stuckMin} min.` : `Latest node rollout: **${pick.id}** (${pick.status}).`}\n\n@@NODE_ROLLOUT|${JSON.stringify({ id: pick.id })}@@`
+          : "No node pool is rolling on this cluster right now, and none has been recorded yet. A rollout record opens by itself when a pool starts updating (upgrade, KubeletConfig, MachineConfig, CA or pull-secret change).";
+        if (conversationId) histAddMessage(conversationId, { role: "assistant", content: reply, provider: "built-in" }).catch(() => {});
+        if (wantsStream) { sseStart(res); sseSend(res, { delta: reply }); sseSend(res, { done: true, provider: "built-in", conversationId }); sseEnd(res); return; }
+        return json(res, 200, { reply, provider: "built-in", contextKeys: ["rollout"], cached: false, conversationId });
+      } catch (e) { console.warn("[chat-api] rollout lookup failed:", e.message); }
+    }
+
     // ---- Automated upgrade flow: "automate upgrade", "automated upgrade", "upgrade automation" ----
     const AUTO_UPGRADE_PAT = /\b(?:automat(?:e|ed|ic)\s+(?:(?:cluster\s+)?upgrade|the\s+upgrade)|upgrade\s+automat(?:ion|e|ed)|full\s+upgrade\s+(?:flow|process|workflow)|start\s+upgrade\s+(?:flow|automation|process|workflow)|begin\s+(?:automated|full)\s+upgrade|orchestrat(?:e|ed)\s+(?:the\s+)?upgrade)\b/i;
     // One upgrade flow: "automate upgrade" / "upgrade to X" now open the same upgrade record
