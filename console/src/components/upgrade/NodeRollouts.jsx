@@ -37,12 +37,17 @@ function bars(n) {
 /** Node-by-node timeline for one pool. */
 export function NodeTimeline({ pool, canary }) {
   if (!pool) return null;
+  // Records saved before the node timeline existed have pool counts only.
+  if (!Array.isArray(pool.nodes)) {
+    return <div className="upa-muted">{pool.name} pool · {pool.updated ?? 0} / {pool.machines ?? 0} nodes updated{pool.paused ? " · paused" : ""}{pool.degraded ? " · degraded" : ""} — node detail appears at the next refresh</div>;
+  }
   return (
     <div>
       <div className="upa-k">{pool.name} pool · {pool.updated} / {pool.machines}{pool.paused ? " · paused" : ""}{pool.degraded ? ` · degraded: ${pool.degraded}` : ""} · usual ~{pool.usualMin} min per node</div>
       <div className="rol-tl">
         <div className="h">Node</div>{STEPS.map(([k, l]) => <div key={k} className="h">{l}</div>)}<div className="h">Time</div>
-        {pool.nodes.map((n) => {
+        {pool.nodes.map((n0) => {
+          const n = { ...n0, times: n0.times || {}, pods: n0.pods || { ready: 0, total: 0, blocking: 0 } };
           const b = bars(n);
           const waiting = n.phase === "waiting";
           return [
@@ -129,7 +134,7 @@ export function RolloutCard({ data, cluster }) {
   if (err && !r) return <div className="upa-card"><div className="upa-muted" style={{ padding: 14 }}>Could not load {data?.id}: {err}</div></div>;
   if (!r) return <div className="upa-card"><div className="upa-muted" style={{ padding: 14 }}>Loading {data?.id}…</div></div>;
   const pool = r.view?.pools?.[0];
-  const stuck = pool?.nodes?.find((n) => n.stuck);
+  const stuck = Array.isArray(pool?.nodes) ? pool.nodes.find((n) => n.stuck) : null;
   const [tone, label] = STATUS[r.status] || ["", r.status];
   return (
     <div className="upa-card">
@@ -158,7 +163,7 @@ export function RolloutPanel({ id, cluster, onClose }) {
   const [tab, setTab] = useState("nodes");
   useEffect(() => setTab("nodes"), [id]);
   const pool = r?.view?.pools?.[0];
-  const reasons = (pool?.nodes || []).flatMap((n) => (n.reasons || []).map((x) => ({ ...x, node: n.name })));
+  const reasons = (Array.isArray(pool?.nodes) ? pool.nodes : []).flatMap((n) => (n.reasons || []).map((x) => ({ ...x, node: n.name })));
   const [tone, label] = r ? STATUS[r.status] || ["", r.status] : ["", ""];
   return (
     <aside className="upa-panel" aria-label="Node rollout">

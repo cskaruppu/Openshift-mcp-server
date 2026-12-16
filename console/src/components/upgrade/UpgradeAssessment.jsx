@@ -1,4 +1,16 @@
-import { useEffect, useState, useCallback } from "react";
+import { Component, useEffect, useState, useCallback } from "react";
+
+/** One tab failing must not take the whole console down: show the error inside the panel. */
+class PanelBoundary extends Component {
+  constructor(p) { super(p); this.state = { err: null }; }
+  static getDerivedStateFromError(err) { return { err }; }
+  componentDidCatch(err, info) { console.error("[upgrade panel]", err, info?.componentStack); }
+  componentDidUpdate(prev) { if (prev.resetKey !== this.props.resetKey && this.state.err) this.setState({ err: null }); }
+  render() {
+    if (!this.state.err) return this.props.children;
+    return <div className="upa-blk bad"><b>This tab could not be shown</b><div className="upa-muted">{String(this.state.err.message || this.state.err)}</div><div className="upa-blk-a"><button className="upa-btn" onClick={() => this.setState({ err: null })}>Try again</button></div></div>;
+  }
+}
 import { clusterUrl } from "../../api/client";
 import { showToast } from "../../store/toastStore";
 import { NodeTimeline, ReasonRow } from "./NodeRollouts";
@@ -310,7 +322,7 @@ export function AssessmentPanel({ id, cluster, onClose }) {
         <div className="m">{id}{rec ? ` · ${rec.cluster} ${rec.fromVersion} → ${rec.targetVersion} · ${when(rec.at)}` : ""}</div>
       </div>
       <div className="upa-tabs">{[["summary", "Overview"], ["blockers", `Blockers${rec?.counts ? ` ${rec.counts.blocker + rec.counts.drain}` : ""}`], ["certs", "Certificates"], ["vms", "VMs"], ["apps", "Apps"], ["operators", "Operators"], ["change", "Change"], ["progress", "Progress"]].map(([k, l]) => <button key={k} className={tab === k ? "on" : ""} onClick={() => setTab(k)}>{l}</button>)}</div>
-      <div className="upa-pb">
+      <div className="upa-pb"><PanelBoundary resetKey={`${id}:${tab}`}>
         {!rec && <div className="upa-muted">{err ? `Could not load: ${err}` : "Loading…"}</div>}
         {rec && tab === "summary" && (<>
           <StageTable rec={rec} />
@@ -372,7 +384,7 @@ export function AssessmentPanel({ id, cluster, onClose }) {
           </div>) : (
           <div className="upa-box"><div className="upa-k">No change raised yet</div><p className="upa-muted">Raise a ServiceNow change with this impact written in, and the report and VM / application lists attached.{rec.verdict === "blocked" ? " The pre-check did not pass: you can still raise it by accepting the risk." : ""}</p>
             {rec.verdict === "blocked" && rec.status !== "superseded" && (accepting ? <RiskAccept rec={rec} act={act} onCancel={() => setAccepting(false)} /> : <button className="upa-btn warn" onClick={() => setAccepting(true)}>Raise change anyway…</button>)}</div>))}
-      </div>
+</PanelBoundary>      </div>
       {rec && (
         <div className="upa-pf">
           {!rec.change && rec.status !== "superseded" && rec.verdict !== "blocked" && <button className="upa-btn p" disabled={act.busy === "change"} onClick={() => act.raise()}>{act.busy === "change" ? "Raising…" : "Raise change with impact"}</button>}
@@ -618,7 +630,7 @@ function ProgressTab({ rec, cluster, setRec }) {
     if (!dryRun) { setRec({ ...d, starred: rec.starred }); changed(); }
     return d;
   };
-  const stuckNodes = (p.pools || []).flatMap((x) => (x.nodes || []).filter((n) => n.stuck).map((n) => ({ ...n, pool: x.name })));
+  const stuckNodes = (Array.isArray(p.pools) ? p.pools : []).flatMap((x) => (Array.isArray(x.nodes) ? x.nodes : []).filter((n) => n.stuck).map((n) => ({ ...n, pool: x.name })));
   return (<>
     <RunSummary rec={rec} />
     {!ex.completedAt && <div className="upa-steps" style={{ borderRadius: 10, marginBottom: 8 }}>{PHASES.map(([k, l], i) => <div key={k} className={`upa-step${i < cur || ex.phase === "complete" ? " done" : i === cur ? " cur" : ""}`}><i>{i < cur || ex.phase === "complete" ? "✓" : i + 1}</i>{l}</div>)}</div>}
@@ -628,17 +640,17 @@ function ProgressTab({ rec, cluster, setRec }) {
     )}
     {ex.phase === "go-no-go" && ex.canaryResult && (
       <div className="upa-box"><div className="upa-k">Canary {ex.canaryResult.node} · go / no-go</div>
-        <table className="upa-table"><tbody>{ex.canaryResult.rows.map((r) => <tr key={r.check}><td>{r.check}</td><td>{/^\d{4}-\d\d-\d\dT/.test(r.detail || "") ? when(r.detail) : r.detail}</td><td><span className={`upa-st ${r.ok ? "ok" : "bad"}`}>{r.ok ? "✓" : "✕"}</span></td></tr>)}</tbody></table>
+        <table className="upa-table"><tbody>{(ex.canaryResult.rows || []).map((r) => <tr key={r.check}><td>{r.check}</td><td>{/^\d{4}-\d\d-\d\dT/.test(r.detail || "") ? when(r.detail) : r.detail}</td><td><span className={`upa-st ${r.ok ? "ok" : "bad"}`}>{r.ok ? "✓" : "✕"}</span></td></tr>)}</tbody></table>
         <div className="upa-blk-a"><button className="upa-btn p" disabled={!!busy || !!ex.held && !ex.canaryResult.ok} onClick={() => post("go", {}, "Continuing with the worker pools").catch(() => {})}>Go — continue the worker pools</button>{!ex.held && <button className="upa-btn" disabled={!!busy} onClick={() => post("hold", { reason: "Canary review" }, "Held").catch(() => {})}>Hold</button>}</div>
       </div>
     )}
     <div className="upa-box"><div className="upa-k">Progress {p.at ? `· ${when(p.at)}` : ""}</div>
       <div className="upa-bar"><i className="ok" style={{ width: `${p.percent || 0}%` }} /></div>
       <div className="upa-muted" style={{ marginTop: 5 }}>{p.message}{p.operators ? ` · operators ${p.operators.updated}/${p.operators.total} on ${rec.targetVersion}` : ""}</div>
-      {ex.steps?.length > 0 && <details style={{ marginTop: 6 }}><summary className="upa-muted">Start steps ({ex.steps.length})</summary><ul className="upa-ol">{ex.steps.map((s, i) => <li key={i}>{s}</li>)}</ul></details>}
+      {Array.isArray(ex.steps) && ex.steps.length > 0 && <details style={{ marginTop: 6 }}><summary className="upa-muted">Start steps ({ex.steps.length})</summary><ul className="upa-ol">{ex.steps.map((s, i) => <li key={i}>{s}</li>)}</ul></details>}
       {p.operators?.degraded?.length > 0 && <div className="upa-muted">Degraded operators: {p.operators.degraded.join(", ")}</div>}
     </div>
-    {(p.pools || []).filter((x) => x.machines > 0).sort((a, b) => (a.name === "master" ? 1 : 0) - (b.name === "master" ? 1 : 0)).map((pool) => <div key={pool.name} className="upa-box"><NodeTimeline pool={pool} canary={ex.canary?.node} /></div>)}
+    {(Array.isArray(p.pools) ? p.pools : []).filter((x) => x.machines > 0).sort((a, b) => (a.name === "master" ? 1 : 0) - (b.name === "master" ? 1 : 0)).map((pool) => <div key={pool.name} className="upa-box"><NodeTimeline pool={pool} canary={ex.canary?.node} /></div>)}
     {stuckNodes.map((n) => (
       <div key={n.name} className="upa-box"><div className="upa-k">Why {n.name} waits · {n.since} min</div>{(n.reasons || []).map((r) => <ReasonRow key={r.id} r={r} run={runFix} disabled={!!ex.completedAt} />)}</div>
     ))}

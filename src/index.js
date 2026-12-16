@@ -4472,7 +4472,7 @@ async function startSSE() {
         // filtered by cluster, so a spoke (on any version) never sees another cluster's list.
         // Running, re-running and raising the change still go to the cluster itself.
         // The change request is raised here too: ServiceNow is configured on the hub, not on each cluster.
-        (p.startsWith("/api/upgrade/assessments") && (req.method === "GET" || req.method === "DELETE" || /\/(star|lock|change)$/.test(p))) ||
+        (p.startsWith("/api/upgrade/assessments") && ((req.method === "GET" && !/\/progress$/.test(p)) || req.method === "DELETE" || /\/(star|lock|change)$/.test(p))) ||
         // App templates: catalog, sources and onboarding runs are hub records; the
         // deploy itself still goes to the cluster through /api/automation/deploy.
         p.startsWith("/api/app-templates") ||
