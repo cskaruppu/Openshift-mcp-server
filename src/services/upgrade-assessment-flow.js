@@ -8,6 +8,24 @@
 
 import { collectImpactData, buildAssessment, diffAssessments, impactText, vmCsv, appCsv, reportHtml } from "./upgrade-impact.js";
 import * as STORE from "./upgrade-assessment-store.js";
+import { buildItems, carryDecisions, verdictFrom } from "./upgrade-blockers.js";
+import { collectCertData, buildCertInventory } from "./cert-inventory.js";
+
+/** The unified list drives the verdict; the text fields the change and report read follow it. */
+function applyItems(rec, its) {
+  const v = verdictFrom(its, rec);
+  const open = its.filter((i) => ["blocker", "drain"].includes(i.severity) && i.status === "open");
+  return {
+    ...rec, items: its, ...v,
+    blockers: its.filter((i) => i.severity === "blocker" && i.status === "open").map((i) => i.title),
+    drainBlockers: its.filter((i) => i.severity === "drain" && i.status === "open").map((i) => i.title),
+    doFirst: [
+      ...open.map((i) => `${i.title}: ${i.recommendation || i.fix?.label || ""}`.trim()),
+      ...its.filter((i) => i.status === "scheduled" || (i.status === "fixed" && i.fix?.mode === "window")).map((i) => `${i.fix.label} (${i.fix.restore || "temporary"})`),
+      ...its.filter((i) => i.severity === "impact" && i.status === "open").map((i) => `Decide: ${i.title} — ${i.recommendation}`),
+    ].slice(0, 30),
+  };
+}
 
 /** Chat token for an assessment card. The card loads the live record by ID, so its status stays current. */
 export const assessmentToken = (rec) => `@@UPGRADE_ASSESSMENT|${JSON.stringify({ id: rec.id, cluster: rec.cluster, targetVersion: rec.targetVersion }).replace(/@@/g, "@ @")}@@`;
@@ -20,7 +38,11 @@ export async function runAssessment({ cluster = "local", targetVersion, fromVers
     const cv = await get("/apis/config.openshift.io/v1/clusterversions/version").catch(() => null);
     fromVersion = cv?.status?.desired?.version || cv?.status?.history?.[0]?.version || "";
   }
-  const [pf, data] = await Promise.all([preflight(targetVersion, fromVersion || undefined).catch((e) => ({ error: e.message, summary: { total: 0, pass: 0, warning: 0, fail: 0 }, checks: [], allOLMOperators: [] })), collectImpactData(get)]);
+  const [pf, data, certData] = await Promise.all([
+    preflight(targetVersion, fromVersion || undefined).catch((e) => ({ error: e.message, summary: { total: 0, pass: 0, warning: 0, fail: 0 }, checks: [], allOLMOperators: [] })),
+    collectImpactData(get),
+    collectCertData(get).catch(() => null),
+  ]);
   // First pass without callers, then ask the graph only about the apps that matter (keeps it fast).
   let rec = buildAssessment({ cluster, fromVersion, targetVersion, preflight: pf, data, now: now() });
   if (callersFor && rec.apps.affected.length) {
@@ -31,9 +53,19 @@ export async function runAssessment({ cluster = "local", targetVersion, fromVers
     rec = buildAssessment({ cluster, fromVersion, targetVersion, preflight: pf, data, callers, now: now() });
   }
   if (pf.error) rec.platform.error = pf.error;
+  rec.platform.checks = (pf.checks || []).map((c) => ({ category: c.category, status: c.status, details: c.details || "" }));
   const prev = (await store.listAssessments({ cluster, limit: 50 })).find((a) => a.targetVersion === targetVersion && a.status === "current");
   const approvedBase = prev ? await store.getAssessment(prev.id) : null;
-  if (approvedBase) rec.changes = diffAssessments(approvedBase, rec);
+  const certs = certData ? buildCertInventory(certData, { now: now(), windowAt: approvedBase?.change?.plannedStart || null }) : null;
+  let its = buildItems(rec, { data, preflight: pf, certs });
+  if (approvedBase?.items) its = carryDecisions(its, approvedBase.items);
+  rec = applyItems(rec, its);
+  if (certs) rec.certs = { checked: certs.checked, platform: certs.platform, blockers: certs.blockers.length, warnings: certs.warnings.length, list: certs.certs.slice(0, 80) };
+  if (approvedBase) {
+    rec.changes = diffAssessments(approvedBase, rec);
+    // Window changes and their state carry over to the re-check.
+    if (approvedBase.windowChanges?.length) rec.windowChanges = approvedBase.windowChanges;
+  }
   return store.saveAssessment({ ...rec, conversationId: conversationId || approvedBase?.conversationId || null, auto, by });
 }
 
@@ -63,12 +95,14 @@ export async function raiseChange(id, { snow = null, who = "operator", startDate
   if (rec.change?.number && rec.change.status !== "rejected") return rec;
   const at = new Date(now()).toISOString();
   let riskAccepted = null;
+  const openBlockers = (rec.items || []).filter((i) => ["blocker", "drain"].includes(i.severity) && i.status === "open").map((i) => i.title);
   if (rec.verdict === "blocked") {
     const reason = String(acceptRisk?.reason || "").trim();
     if (!acceptRisk || acceptRisk.acknowledged !== true || reason.length < RISK_REASON_MIN) {
-      throw Object.assign(new Error(`The pre-check found ${rec.blockers.length} blocker${rec.blockers.length === 1 ? "" : "s"}. To raise the change anyway, accept the risk and give a reason (at least ${RISK_REASON_MIN} characters).`), { status: 409, code: "risk_acceptance_required", blockers: rec.blockers });
+      const list = openBlockers.length ? openBlockers : rec.blockers || [];
+      throw Object.assign(new Error(`The pre-check found ${list.length} blocker${list.length === 1 ? "" : "s"}. To raise the change anyway, accept the risk and give a reason (at least ${RISK_REASON_MIN} characters).`), { status: 409, code: "risk_acceptance_required", blockers: list });
     }
-    riskAccepted = { by: who, at, reason: reason.slice(0, 1000), blockers: rec.blockers.slice(0, 20) };
+    riskAccepted = { by: who, at, reason: reason.slice(0, 1000), blockers: (openBlockers.length ? openBlockers : rec.blockers || []).slice(0, 20) };
   }
   const text = impactText(rec) + (riskAccepted ? [
     "", "RISK ACCEPTED — the pre-check did not pass",
@@ -161,6 +195,7 @@ export function dueReruns(list, { now = Date.now(), beforeHours = 24, updates = 
   const due = [];
   for (const a of list) {
     if (a.status !== "current") continue;
+    if (a.execution?.startedAt) continue; // the upgrade is running or done: no re-check
     const ch = a.change;
     if (ch && ["approved", "pending"].includes(ch.status) && ch.plannedStart && a.auto !== "before-window") {
       const start = Date.parse(String(ch.plannedStart).replace(" ", "T") + (/[zZ+]/.test(ch.plannedStart) ? "" : "Z"));

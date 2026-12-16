@@ -36,7 +36,7 @@ const cond = (o, type) => (o?.status?.conditions || []).find((c) => c.type === t
 export async function collectImpactData(get) {
   const safe = (p) => get(p).then(items).catch(() => []);
   const one = (p) => get(p).catch(() => null);
-  const [vmis, migrations, hcos, pvcs, pvs, nodes, pods, deployments, statefulsets, pdbs] = await Promise.all([
+  const [vmis, migrations, hcos, pvcs, pvs, nodes, pods, deployments, statefulsets, pdbs, csrs, mcps, clusterOperators, installPlans, vms] = await Promise.all([
     safe("/apis/kubevirt.io/v1/virtualmachineinstances"),
     safe("/apis/kubevirt.io/v1/virtualmachineinstancemigrations"),
     safe("/apis/hco.kubevirt.io/v1beta1/hyperconvergeds"),
@@ -47,9 +47,14 @@ export async function collectImpactData(get) {
     safe("/apis/apps/v1/deployments"),
     safe("/apis/apps/v1/statefulsets"),
     safe("/apis/policy/v1/poddisruptionbudgets"),
+    safe("/apis/certificates.k8s.io/v1/certificatesigningrequests"),
+    safe("/apis/machineconfiguration.openshift.io/v1/machineconfigpools"),
+    safe("/apis/config.openshift.io/v1/clusteroperators"),
+    safe("/apis/operators.coreos.com/v1alpha1/installplans"),
+    safe("/apis/kubevirt.io/v1/virtualmachines"),
   ]);
   const kubevirtApi = vmis.length > 0 || hcos.length > 0 || !!(await one("/apis/kubevirt.io/v1"));
-  return { vmis, migrations, hco: hcos[0] || null, kubevirtApi, pvcs, pvs, nodes, pods, deployments, statefulsets, pdbs };
+  return { vmis, migrations, hco: hcos[0] || null, kubevirtApi, pvcs, pvs, nodes, pods, deployments, statefulsets, pdbs, csrs, mcps, clusterOperators, installPlans, vms };
 }
 
 /* ───────────────────────────── nodes ───────────────────────────── */

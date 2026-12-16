@@ -17069,7 +17069,10 @@ export async function handleChatAPI(req, res) {
 
     // ---- Automated upgrade flow: "automate upgrade", "automated upgrade", "upgrade automation" ----
     const AUTO_UPGRADE_PAT = /\b(?:automat(?:e|ed|ic)\s+(?:(?:cluster\s+)?upgrade|the\s+upgrade)|upgrade\s+automat(?:ion|e|ed)|full\s+upgrade\s+(?:flow|process|workflow)|start\s+upgrade\s+(?:flow|automation|process|workflow)|begin\s+(?:automated|full)\s+upgrade|orchestrat(?:e|ed)\s+(?:the\s+)?upgrade)\b/i;
-    if (AUTO_UPGRADE_PAT.test(userMessage)) {
+    // One upgrade flow: "automate upgrade" / "upgrade to X" now open the same upgrade record
+    // as the pre-check (below). The earlier session flow stays only behind UPGRADE_LEGACY_FLOW=true.
+    const UPGRADE_CONTINUE = AUTO_UPGRADE_PAT.test(userMessage) || /^\s*(?:please\s+)?(?:start\s+|run\s+)?upgrade\b.*\bto\s+\d+\.\d+\.\d+/i.test(userMessage);
+    if (process.env.UPGRADE_LEGACY_FLOW === "true" && AUTO_UPGRADE_PAT.test(userMessage)) {
       try {
         const { createSession, getActiveSession, stepValidateVersion, stepPreAssessment, stepComponentAnalysis, stepBuildRemediationPlan, formatSessionSummary, buildUpgradeProgressToken } = await import("./upgrade-orchestrator.js");
 
@@ -17274,7 +17277,7 @@ export async function handleChatAPI(req, res) {
 
     // ---- Upgrade preflight: "precheck upgrade", "cluster upgrade precheck", etc. ----
     const UPGRADE_PREFLIGHT_PAT = /\b(?:pre-?(?:check|flight|upgrade)|upgrade.*(?:pre-?check|assessment|readiness|compatible|compatibility)|check.*(?:before|prior).*upgrade|upgrade\s+cluster.*(?:from|to)\s+\d+\.\d+|cluster\s+(?:upgrade\s+)?pre-?check)\b/i;
-    if (UPGRADE_PREFLIGHT_PAT.test(userMessage)) {
+    if (UPGRADE_PREFLIGHT_PAT.test(userMessage) || UPGRADE_CONTINUE) {
       // Remote cluster guards: preflight is OpenShift-only and needs a live bridge.
       if (_remoteClusterContext) {
         if (!_remoteBridgeActive) {
@@ -17367,6 +17370,22 @@ export async function handleChatAPI(req, res) {
             console.warn("[chat-api] preflight validation fetch failed, proceeding:", valErr.message);
           }
 
+          // "upgrade to X" continues the current record for X when it is recent, instead of a new check.
+          if (UPGRADE_CONTINUE) {
+            try {
+              const STORE = await import("./upgrade-assessment-store.js");
+              const FLOW = await import("./upgrade-assessment-flow.js");
+              const ckc = String(_remoteClusterContext?.clusterName || _chatCluster || "local").toLowerCase();
+              const cur = (await STORE.listAssessments({ cluster: ckc === String(SELF_CLUSTER_NAME || "").toLowerCase() ? "local" : ckc, limit: 30 }))
+                .find((a) => a.targetVersion === targetVer && a.status === "current" && (a.execution?.startedAt || Date.now() - Date.parse(a.createdAt || a.at || 0) < (Number(process.env.UPGRADE_REUSE_HOURS) || 6) * 3600_000));
+              if (cur) {
+                const reply = `Continuing upgrade **${cur.id}** (${cur.fromVersion} → ${cur.targetVersion}). Fix what is open, raise the change, then start the upgrade from the card.\n\n${FLOW.assessmentToken(cur)}`;
+                if (conversationId) histAddMessage(conversationId, { role: "assistant", content: reply, provider: "built-in" }).catch(() => {});
+                if (wantsStream) { sseStart(res); sseSend(res, { delta: reply }); sseSend(res, { done: true, provider: "built-in", conversationId }); sseEnd(res); return; }
+                return json(res, 200, { reply, provider: "built-in", contextKeys: ["upgrade", "continue"], cached: false, conversationId });
+              }
+            } catch { /* run a fresh check */ }
+          }
           const preflightReport = await runPreflightWithTimeout(targetVer, currentVer || undefined);
           cachePreflightReport(conversationId, preflightReport);
           const reportToken = `@@PREFLIGHT_REPORT|${JSON.stringify(lightPreflightReport(preflightReport)).replace(/@@/g, "@ @")}@@`;
@@ -17387,7 +17406,8 @@ export async function handleChatAPI(req, res) {
           } catch (e) {
             console.warn("[chat-api] upgrade impact assessment failed:", e.message);
           }
-          const reply = `${assessmentToken}${reportToken}`;
+          // One card: the upgrade record carries the 22 checks too; the separate report card only when the record could not be built.
+          const reply = assessmentToken || reportToken;
           const provider = "built-in";
           if (conversationId) {
             histAddMessage(conversationId, { role: "assistant", content: reply, provider }).catch(() => {});

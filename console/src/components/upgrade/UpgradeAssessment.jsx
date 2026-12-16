@@ -23,7 +23,7 @@ const IconLock = ({ open }) => <svg width="12" height="12" viewBox="0 0 24 24" f
 const IconX = () => <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>;
 const lockText = (l) => (l ? (l.by === "system" ? l.reason || "Locked: change raised" : `Locked by ${l.by}${l.reason ? `: ${l.reason}` : ""}`) : "");
 
-export const openAssessment = (id) => window.dispatchEvent(new CustomEvent("upa:open", { detail: { id } }));
+export const openAssessment = (id, tab = null) => { window.__upaWant = { id, tab }; window.dispatchEvent(new CustomEvent("upa:open", { detail: { id, tab } })); };
 const changed = () => window.dispatchEvent(new CustomEvent("upa:changed"));
 
 async function call(path, cluster, method = "GET", body) {
@@ -95,11 +95,80 @@ function ChangePill({ change }) {
   return <><span className={`upa-pill ${change.status === "approved" || change.status === "closed" ? "ok" : change.status === "rejected" ? "bad" : "info"}`}>{change.number} · {CHANGE[change.status] || change.state}</span>{change.riskAccepted && <span className="upa-pill bad" title={`Accepted by ${change.riskAccepted.by}: ${change.riskAccepted.reason}`}>Risk accepted</span>}</>;
 }
 
+const STAGES = [["readiness", "Readiness"], ["fix", "Fix blockers"], ["change", "Change"], ["window", "Window"], ["upgrade", "Upgrade"], ["monitor", "Monitor"], ["validate", "Validate"]];
+const SEV = { blocker: { mark: "✕", tone: "bad" }, drain: { mark: "!", tone: "bad" }, impact: { mark: "!", tone: "warn" }, warning: { mark: "i", tone: "info" } };
+export const openCert = (id, certId) => { window.__upaWant = { id, tab: "certs", certId }; window.dispatchEvent(new CustomEvent("upa:open", { detail: { id, tab: "certs", certId } })); };
+
+/** Seven stages, one record. */
+function Stages({ rec }) {
+  const cur = rec.stage === "done" ? STAGES.length : Math.max(0, STAGES.findIndex(([k]) => k === (rec.stage || "fix")));
+  return (
+    <div className="upa-steps">
+      {STAGES.map(([k, l], i) => <div key={k} className={`upa-step${i < cur || rec.stage === "done" ? " done" : i === cur ? " cur" : ""}`}><i>{i < cur || rec.stage === "done" ? "✓" : i + 1}</i>{l}</div>)}
+    </div>
+  );
+}
+
+/** Fix / accept / procure for one blocker. */
+function useItemActions(rec, cluster, setRec) {
+  const [busy, setBusy] = useState(null);
+  const [preview, setPreview] = useState({}); // itemId → dry-run output
+  const dry = async (it) => {
+    setBusy(it.id);
+    try { const d = await call(`/api/upgrade/assessments/${rec.id}/items/${encodeURIComponent(it.id)}/fix`, cluster, "POST", { dryRun: true }); setPreview((p) => ({ ...p, [it.id]: { ok: true, text: d.output } })); }
+    catch (e) { setPreview((p) => ({ ...p, [it.id]: { ok: false, text: e.message } })); } finally { setBusy(null); }
+  };
+  const apply = async (it) => {
+    setBusy(it.id);
+    try { const d = await call(`/api/upgrade/assessments/${rec.id}/items/${encodeURIComponent(it.id)}/fix`, cluster, "POST", { dryRun: false }); setRec({ ...d, starred: rec.starred }); setPreview((p) => ({ ...p, [it.id]: null })); changed(); showToast(`${it.fix.label}: done`, "ok"); }
+    catch (e) { showToast(e.message, "error"); } finally { setBusy(null); }
+  };
+  const accept = async (it) => {
+    const hard = ["blocker", "drain"].includes(it.severity);
+    const reason = window.prompt(hard ? `Accept "${it.title}" without fixing it? Administrators only. Reason (at least 15 characters):` : `Accept: ${it.title}. Note for the change (optional):`, hard ? "" : "Planned in the window");
+    if (reason === null) return;
+    setBusy(it.id);
+    try { const d = await call(`/api/upgrade/assessments/${rec.id}/items/${encodeURIComponent(it.id)}/accept`, cluster, "POST", { reason }); setRec({ ...d, starred: rec.starred }); changed(); showToast("Recorded", "ok"); }
+    catch (e) { showToast(e.message, "error"); } finally { setBusy(null); }
+  };
+  return { busy, preview, dry, apply, accept };
+}
+
+function ItemRow({ it, rec, ia, full }) {
+  const sev = SEV[it.severity] || SEV.warning;
+  const pv = ia.preview[it.id];
+  const done = it.status !== "open";
+  return (
+    <div className={`upa-blk ${done ? "done" : sev.tone}`}>
+      <div className="upa-blk-h"><b>{done ? "✓" : sev.mark} {it.title}</b>{it.tag && <span className="upa-pill warn">{it.tag}</span>}{!done && ["auto", "window"].includes(it.fix?.mode) && <span className="upa-pill ok">fixable here</span>}{done && <span className="upa-pill ok">{it.status === "fixed" ? `fixed by ${it.fixed?.by}` : it.status === "scheduled" ? "scheduled for the upgrade start" : `accepted by ${it.accepted?.by}`}</span>}</div>
+      <div className="upa-muted">{it.detail}</div>
+      {full && <div className="upa-muted"><span className="upa-src">{it.source}</span></div>}
+      {it.recommendation && !done && <div className="upa-rec"><b>Recommended:</b> {it.recommendation}</div>}
+      {done && it.accepted?.reason && <div className="upa-muted">Reason: {it.accepted.reason}</div>}
+      {pv && <pre className={`upa-term${pv.ok ? "" : " bad"}`}>{`# dry run — nothing applied yet\n${it.fix?.command || ""}\n${pv.ok ? "✓ " : "✕ "}${pv.text}`}</pre>}
+      {!done && rec.status !== "superseded" && !rec.execution?.startedAt && (
+        <div className="upa-blk-a">
+          {it.fix?.mode === "procure" && <button className="upa-btn p" onClick={() => openCert(rec.id, it.certId)}>{it.fix.label}</button>}
+          {it.fix?.mode === "procure" && <button className="upa-btn" onClick={() => openCert(rec.id, it.certId)}>Trace</button>}
+          {["auto", "window"].includes(it.fix?.mode) && (pv?.ok
+            ? <button className="upa-btn p" disabled={ia.busy === it.id} onClick={() => ia.apply(it)}>{ia.busy === it.id ? "Applying…" : it.fix.mode === "window" ? "Apply for the window" : "Approve and apply"}</button>
+            : <button className="upa-btn p" disabled={ia.busy === it.id} onClick={() => ia.dry(it)}>{ia.busy === it.id ? "Checking…" : `${it.fix.label} · dry run`}</button>)}
+          {it.fix?.mode === "accept" && <button className="upa-btn" disabled={ia.busy === it.id} onClick={() => ia.accept(it)}>{it.fix.label}</button>}
+          {it.alt?.mode === "accept" && <button className="upa-btn" disabled={ia.busy === it.id} onClick={() => ia.accept(it)}>{it.alt.label}</button>}
+          {(it.fix?.mode === "guided" || it.alt?.mode === "guided") && <details className="upa-guided"><summary>{(it.fix?.mode === "guided" ? it.fix : it.alt).label}</summary><ol className="upa-ol">{((it.fix?.mode === "guided" ? it.fix : it.alt).steps || []).map((x, i) => <li key={i}><code>{x}</code></li>)}</ol></details>}
+          {["blocker", "drain"].includes(it.severity) && it.fix?.mode !== "accept" && it.alt?.mode !== "accept" && full && <button className="upa-btn upa-risk-btn" disabled={ia.busy === it.id} onClick={() => ia.accept(it)}>Accept risk…</button>}
+        </div>
+      )}
+      {it.fix?.mode === "window" && !done && <div className="upa-muted">Temporary: {it.fix.restore}</div>}
+    </div>
+  );
+}
+
 function Tiles({ rec }) {
   const vm = rec.vm || {}, apps = rec.apps || {}, ops = rec.operators || {}, pf = rec.platform || {};
   return (
     <div className="upa-tiles">
-      <div className={`upa-tile ${pf.fail || ops.blockers?.length ? "bad" : "ok"}`}><div className="t">Platform &amp; operators</div><div className="v">{pf.pass ?? 0} / {pf.total ?? 0}</div><div className="s">{ops.blockers?.length ? `${ops.blockers.length} operator blocker${ops.blockers.length > 1 ? "s" : ""}` : ops.updateFirst?.length ? `${ops.updateFirst.length} operator${ops.updateFirst.length > 1 ? "s" : ""} update first` : "checks passed"}</div></div>
+      <div className={`upa-tile ${pf.fail || ops.blockers?.length ? "bad" : "ok"}`}><div className="t">Health checks &amp; operators</div><div className="v">{pf.pass ?? 0} / {pf.total ?? 0}</div><div className="s">{ops.blockers?.length ? `${ops.blockers.length} operator blocker${ops.blockers.length > 1 ? "s" : ""}` : ops.updateFirst?.length ? `${ops.updateFirst.length} operator${ops.updateFirst.length > 1 ? "s" : ""} update first` : pf.fail || pf.warning ? `${pf.fail || 0} fail · ${pf.warning || 0} warning` : "all checks passed"}</div></div>
       <div className="upa-tile ok"><div className="t">VMs live-migrate</div><div className="v">{vm.installed ? `${vm.migrate} of ${vm.total}` : "—"}</div><div className="s">{vm.installed ? "no downtime" : "Virtualization not installed"}</div></div>
       <div className={`upa-tile ${vm.blocks?.length ? "bad" : vm.restart?.length ? "warn" : "ok"}`}><div className="t">VMs restart{vm.blocks?.length ? " / block" : ""}</div><div className="v">{(vm.restart?.length || 0) + (vm.blocks?.length || 0)}</div><div className="s">{[...new Set([...(vm.blocks || []), ...(vm.restart || [])].map((v) => v.label))].slice(0, 3).join(" · ") || "none"}</div></div>
       <div className={`upa-tile ${apps.blocks?.length ? "bad" : apps.outages?.length ? "warn" : "ok"}`}><div className="t">Apps affected</div><div className="v">{(apps.outages?.length || 0) + (apps.blocks?.length || 0)}</div><div className="s">{apps.blocks?.length ? `${apps.blocks.length} block the drain` : apps.outages?.length ? "short outage while nodes drain" : "none"}</div></div>
@@ -142,6 +211,7 @@ function RiskAccept({ rec, act, onCancel }) {
 export function AssessmentCard({ data, cluster, onQuery }) {
   const { rec, err, setRec } = useAssessment(data?.id, cluster);
   const act = useActions(rec || {}, cluster, setRec);
+  const ia = useItemActions(rec || {}, cluster, setRec);
   const [accepting, setAccepting] = useState(false);
   if (err && !rec) return <div className="upa-card"><div className="upa-card-h"><span className="ttl">Upgrade assessment {data?.id}</span></div><div className="upa-muted" style={{ padding: 14 }}>Could not load: {err}</div></div>;
   if (!rec) return <div className="upa-card"><div className="upa-muted" style={{ padding: 14 }}>Loading assessment {data?.id}…</div></div>;
@@ -149,7 +219,7 @@ export function AssessmentCard({ data, cluster, onQuery }) {
   return (
     <div className={`upa-card${superseded ? " old" : ""}`}>
       <div className="upa-card-h">
-        <span className="ttl">{rec.auto === "before-window" ? "Re-assessed before the window" : rec.auto === "new-version" ? "New version assessed" : "Upgrade assessment"} · {rec.cluster} {rec.fromVersion} → {rec.targetVersion}</span>
+        <span className="ttl">{rec.auto === "before-window" ? "Re-checked before the window" : rec.auto === "new-version" ? "New version checked" : "Upgrade"} · {rec.cluster === "local" ? "hub" : rec.cluster} {rec.fromVersion} → {rec.targetVersion}</span>
         <span className="upa-pill">{rec.upgradeType}</span>
         <ChangePill change={rec.change} />
         {rec.locked && <span className="upa-pill" title={lockText(rec.locked)}><IconLock /> Locked</span>}
@@ -157,7 +227,8 @@ export function AssessmentCard({ data, cluster, onQuery }) {
         <span className="upa-id">{rec.id} · {when(rec.at)}{rec.supersedes ? ` · supersedes ${rec.supersedes.replace(/^UPG-\d{4}-/, "")}` : ""}</span>
       </div>
       {superseded && <div className="upa-old">Superseded by {rec.supersededBy}. <button className="upa-link" onClick={() => openAssessment(rec.supersededBy)}>Open the latest</button></div>}
-      <Verdict rec={rec} />
+      {!superseded && <Stages rec={rec} />}
+      {rec.execution?.startedAt ? <RunSummary rec={rec} /> : <Verdict rec={rec} />}
       {rec.changes?.length > 0 && (
         <div className="upa-body">
           <div className="upa-k">What changed since {rec.supersedes}</div>
@@ -166,10 +237,22 @@ export function AssessmentCard({ data, cluster, onQuery }) {
         </div>
       )}
       <Tiles rec={rec} />
-      {rec.doFirst?.length > 0 && <div className="upa-todo"><b>Do first:</b> {rec.doFirst.slice(0, 3).join(" · ")}{rec.doFirst.length > 3 ? ` · +${rec.doFirst.length - 3} more` : ""} · window needed: <b>{fmtMin(rec.window?.totalMin)}</b> <span className="upa-muted">(estimate)</span></div>}
+      {rec.items ? (() => {
+        const open = rec.items.filter((i) => i.status === "open" && ["blocker", "drain"].includes(i.severity));
+        const impact = rec.items.filter((i) => i.status === "open" && i.severity === "impact");
+        return (!rec.execution?.startedAt && (open.length > 0 || impact.length > 0)) ? (
+          <div className="upa-body">
+            {open.length > 0 && <div className="upa-k">Blockers · {open.length}</div>}
+            {open.slice(0, 3).map((it) => <ItemRow key={it.id} it={it} rec={rec} ia={ia} />)}
+            {open.length > 3 && <button className="upa-link" onClick={() => openAssessment(rec.id, "blockers")}>+{open.length - 3} more blockers</button>}
+            {impact.length > 0 && <div className="upa-todo" style={{ padding: "6px 0 0" }}><b>{impact.length} planned impact{impact.length > 1 ? "s" : ""} to decide</b> (VM restarts, short app outages) · <button className="upa-link" onClick={() => openAssessment(rec.id, "blockers")}>review with recommendations</button> · window needed: <b>{fmtMin(rec.window?.totalMin)}</b></div>}
+          </div>) : null;
+      })() : rec.doFirst?.length > 0 && <div className="upa-todo"><b>Do first:</b> {rec.doFirst.slice(0, 3).join(" · ")}{rec.doFirst.length > 3 ? ` · +${rec.doFirst.length - 3} more` : ""} · window needed: <b>{fmtMin(rec.window?.totalMin)}</b> <span className="upa-muted">(estimate)</span></div>}
       <div className="upa-foot">
-        <button className="upa-btn p" onClick={() => openAssessment(rec.id)}>Open full report</button>
-        {!superseded && !rec.change && rec.verdict !== "blocked" && <button className="upa-btn" disabled={act.busy === "change"} onClick={() => act.raise()}>{act.busy === "change" ? "Raising…" : "Raise change with impact"}</button>}
+        <button className="upa-btn p" onClick={() => openAssessment(rec.id)}>Open details</button>
+        {!superseded && !rec.change && rec.verdict !== "blocked" && <button className="upa-btn" disabled={act.busy === "change"} onClick={() => act.raise()}>{act.busy === "change" ? "Raising…" : "Raise change"}</button>}
+        {!superseded && rec.stage === "window" && <button className="upa-btn p" onClick={() => openAssessment(rec.id, "progress")}>Start upgrade…</button>}
+        {!superseded && ["upgrade", "monitor", "validate"].includes(rec.stage) && <button className="upa-btn p" onClick={() => openAssessment(rec.id, "progress")}>{rec.stage === "validate" ? "Run post-upgrade check" : "Follow progress"}</button>}
         {!superseded && !rec.change && rec.verdict === "blocked" && <button className="upa-btn warn" onClick={() => setAccepting((x) => !x)}>Raise change anyway…</button>}
         {!superseded && <button className="upa-btn" disabled={act.busy === "rerun"} onClick={act.rerun}>{act.busy === "rerun" ? "Re-running…" : "Re-run"}</button>}
         <a className="upa-btn" href={clusterUrl(`/api/upgrade/assessments/${rec.id}/report.html`, cluster)} target="_blank" rel="noopener noreferrer">Download PDF</a>
@@ -191,22 +274,33 @@ export function AssessmentCard({ data, cluster, onQuery }) {
 export function AssessmentPanel({ id, cluster, onClose }) {
   const { rec, err, setRec } = useAssessment(id, cluster);
   const act = useActions(rec || {}, cluster, setRec);
+  const ia = useItemActions(rec || {}, cluster, setRec);
   const [tab, setTab] = useState("summary");
   const [all, setAll] = useState(false);
   const [accepting, setAccepting] = useState(false);
-  useEffect(() => { setTab("summary"); setAll(false); }, [id]);
+  const [certFocus, setCertFocus] = useState(null);
+  useEffect(() => {
+    const w = window.__upaWant;
+    setTab(w?.id === id && w.tab ? w.tab : "summary"); setCertFocus(w?.id === id ? w.certId || null : null); setAll(false);
+  }, [id]);
+  useEffect(() => {
+    const on = (e) => { if (e.detail?.id === id && e.detail?.tab) { setTab(e.detail.tab); if (e.detail.certId) setCertFocus(e.detail.certId); } };
+    window.addEventListener("upa:open", on);
+    return () => window.removeEventListener("upa:open", on);
+  }, [id]);
   const v = rec ? (VERDICT[rec.verdict] || VERDICT.ready) : null;
   return (
     <aside className="upa-panel" aria-label="Upgrade assessment">
       <div className="upa-ph">
-        <div className="row"><b>Upgrade assessment</b>{v && <span className={`upa-pill ${v.tone}`}>{v.label}</span>}{rec?.status === "superseded" && <span className="upa-pill">superseded</span>}<button className="upa-x" onClick={onClose} aria-label="Close">✕</button></div>
+        <div className="row"><b>Upgrade</b>{rec?.execution?.startedAt ? <span className={`upa-pill ${rec.validation?.done ? (rec.validation.ok ? "ok" : "warn") : "info"}`}>{rec.validation?.done ? "Done" : rec.execution.completedAt ? "Upgraded — check pending" : "Upgrading"}</span> : v && <span className={`upa-pill ${v.tone}`}>{v.label}</span>}{rec?.status === "superseded" && <span className="upa-pill">superseded</span>}<button className="upa-x" onClick={onClose} aria-label="Close">✕</button></div>
         <div className="m">{id}{rec ? ` · ${rec.cluster} ${rec.fromVersion} → ${rec.targetVersion} · ${when(rec.at)}` : ""}</div>
       </div>
-      <div className="upa-tabs">{[["summary", "Summary"], ["vms", "VMs"], ["apps", "Apps"], ["operators", "Operators"], ["change", "Change"]].map(([k, l]) => <button key={k} className={tab === k ? "on" : ""} onClick={() => setTab(k)}>{l}</button>)}</div>
+      <div className="upa-tabs">{[["summary", "Overview"], ["blockers", `Blockers${rec?.counts ? ` ${rec.counts.blocker + rec.counts.drain}` : ""}`], ["certs", "Certificates"], ["vms", "VMs"], ["apps", "Apps"], ["operators", "Operators"], ["change", "Change"], ["progress", "Progress"]].map(([k, l]) => <button key={k} className={tab === k ? "on" : ""} onClick={() => setTab(k)}>{l}</button>)}</div>
       <div className="upa-pb">
         {!rec && <div className="upa-muted">{err ? `Could not load: ${err}` : "Loading…"}</div>}
         {rec && tab === "summary" && (<>
-          <Verdict rec={rec} />
+          <StageTable rec={rec} />
+          {rec.execution?.startedAt ? <RunSummary rec={rec} /> : <Verdict rec={rec} />}
           <Tiles rec={rec} />
           <div className="upa-box"><div className="upa-k">Do first</div>{rec.doFirst?.length ? <ol className="upa-ol">{rec.doFirst.map((d, i) => <li key={i}>{d}</li>)}</ol> : <div className="upa-muted">Nothing — no prerequisites found.</div>}</div>
           <div className="upa-box"><div className="upa-k">Window needed (estimate)</div>
@@ -216,8 +310,12 @@ export function AssessmentPanel({ id, cluster, onClose }) {
               <tr><td><b>Total</b></td><td>incl. {rec.window?.contingencyMin} min contingency</td><td><b>{fmtMin(rec.window?.totalMin)}</b></td></tr>
             </tbody></table>
           </div>
-          <div className="upa-muted">Platform checks: {rec.platform?.pass} pass · {rec.platform?.warning} warning · {rec.platform?.fail} fail{rec.platform?.error ? ` · preflight: ${rec.platform.error}` : ""}</div>
+          <div className="upa-muted">Health checks: {rec.platform?.pass} pass · {rec.platform?.warning} warning · {rec.platform?.fail} fail{rec.platform?.error ? ` · preflight: ${rec.platform.error}` : ""}</div>
+          {rec.platform?.checks?.length > 0 && <details className="upa-box"><summary className="upa-k">All {rec.platform.checks.length} health checks</summary><table className="upa-table"><tbody>{rec.platform.checks.map((c) => <tr key={c.category}><td>{c.category}</td><td><span className={`upa-st ${c.status === "pass" ? "ok" : c.status === "fail" ? "bad" : "warn"}`}>{c.status}</span></td><td className="upa-muted">{c.details}</td></tr>)}</tbody></table></details>}
         </>)}
+        {rec && tab === "blockers" && <BlockerList rec={rec} ia={ia} />}
+        {rec && tab === "certs" && <CertTab rec={rec} cluster={cluster} focus={certFocus} />}
+        {rec && tab === "progress" && <ProgressTab rec={rec} cluster={cluster} setRec={setRec} />}
         {rec && tab === "vms" && (!rec.vm?.installed ? <div className="upa-muted">OpenShift Virtualization is not installed on this cluster.</div> : (<>
           <div className="upa-box"><div className="upa-k">{rec.vm.total} running VMs</div>
             <div className="upa-bar"><i className="ok" style={{ width: `${rec.vm.total ? (rec.vm.migrate / rec.vm.total) * 100 : 0}%` }} /><i className="warn" style={{ width: `${rec.vm.total ? (rec.vm.restart.length / rec.vm.total) * 100 : 0}%` }} /><i className="bad" style={{ width: `${rec.vm.total ? (rec.vm.blocks.length / rec.vm.total) * 100 : 0}%` }} /></div>
@@ -307,4 +405,206 @@ export function AssessmentSidebar({ cluster, activeId }) {
       ))}
     </div>
   );
+}
+
+
+/* ───────────────────────── merged upgrade: panel parts ───────────────────────── */
+
+function RunSummary({ rec }) {
+  const p = rec.execution?.progress || {};
+  const v = rec.validation;
+  const tone = v?.done ? (v.ok ? "ok" : "warn") : p.failing ? "bad" : "warn";
+  return (
+    <div className={`upa-verdict ${tone}`}>
+      <div className="upa-score" style={{ fontSize: ".8rem" }}>{v?.done ? (v.ok ? "✓" : "!") : `${p.percent ?? 0}%`}</div>
+      <div><b>{v?.done ? (v.ok ? "Upgrade done — post-upgrade check passed" : "Upgrade done — the post-upgrade check found differences") : rec.execution.completedAt ? "Upgrade complete — run the post-upgrade check" : p.failing ? `Upgrade needs attention: ${p.failing}` : `Upgrading to ${rec.targetVersion}`}</b>
+        <p>{v?.done ? `Checked ${when(v.at)} by ${v.by}` : `${p.operators ? `operators ${p.operators.updated}/${p.operators.total} updated` : "starting"}${p.stuck?.length ? ` · ${p.stuck.length} node drain${p.stuck.length > 1 ? "s" : ""} waiting` : ""} · started ${when(rec.execution.startedAt)} by ${rec.execution.by}`}</p></div>
+    </div>
+  );
+}
+
+function StageTable({ rec }) {
+  const its = rec.items || [];
+  const open = its.filter((i) => ["blocker", "drain"].includes(i.severity) && i.status === "open").length;
+  const fixable = its.filter((i) => ["blocker", "drain"].includes(i.severity) && i.status === "open" && ["auto", "window", "procure"].includes(i.fix?.mode)).length;
+  const cur = rec.stage;
+  const row = (k, label, text) => {
+    const idx = STAGES.findIndex(([x]) => x === k), ci = cur === "done" ? 99 : STAGES.findIndex(([x]) => x === cur);
+    const st = idx < ci ? "done" : idx === ci ? "now" : "—";
+    return <tr key={k}><td>{idx + 1} {label}</td><td><span className={`upa-pill ${st === "done" ? "ok" : st === "now" ? "info" : ""}`}>{st}</span></td><td className="upa-muted">{text}</td></tr>;
+  };
+  return (
+    <div className="upa-box"><div className="upa-k">Where this upgrade stands</div>
+      <table className="upa-table"><tbody>
+        {row("readiness", "Readiness", `${rec.platform?.total ?? 22} health checks + VM / app / operator impact · ${when(rec.at)}`)}
+        {row("fix", "Fix blockers", open ? `${open} open · ${fixable} fixable here` : "nothing open")}
+        {row("change", "Change", rec.change ? `${rec.change.number} · ${CHANGE[rec.change.status] || rec.change.state}` : "one ServiceNow change: impact + fixes + any risk accepted")}
+        {row("window", "Window", rec.change?.plannedStart ? `starts ${rec.change.plannedStart} · re-checked 24 h before` : "re-checked 24 h before; a new blocker holds it")}
+        {row("upgrade", "Upgrade", rec.execution?.startedAt ? `started ${when(rec.execution.startedAt)} · channel ${rec.execution.channel || "—"}` : "channel switch if needed, then the cluster version")}
+        {row("monitor", "Monitor", rec.execution?.progress ? `${rec.execution.progress.percent}% · ${rec.execution.progress.message || ""}` : "operators, node pools, stuck drains")}
+        {row("validate", "Validate", rec.validation?.done ? (rec.validation.ok ? "passed" : "differences found") : "apps and VMs vs before the upgrade; temporary changes undone")}
+      </tbody></table>
+    </div>
+  );
+}
+
+function BlockerList({ rec, ia }) {
+  const its = rec.items || [];
+  if (!its.length) return <div className="upa-muted">This record was made before blockers had fixes. Re-run it to get the list with recommendations.</div>;
+  const groups = [["Blockers — the upgrade should not start", (i) => i.severity === "blocker"], ["Would stall a node drain", (i) => i.severity === "drain"], ["Planned impact — VM restarts and short outages", (i) => i.severity === "impact"], ["Warnings", (i) => i.severity === "warning"]];
+  return (<>
+    {groups.map(([title, f]) => {
+      const list = its.filter(f);
+      if (!list.length) return null;
+      return <div key={title}><div className="upa-k" style={{ marginTop: 8 }}>{title} · {list.filter((i) => i.status === "open").length} open</div>{list.map((it) => <ItemRow key={it.id} it={it} rec={rec} ia={ia} full />)}</div>;
+    })}
+    {(rec.windowChanges || []).length > 0 && <div className="upa-box"><div className="upa-k">Temporary changes for the window</div>{rec.windowChanges.map((w, i) => <div key={i} className="upa-muted">{w.op.op} {w.op.namespace ? `${w.op.namespace}/` : ""}{w.op.name} · {w.appliedAt ? `applied ${when(w.appliedAt)}` : "at the upgrade start"} · {w.restoredAt ? `restored ${when(w.restoredAt)}` : "restored after the post-upgrade check"}</div>)}</div>}
+  </>);
+}
+
+const REQ = { awaiting_approval: ["warn", "Awaiting approval"], ordered: ["info", "Ordered"], issuing: ["info", "Issuing"], refreshing: ["info", "Refreshing"], waiting_pki: ["warn", "Waiting for PKI team"], installed: ["info", "Installed"], verifying: ["info", "Verifying"], done: ["ok", "Done"], failed: ["bad", "Failed"] };
+
+function CertTab({ rec, cluster, focus }) {
+  const [data, setData] = useState(null);
+  const [err, setErr] = useState(null);
+  const [sel, setSel] = useState(focus || null);
+  const [view, setView] = useState("certs");
+  const [busy, setBusy] = useState(null);
+  const [provider, setProvider] = useState("");
+  const [pem, setPem] = useState("");
+  const load = useCallback(() => call(`/api/certs${rec.change?.plannedStart ? `?windowAt=${encodeURIComponent(rec.change.plannedStart)}` : ""}`, cluster).then((d) => { setData(d); setErr(null); }).catch((e) => setErr(e.message)), [cluster, rec.change?.plannedStart]);
+  useEffect(() => { load(); }, [load]);
+  useEffect(() => { if (focus) { setSel(focus); setView("certs"); } }, [focus]);
+  if (err) return <div className="upa-muted">Could not read certificates: {err}</div>;
+  if (!data) return <div className="upa-muted">Reading certificates on the cluster…</div>;
+  const c = data.certs.find((x) => x.id === sel);
+  const reqs = data.requests || [];
+  const options = c ? [
+    ...(c.owner.kind === "cert-manager" ? [{ id: "renew-cert-manager", name: `Renew through cert-manager (${c.owner.issuer || "issuer"})`, note: "cert-manager re-issues it with the same issuer" }] : []),
+    ...(c.owner.kind === "external-secrets" ? [{ id: "refresh-external-secret", name: `Refresh from ${c.owner.store || "the secret manager"}`, note: "after the certificate is renewed there" }] : []),
+    ...data.providers.filter((p) => p.enabled && c.owner.kind !== "cert-manager").map((p) => ({ id: p.id, name: p.name, note: p.kind === "digicert" ? (data.digicertKey ? "Direct API · order with a CSR made on the cluster" : "not connected: DIGICERT_API_KEY missing") : "ServiceNow request with the CSR attached", disabled: p.kind === "digicert" && !data.digicertKey })),
+    ...data.issuers.filter((i) => !i.selfSigned && c.owner.kind !== "cert-manager").map((i) => ({ id: i.id, name: i.name, note: `${i.type} · ${i.ready ? "ready" : i.message || "not ready"} · renews itself from then on`, disabled: !i.ready })),
+  ] : [];
+  const chosen = provider || c?.suggested?.id || options.find((o) => !o.disabled)?.id || "";
+  const request = async () => {
+    setBusy("req");
+    try { const r = await call("/api/certs/requests", cluster, "POST", { certId: c.id, providerId: chosen, assessmentId: rec.id }); showToast(`${r.id} created — an approver must approve it`, "ok"); setView("requests"); load(); }
+    catch (e) { showToast(e.message, "error"); } finally { setBusy(null); }
+  };
+  const act = async (r, a, body = {}) => {
+    setBusy(r.id + a);
+    try { const d = await call(`/api/certs/requests/${r.id}/${a}`, cluster, "POST", body); showToast(`${d.id}: ${(REQ[d.status] || [, d.status])[1]}`, d.status === "failed" ? "error" : "ok"); load(); }
+    catch (e) { showToast(e.message, "error"); } finally { setBusy(null); }
+  };
+  return (<>
+    <div className="upa-seg">{[["certs", `Certificates · ${data.checked}`], ["requests", `Requests · ${reqs.length}`]].map(([k, l]) => <button key={k} className={view === k ? "on" : ""} onClick={() => setView(k)}>{l}</button>)}</div>
+    {view === "certs" && !c && (<>
+      <div className="upa-muted" style={{ margin: "6px 0" }}>{data.blockers.length} blocker{data.blockers.length === 1 ? "" : "s"} · {data.warnings.length} expiring soon · {data.platform} platform certificates rotate themselves (not blockers){rec.change?.plannedStart ? ` · measured against the window ${rec.change.plannedStart}` : ""}</div>
+      <table className="upa-table"><thead><tr><th>Certificate</th><th>Issuer</th><th>Managed by</th><th>Expires</th></tr></thead>
+        <tbody>{data.certs.filter((x) => x.owner.kind !== "openshift").slice(0, 40).map((x) => (
+          <tr key={x.id} className="upa-click" onClick={() => setSel(x.id)}><td><b>{x.name}</b><div className="upa-muted">{x.namespace}{x.used?.[0] ? ` · ${x.used[0].label}` : ""}</div></td><td>{x.issuerOrg || x.issuer}</td>
+            <td><span className={`upa-pill ${x.owner.kind === "manual" ? "warn" : "info"}`}>{x.owner.label}</span></td>
+            <td className={x.status === "blocker" ? "bad" : x.status === "warning" ? "warn" : ""}>{x.daysLeft < 0 ? "expired" : `${x.daysLeft} days`}</td></tr>))}
+          <tr><td colSpan={4} className="upa-muted">{data.platform} OpenShift platform certificates (service CA, internal API server) — rotate themselves, not blockers</td></tr></tbody></table>
+    </>)}
+    {view === "certs" && c && (<>
+      <button className="upa-link" onClick={() => setSel(null)}>← All certificates</button>
+      <div className="upa-box" style={{ marginTop: 6 }}><div className="upa-k">{c.name} · trace</div>
+        <div className="upa-kv">
+          <div>Used by</div><div>{c.used?.length ? c.used.map((u) => u.label).join(" · ") : "a Secret, not referenced by the ingress, API server or a Route"}</div>
+          <div>Subject / SANs</div><div className="upa-mono">{(c.sans?.length ? c.sans : [c.subject]).join(", ")}</div>
+          <div>Issuer</div><div>{c.issuer}{c.issuerOrg && c.issuerOrg !== c.issuer ? ` (${c.issuerOrg})` : ""}</div>
+          <div>Serial · key</div><div className="upa-mono">{String(c.serial).slice(0, 8)}…{String(c.serial).slice(-4)} · {c.key || "—"}</div>
+          <div>Valid</div><div>{c.notBefore?.slice(0, 10)} → <b>{c.notAfter?.slice(0, 10)}</b> ({c.daysLeft < 0 ? "expired" : `${c.daysLeft} days left`})</div>
+          <div>Where it came from</div><div>{c.owner.kind === "manual" ? `Uploaded by hand — no cert-manager, no External Secret owns it${c.owner.lastChangedBy ? ` · last changed by ${c.owner.lastChangedBy}${c.owner.lastChangedAt ? ` ${c.owner.lastChangedAt.slice(0, 10)}` : ""}` : ""}` : c.owner.kind === "cert-manager" ? `cert-manager Certificate ${c.owner.certificate} · issuer ${c.owner.issuer}${c.owner.renewalTime ? ` · renews ${c.owner.renewalTime.slice(0, 10)}` : ""}` : c.owner.kind === "external-secrets" ? `ExternalSecret ${c.owner.externalSecret} · store ${c.owner.store}` : c.owner.label}</div>
+          {c.why && <><div>Status</div><div>{c.why}</div></>}
+          {c.recommendation && <><div>Recommendation</div><div><b>{c.recommendation}</b></div></>}
+        </div>
+      </div>
+      {c.owner.kind !== "openshift" && (
+        <div className="upa-box"><div className="upa-k">Renew or procure</div>
+          {options.map((o) => <label key={o.id} className={`upa-opt${chosen === o.id ? " on" : ""}${o.disabled ? " off" : ""}`}><input type="radio" name="prov" disabled={o.disabled} checked={chosen === o.id} onChange={() => setProvider(o.id)} /> <b>{o.name}</b>{c.suggested?.id === o.id && <span className="upa-pill info">recommended</span>}<div className="upa-muted">{o.note}</div></label>)}
+          <div className="upa-muted" style={{ margin: "6px 0" }}>Common name <span className="upa-mono">{c.sans?.[0] || c.subject}</span> · RSA 2048 · the private key is generated on the cluster and stays in a Secret there; only the CSR goes to the provider. An approver must approve before anything is ordered or changed.</div>
+          <button className="upa-btn p" disabled={!chosen || busy === "req"} onClick={request}>{busy === "req" ? "Requesting…" : "Request certificate (needs approval)"}</button>
+        </div>
+      )}
+    </>)}
+    {view === "requests" && (reqs.length ? reqs.map((r) => <CertRequest key={r.id} id={r.id} cluster={cluster} busy={busy} act={act} pem={pem} setPem={setPem} />) : <div className="upa-muted" style={{ marginTop: 8 }}>No certificate requests yet.</div>)}
+  </>);
+}
+
+function CertRequest({ id, cluster, busy, act, pem, setPem }) {
+  const [r, setR] = useState(null);
+  useEffect(() => { call(`/api/certs/requests/${id}`, cluster).then(setR).catch(() => {}); }, [id, cluster, busy]);
+  if (!r) return null;
+  const [tone, label] = REQ[r.status] || ["", r.status];
+  return (
+    <div className="upa-box">
+      <div className="upa-blk-h"><b>{r.id}</b> <span className={`upa-pill ${tone}`}>{label}</span> <span className="upa-muted">{r.target.namespace}/{r.target.name} · {r.provider.name}</span></div>
+      <ol className="upa-ol">{(r.steps || []).map((s, i) => <li key={i} className={s.state === "failed" ? "bad" : ""}>{s.text} <span className="upa-muted">{when(s.at)}</span></li>)}</ol>
+      {r.verification?.results?.length > 0 && <div className="upa-muted">TLS: {r.verification.results.map((v) => `${v.host} ${v.matches ? "✓ new certificate" : v.ok ? "old certificate still served" : v.error}`).join(" · ")}</div>}
+      <div className="upa-blk-a">
+        {r.status === "awaiting_approval" && <button className="upa-btn p" disabled={busy === r.id + "approve"} onClick={() => act(r, "approve")}>Approve and run</button>}
+        {["ordered", "issuing", "refreshing", "verifying"].includes(r.status) && <button className="upa-btn" disabled={busy === r.id + "advance"} onClick={() => act(r, "advance")}>Check now</button>}
+        {r.csr && <a className="upa-btn" href={clusterUrl(`/api/certs/requests/${r.id}/csr`, cluster)}>Download CSR</a>}
+      </div>
+      {r.status === "waiting_pki" && <div><textarea className="upa-input" rows={4} placeholder="Paste the certificate the PKI team returned (PEM)" value={pem} onChange={(e) => setPem(e.target.value)} /><button className="upa-btn p" disabled={!pem.includes("BEGIN CERTIFICATE") || busy === r.id + "upload"} onClick={() => act(r, "upload", { pem })}>Install certificate</button></div>}
+    </div>
+  );
+}
+
+function ProgressTab({ rec, cluster, setRec }) {
+  const [busy, setBusy] = useState(null);
+  const ex = rec.execution;
+  useEffect(() => {
+    if (!ex?.startedAt || ex.completedAt) return undefined;
+    const t = setInterval(() => call(`/api/upgrade/assessments/${rec.id}/progress`, cluster).then((d) => setRec({ ...d, starred: rec.starred })).catch(() => {}), 30_000);
+    return () => clearInterval(t);
+  }, [ex?.startedAt, ex?.completedAt, rec.id, cluster]);
+  const post = async (path, body, label) => {
+    setBusy(path);
+    try { const d = await call(`/api/upgrade/assessments/${rec.id}/${path}`, cluster, "POST", body); setRec({ ...d, starred: rec.starred }); changed(); showToast(label, "ok"); }
+    catch (e) { showToast(e.message, "error"); } finally { setBusy(null); }
+  };
+  if (!ex?.startedAt) {
+    const open = (rec.items || []).filter((i) => ["blocker", "drain"].includes(i.severity) && i.status === "open");
+    const changeOk = rec.change && ["approved", "local"].includes(rec.change.status);
+    const ready = changeOk && (!open.length || rec.change?.riskAccepted) && rec.status === "current";
+    return (
+      <div className="upa-box"><div className="upa-k">Start the upgrade</div>
+        <ul className="upa-ol">
+          <li className={changeOk ? "" : "bad"}>Change {rec.change ? `${rec.change.number}: ${CHANGE[rec.change.status] || rec.change.state}` : "not raised yet"}</li>
+          <li className={!open.length || rec.change?.riskAccepted ? "" : "bad"}>{open.length ? `${open.length} blocker(s) open${rec.change?.riskAccepted ? " — risk accepted on the change" : ""}` : "No open blockers"}</li>
+          <li>{(rec.windowChanges || []).filter((w) => w.op.when === "upgrade-start").length} VM stop(s) run at the start · {(rec.windowChanges || []).filter((w) => w.appliedAt).length} temporary change(s) in place</li>
+          <li>Channel switched automatically for a minor upgrade; the target must be in the cluster's update graph</li>
+          <li>Before starting, the cluster's state is recorded to compare with after the upgrade</li>
+        </ul>
+        <button className="upa-btn p" disabled={!ready || busy} onClick={() => window.confirm(`Start upgrading ${rec.cluster} to ${rec.targetVersion}? OpenShift does not support going back.`) && post("start", {}, "Upgrade started")}>{busy ? "Starting…" : `Start upgrade to ${rec.targetVersion}`}</button>
+        {!ready && <span className="upa-muted" style={{ marginLeft: 8 }}>{!changeOk ? "Needs an approved change" : rec.status !== "current" ? "Open the latest record" : "Fix the blockers or accept the risk on the change"}</span>}
+      </div>
+    );
+  }
+  const p = ex.progress || {};
+  return (<>
+    <RunSummary rec={rec} />
+    <div className="upa-box"><div className="upa-k">Progress {p.at ? `· ${when(p.at)}` : ""}</div>
+      <div className="upa-bar"><i className="ok" style={{ width: `${p.percent || 0}%` }} /></div>
+      <div className="upa-muted" style={{ marginTop: 5 }}>{p.message}</div>
+      {ex.steps?.length > 0 && <ul className="upa-ol" style={{ marginTop: 6 }}>{ex.steps.map((s, i) => <li key={i}>{s}</li>)}</ul>}
+      {p.pools?.length > 0 && <table className="upa-table"><thead><tr><th>Node pool</th><th>Updated</th><th>State</th></tr></thead><tbody>{p.pools.map((x) => <tr key={x.name}><td>{x.name}</td><td>{x.updated}/{x.machines}</td><td>{x.degraded ? <span className="upa-st bad">degraded</span> : x.paused ? <span className="upa-st warn">paused</span> : x.updating ? "updating" : x.updated === x.machines ? <span className="upa-st ok">done</span> : "waiting"}</td></tr>)}</tbody></table>}
+      {p.operators?.degraded?.length > 0 && <div className="upa-muted">Degraded operators: {p.operators.degraded.join(", ")}</div>}
+      {(p.stuck || []).map((s) => (
+        <div key={s.pdb} className="upa-blk drain"><b>! {s.node} drain waiting{s.minutes ? ` ${s.minutes} min` : ""}</b><div className="upa-muted">PDB {s.pdb} allows 0 disruptions · pod {s.pod}</div>
+          {s.fix && <button className="upa-btn p" disabled={!!busy} onClick={() => post("drain-fix", { pdb: s.pdb }, "Scaled for the window")}>Scale {s.fix.name} to {s.fix.replicas} for the window</button>}</div>
+      ))}
+    </div>
+    {ex.completedAt && !rec.validation?.done && <button className="upa-btn p" disabled={!!busy} onClick={() => post("validate", {}, "Post-upgrade check done")}>{busy ? "Checking…" : "Run post-upgrade check and undo temporary changes"}</button>}
+    {rec.validation?.done && (
+      <div className="upa-box"><div className="upa-k">After the upgrade, compared with before</div>
+        <table className="upa-table"><thead><tr><th>Check</th><th>Before</th><th>After</th><th></th></tr></thead><tbody>{rec.validation.rows.map((r) => <tr key={r.check}><td>{r.check}{r.detail ? <div className="upa-muted">{r.detail}</div> : null}</td><td>{r.before}</td><td>{r.after}</td><td><span className={`upa-st ${r.result === "worse" ? "bad" : "ok"}`}>{r.result === "worse" ? "worse" : "✓"}</span></td></tr>)}</tbody></table>
+        {rec.validation.restored?.length > 0 && <div className="upa-muted">Temporary changes undone: {rec.validation.restored.map((r) => `${r.ok ? "✓" : "✕"} ${r.text}`).join(" · ")}</div>}
+        {rec.change?.number && <div className="upa-muted">Results added to {rec.change.number} with the report attached.</div>}
+      </div>
+    )}
+  </>);
 }

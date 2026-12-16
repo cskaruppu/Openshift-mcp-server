@@ -199,6 +199,9 @@ export function summaryOf(rec) {
       appOutages: rec.apps?.outages?.length ?? 0, appBlocks: rec.apps?.blocks?.length ?? 0,
     },
     doFirst: (rec.doFirst || []).slice(0, 4), windowMin: rec.window?.totalMin ?? null,
+    counts: rec.counts || null,
+    execution: rec.execution ? { startedAt: rec.execution.startedAt, completedAt: rec.execution.completedAt || null, percent: rec.execution.progress?.percent ?? 0, phase: rec.execution.progress?.phase || null } : null,
+    validation: rec.validation ? { done: !!rec.validation.done, ok: !!rec.validation.ok } : null,
     changes: rec.changes || null,
   };
 }

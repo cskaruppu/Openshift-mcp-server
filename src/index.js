@@ -1183,6 +1183,17 @@ async function upgradeAssessmentDeps(cluster) {
     callersFor: KG.enabled() ? async (ns, name) => (await KG.ask(cluster, "depends", { ns, name })).callers.map((c) => c.name) : null,
   };
 }
+/** Cluster access for upgrade fixes, execution and certificates. */
+function upgradeK(cluster) {
+  const run = (fn) => inCluster(cluster, fn);
+  return {
+    get: (p) => run(() => ocpFetch(p)),
+    post: (p, body) => run(() => ocpPost(p, body)),
+    patch: (p, body, ct) => run(() => ocpPatch(p, body, ct)),
+    put: (p, body) => run(() => ocpFetch(p, { method: "PUT", body: JSON.stringify(body) })),
+    del: (p) => run(() => ocpDelete(p)),
+  };
+}
 async function upgradeSnow() {
   const SN = await import("./utils/servicenow-client.js");
   return { configured: !!process.env.SERVICENOW_INSTANCE, create: SN.createChangeRequest, attach: SN.attachFile, getRecord: SN.getRecord };
@@ -1196,7 +1207,7 @@ async function upgradeAssessmentRoute(req, res, url, cluster, who) {
     if (url.pathname === "/api/upgrade/assessments") {
       if (req.method === "GET") {
         // Each user's starred assessments first, then newest first.
-        const list = (await STORE.listAssessments({ cluster: ck, limit: Number(url.searchParams.get("limit")) || 30 })).map((a) => ({ ...a, starred: (a.starredBy || []).includes(who), starredBy: undefined }));
+        const list = (await STORE.listAssessments({ cluster: ck, limit: Number(url.searchParams.get("limit")) || 30 })).map((a) => ({ ...a, stage: a.validation?.done ? "done" : a.execution?.completedAt ? "validate" : a.execution?.startedAt ? "upgrade" : null, starred: (a.starredBy || []).includes(who), starredBy: undefined }));
         list.sort((a, b) => Number(b.starred) - Number(a.starred));
         return sendJson(res, 200, { assessments: list });
       }
@@ -1207,6 +1218,54 @@ async function upgradeAssessmentRoute(req, res, url, cluster, who) {
       const rec = await FLOW.runAssessment({ cluster: ck, targetVersion: t, conversationId: b.conversationId || null, by: who, ...(await upgradeAssessmentDeps(cluster)) });
       logAuditTrailEvent({ type: "action_taken", severity: "info", title: `Upgrade assessment ${rec.id}: ${ck} → ${t} (${rec.verdict}, ${rec.score})`, details: { id: rec.id }, username: who, source: "ai-ops" });
       return sendJson(res, 200, rec);
+    }
+    // Merged upgrade: fix blockers, start, follow, check after (cluster actions run on the cluster).
+    const um = url.pathname.match(/^\/api\/upgrade\/assessments\/(UPG-\d{4}-\d{4,})\/(?:items\/([^/]+)\/(fix|accept)|(start|progress|drain-fix|validate))$/);
+    if (um) {
+      const RUN = await import("./services/upgrade-run.js");
+      const { tlsProbe } = await import("./services/cert-providers.js");
+      let rec0 = await STORE.getAssessment(um[1]);
+      if (!rec0 || rec0.cluster !== ck) return sendJson(res, 404, { error: "Upgrade not found for this cluster" });
+      const k = upgradeK(cluster);
+      const probe = (h) => tlsProbe(h.host, { timeoutMs: 4000 });
+      const withStage = (r) => ({ ...r, stage: RUN.stageOf(r), starred: (r.starredBy || []).includes(who), starredBy: undefined });
+      try {
+        if (um[4] === "progress" && req.method === "GET") return sendJson(res, 200, withStage(await RUN.refreshProgress(rec0.id, { k })));
+        if (req.method !== "POST") return sendJson(res, 405, { error: "Method not allowed" });
+        if (!checkPermission(req, "write")) return sendJson(res, 403, { error: "Operators only" });
+        const b = await readJsonBody(req).catch(() => ({}));
+        if (um[3] === "fix") {
+          const itemId = decodeURIComponent(um[2]);
+          const out = await RUN.fixItem(rec0.id, itemId, { k, dryRun: b.dryRun !== false, by: who });
+          if (out.dryRun) return sendJson(res, 200, out);
+          logAuditTrailEvent({ type: "action_taken", severity: "warning", title: `Upgrade ${rec0.id}: fix applied — ${itemId}`, details: { id: rec0.id, item: itemId }, username: who, source: "ai-ops" });
+          return sendJson(res, 200, withStage(out));
+        }
+        if (um[3] === "accept") {
+          const out = await RUN.acceptItem(rec0.id, decodeURIComponent(um[2]), { by: who, reason: b.reason, isAdmin: checkPermission(req, "manage") });
+          logAuditTrailEvent({ type: "action_taken", severity: "info", title: `Upgrade ${rec0.id}: accepted — ${decodeURIComponent(um[2])}`, details: { id: rec0.id, reason: b.reason || null }, username: who, source: "ai-ops" });
+          return sendJson(res, 200, withStage(out));
+        }
+        if (um[4] === "start") {
+          if (!checkPermission(req, process.env.UPGRADE_START_ROLE || "write")) return sendJson(res, 403, { error: "Not allowed to start upgrades" });
+          const out = await RUN.startUpgrade(rec0.id, { k, by: who, probe });
+          logAuditTrailEvent({ type: "action_taken", severity: "warning", title: `Upgrade ${rec0.id} started: ${ck} → ${rec0.targetVersion}`, details: { id: rec0.id, change: rec0.change?.number || null }, username: who, source: "ai-ops" });
+          return sendJson(res, 200, withStage(out));
+        }
+        if (um[4] === "drain-fix") return sendJson(res, 200, withStage(await RUN.fixStuckDrain(rec0.id, String(b.pdb || ""), { k, by: who })));
+        if (um[4] === "validate") {
+          const out = await RUN.validate(rec0.id, { k, by: who, probe });
+          const sn = await upgradeSnow();
+          if (sn.configured && out.change?.sysId) {
+            const SN = await import("./utils/servicenow-client.js");
+            const lines = (out.validation?.rows || []).map((r) => `${r.check}: before ${r.before}, after ${r.after} (${r.result})`).join("\n");
+            await SN.updateRecord("change_request", out.change.sysId, { work_notes: `Post-upgrade check by TCS Agentic AI (${out.id}): ${out.validation.ok ? "PASSED" : "DIFFERENCES FOUND"}\n${lines}\nTemporary changes restored: ${(out.validation.restored || []).map((r) => r.text).join("; ") || "none"}` }).catch(() => {});
+            await sn.attach?.("change_request", out.change.sysId, `${out.id}-post-upgrade.html`, "text/html", Buffer.from(UI.reportHtml(out))).catch(() => {});
+          }
+          logAuditTrailEvent({ type: "action_taken", severity: out.validation?.ok ? "info" : "warning", title: `Upgrade ${rec0.id}: post-upgrade check ${out.validation?.ok ? "passed" : "found differences"}`, details: { id: rec0.id }, username: who, source: "ai-ops" });
+          return sendJson(res, 200, withStage(out));
+        }
+      } catch (e) { return sendJson(res, e.status || 400, { error: e.message, code: e.code || null }); }
     }
     const m = url.pathname.match(/^\/api\/upgrade\/assessments\/(UPG-\d{4}-\d{4,})(?:\/(rerun|change|star|lock|report\.html|vms\.csv|apps\.csv))?$/);
     if (!m) return sendJson(res, 404, { error: "Unknown assessment action" });
@@ -1234,7 +1293,8 @@ async function upgradeAssessmentRoute(req, res, url, cluster, who) {
     }
     if (!action && req.method === "GET") {
       if (rec.change?.sysId && Date.now() - Date.parse(rec.change.updatedAt || 0) > 60_000) rec = await FLOW.refreshChange(rec.id, { getRecord: (await upgradeSnow()).getRecord }).catch(() => rec);
-      return sendJson(res, 200, { ...rec, starred: (rec.starredBy || []).includes(who), starredBy: undefined });
+      const RUNG = await import("./services/upgrade-run.js");
+      return sendJson(res, 200, { ...rec, stage: RUNG.stageOf(rec), starred: (rec.starredBy || []).includes(who), starredBy: undefined });
     }
     if (action === "report.html") { const h = UI.reportHtml(rec); res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Content-Length": Buffer.byteLength(h) }); return res.end(h); }
     if (action === "vms.csv" || action === "apps.csv") {
@@ -1406,6 +1466,90 @@ async function appTemplatesRoute(req, res, url, who) {
     }
     return sendJson(res, 404, { error: "Unknown action" });
   } catch (e) { return fail(e); }
+}
+
+// ── Certificates: inventory, providers, renewal / procurement requests ──────
+async function certDeps(cluster) {
+  const CP = await import("./services/cert-providers.js");
+  const SN = await import("./utils/servicenow-client.js");
+  const settings = await CP.getProviderSettings();
+  return { k: upgradeK(cluster), digicert: CP.digicertClient(), snow: process.env.SERVICENOW_INSTANCE ? { createIncident: SN.createIncident } : null, pkiGroup: settings.providers.find((p) => p.id === "pki-team")?.assignmentGroup || null };
+}
+
+async function certsRoute(req, res, url, who) {
+  const CP = await import("./services/cert-providers.js");
+  const INV = await import("./services/cert-inventory.js");
+  const p = url.pathname;
+  const cluster = requestedCluster(url) || "local";
+  const ck = clusterKey(cluster);
+  try {
+    if (p === "/api/certs/providers") {
+      if (req.method === "GET") return sendJson(res, 200, { ...(await CP.getProviderSettings()), digicertKey: !!process.env.DIGICERT_API_KEY });
+      if (!checkPermission(req, "manage")) return sendJson(res, 403, { error: "Only an administrator can change certificate providers" });
+      const saved = await CP.saveProviderSettings(await readJsonBody(req).catch(() => ({})), who);
+      logAuditTrailEvent({ type: "config_change", severity: "info", title: "Certificate providers updated", details: { defaults: saved.defaults }, username: who, source: "ai-ops" });
+      return sendJson(res, 200, saved);
+    }
+    if (p === "/api/certs/providers/digicert/test" && req.method === "POST") {
+      try { const me = await CP.digicertClient().test(); return sendJson(res, 200, { ok: true, account: me?.container?.name || me?.username || "connected" }); }
+      catch (e) { return sendJson(res, 200, { ok: false, error: e.message }); }
+    }
+    const k = upgradeK(cluster);
+    if (p === "/api/certs" && req.method === "GET") {
+      const [data, issuers, settings, requests] = await Promise.all([INV.collectCertData(k.get), CP.discoverIssuers(k.get), CP.getProviderSettings(), CP.listRequests({ cluster: ck })]);
+      const inv = INV.buildCertInventory(data, { windowAt: url.searchParams.get("windowAt") || null });
+      const certs = inv.certs.map((c) => ({ ...c, suggested: c.owner.kind === "openshift" ? null : CP.suggestProvider(c, settings, issuers) }));
+      return sendJson(res, 200, { cluster: ck, ...inv, certs, issuers, providers: settings.providers, defaults: settings.defaults, requests, digicertKey: !!process.env.DIGICERT_API_KEY });
+    }
+    if (p === "/api/certs/requests" && req.method === "GET") return sendJson(res, 200, { requests: await CP.listRequests({ cluster: ck }) });
+    if (p === "/api/certs/requests" && req.method === "POST") {
+      if (!checkPermission(req, "write")) return sendJson(res, 403, { error: "Operators only" });
+      const b = await readJsonBody(req).catch(() => ({}));
+      const [data, issuers, settings] = await Promise.all([INV.collectCertData(k.get), CP.discoverIssuers(k.get), CP.getProviderSettings()]);
+      const cert = INV.buildCertInventory(data).certs.find((c) => c.id === b.certId);
+      const r = await CP.createRequest({ cluster: ck, cert, providerId: String(b.providerId || ""), by: who, assessmentId: b.assessmentId || null, settings, issuers });
+      logAuditTrailEvent({ type: "action_taken", severity: "info", title: `Certificate request ${r.id}: ${r.target.namespace}/${r.target.name} via ${r.provider.name}`, details: { id: r.id }, username: who, source: "ai-ops" });
+      return sendJson(res, 200, r);
+    }
+    const m = p.match(/^\/api\/certs\/requests\/(CRT-\d{4}-\d{4,})(?:\/(approve|advance|upload|csr))?$/);
+    if (!m) return sendJson(res, 404, { error: "Unknown certificates endpoint" });
+    const existing = await CP.getRequest(m[1]);
+    if (!existing || existing.cluster !== ck) return sendJson(res, 404, { error: "Request not found for this cluster" });
+    if (!m[2] && req.method === "GET") return sendJson(res, 200, existing);
+    if (m[2] === "csr" && req.method === "GET") {
+      if (!existing.csr) return sendJson(res, 404, { error: "No CSR for this request" });
+      res.writeHead(200, { "Content-Type": "application/pkcs10", "Content-Disposition": `attachment; filename="${existing.id}.csr"` });
+      return res.end(existing.csr);
+    }
+    if (req.method !== "POST") return sendJson(res, 405, { error: "Method not allowed" });
+    if (m[2] === "approve") {
+      if (!checkPermission(req, process.env.CERT_APPROVER_ROLE || "manage")) return sendJson(res, 403, { error: "Only a certificate approver can approve" });
+      const r = await CP.approveRequest(existing.id, { by: who, deps: await certDeps(cluster) });
+      logAuditTrailEvent({ type: "action_taken", severity: "warning", title: `Certificate request ${r.id} approved — ${r.status}`, details: { id: r.id, provider: r.provider.name }, username: who, source: "ai-ops" });
+      return sendJson(res, 200, r);
+    }
+    if (!checkPermission(req, "write")) return sendJson(res, 403, { error: "Operators only" });
+    if (m[2] === "advance") return sendJson(res, 200, await CP.advanceRequest(existing.id, { deps: await certDeps(cluster) }));
+    if (m[2] === "upload") {
+      const b = await readJsonBody(req).catch(() => ({}));
+      const r = await CP.uploadIssued(existing.id, String(b.pem || "").slice(0, 200000), { deps: await certDeps(cluster) });
+      logAuditTrailEvent({ type: "action_taken", severity: "warning", title: `Certificate request ${r.id}: certificate uploaded and installed (${r.status})`, details: { id: r.id }, username: who, source: "ai-ops" });
+      return sendJson(res, 200, r);
+    }
+    return sendJson(res, 404, { error: "Unknown action" });
+  } catch (e) { return sendJson(res, e.status || 400, { error: e.message }); }
+}
+
+/** Move open certificate requests on (this server's own cluster). */
+async function pollCertRequests() {
+  try {
+    const CP = await import("./services/cert-providers.js");
+    for (const id of await CP.openRequests()) {
+      const r = await CP.getRequest(id);
+      if (!r || !sameCluster(r.cluster, "local")) continue;
+      await CP.advanceRequest(id, { deps: await certDeps("local") }).catch(() => {});
+    }
+  } catch (e) { console.error("[certs] poll:", e.message); }
 }
 
 /** Sync the template catalog on its schedule and follow open onboarding pull requests. */
@@ -4216,6 +4360,8 @@ async function startSSE() {
         // App templates: catalog, sources and onboarding runs are hub records; the
         // deploy itself still goes to the cluster through /api/automation/deploy.
         p.startsWith("/api/app-templates") ||
+        // Certificate provider settings are hub records; inventory and requests run on the cluster.
+        p.startsWith("/api/certs/providers") ||
         p === "/api/chat/feedback" || p === "/api/chat/feedback/stats" ||
         p === "/api/audit" ||
         p.startsWith("/api/audit-log") || p.startsWith("/api/audit-trail") ||
@@ -11142,6 +11288,12 @@ spec:
       return;
     }
 
+    // Certificates: inventory, providers and renewal / procurement requests
+    if (url.pathname === "/api/certs" || url.pathname.startsWith("/api/certs/")) {
+      const who = req.user?.name || (getAuthMode() === "none" ? "admin" : "operator");
+      return await certsRoute(req, res, url, who);
+    }
+
     // App Deployment Agent · bring your own templates (hub records)
     if (url.pathname === "/api/app-templates" || url.pathname.startsWith("/api/app-templates/")) {
       const who = req.user?.name || (getAuthMode() === "none" ? "admin" : "operator");
@@ -14231,6 +14383,20 @@ spec:
   setInterval(pollUpgradeAssessments, Number(process.env.UPGRADE_ASSESSMENT_POLL_MS) || 30 * 60_000).unref?.();
   // App templates: scheduled catalog sync (APP_TEMPLATES_SYNC_MINUTES) and onboarding pull-request status.
   setInterval(pollAppTemplates, 5 * 60_000).unref?.();
+  // Certificate requests: DigiCert orders, cert-manager issuance, TLS verification.
+  setInterval(pollCertRequests, 2 * 60_000).unref?.();
+  // Upgrades in progress: follow them even when nobody has the chat open.
+  setInterval(async () => {
+    try {
+      const STORE = await import("./services/upgrade-assessment-store.js");
+      const RUN = await import("./services/upgrade-run.js");
+      for (const a of await STORE.listAssessments({ limit: 50 })) {
+        if (!a.execution?.startedAt || a.execution.completedAt) continue;
+        if (String(process.env.MCP_MODE || "").toLowerCase() === "spoke" ? a.cluster !== STORE.storeCluster("local") : !(a.cluster === "local" || hasCredentials(a.cluster) || hasActiveChannel(a.cluster))) continue;
+        await RUN.refreshProgress(a.id, { k: upgradeK(a.cluster === STORE.storeCluster("local") ? "local" : a.cluster) }).catch(() => {});
+      }
+    } catch (e) { console.error("[upgrade-progress]", e.message); }
+  }, 3 * 60_000).unref?.();
 
   // ── Autonomous incident loop ────────────────────────────────────────────
   // Runs the threshold detector on a schedule and (a) closes incidents whose

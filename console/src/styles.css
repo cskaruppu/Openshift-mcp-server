@@ -11868,3 +11868,34 @@ select.ist-chip { padding-right: 8px; }
 
 /* Needs you: an open incident the last scan did not see (additive) */
 .ny-live.idle { color: var(--text2, #6b7280); font-weight: 600; }
+
+/* ── Merged upgrade flow (additive) ─────────────────────────────────────────── */
+.upa-steps { display: flex; padding: 10px 12px; border-bottom: 1px solid var(--border); background: #8a96a80a; }
+.upa-step { flex: 1; text-align: center; font-size: .66rem; font-weight: 700; color: var(--text2); position: relative; min-width: 0; }
+.upa-step i { display: grid; place-items: center; width: 20px; height: 20px; border-radius: 50%; margin: 0 auto 3px; border: 2px solid var(--border); background: var(--card); font-style: normal; font-size: .62rem; position: relative; z-index: 1; }
+.upa-step::after { content: ""; position: absolute; top: 10px; left: calc(50% + 12px); right: calc(-50% + 12px); height: 2px; background: var(--border); }
+.upa-step:last-child::after { display: none; }
+.upa-step.done { color: #16884a; } .upa-step.done i { background: #16884a; border-color: #16884a; color: #fff; } .upa-step.done::after { background: #16884a; }
+.upa-step.cur { color: #2f6fed; } .upa-step.cur i { border-color: #2f6fed; color: #2f6fed; box-shadow: 0 0 0 3px #2f6fed22; }
+.upa-blk { border: 1px solid var(--border); border-left: 4px solid #8a96a8; border-radius: 10px; padding: 8px 10px; margin: 0 0 8px; font-size: .8rem; color: var(--text); }
+.upa-blk.bad, .upa-blk.drain { border-left-color: #d9363e; } .upa-blk.warn { border-left-color: #b7791f; } .upa-blk.info { border-left-color: #2f6fed; } .upa-blk.done { border-left-color: #16884a; opacity: .85; }
+.upa-blk-h { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; } .upa-blk-h b { font-size: .82rem; }
+.upa-blk-a { display: flex; gap: 6px; flex-wrap: wrap; align-items: flex-start; margin-top: 6px; }
+.upa-rec { margin-top: 4px; font-size: .78rem; } .upa-src { font-size: .68rem; text-transform: uppercase; letter-spacing: .05em; }
+.upa-term { background: #0f1726; color: #d6deeb; border-radius: 8px; padding: 8px 10px; font-family: "SF Mono", "Fira Code", monospace; font-size: .72rem; white-space: pre-wrap; margin: 6px 0 0; }
+.upa-term.bad { color: #ffb4b4; }
+.upa-btn.upa-risk-btn { color: #d9363e; border-color: #f3b8bb; background: var(--card); }
+.upa-guided summary { cursor: pointer; font-size: .76rem; font-weight: 600; color: var(--text2); padding: 5px 0; }
+.upa-guided code { font-family: "SF Mono", "Fira Code", monospace; font-size: .72rem; }
+.upa-seg { display: inline-flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+.upa-seg button { border: none; background: var(--card); padding: 6px 11px; font-size: .76rem; font-weight: 600; color: var(--text2); cursor: pointer; }
+.upa-seg button.on { background: #2f6fed; color: #fff; }
+.upa-kv { display: grid; grid-template-columns: 120px minmax(0, 1fr); gap: 4px 10px; font-size: .78rem; color: var(--text); }
+.upa-kv > div:nth-child(odd) { color: var(--text2); }
+.upa-mono { font-family: "SF Mono", "Fira Code", monospace; font-size: .74rem; word-break: break-all; }
+.upa-opt { display: block; border: 1.5px solid var(--border); border-radius: 9px; padding: 7px 10px; margin-bottom: 6px; font-size: .8rem; cursor: pointer; color: var(--text); }
+.upa-opt.on { border-color: #2f6fed; background: #2f6fed0a; } .upa-opt.off { opacity: .55; cursor: not-allowed; }
+.upa-click { cursor: pointer; } .upa-click:hover td { background: #2f6fed08; }
+.upa-table td.bad { color: #d9363e; font-weight: 700; }
+.upa-ol li.bad { color: #d9363e; }
+.upa-tabs { overflow-x: auto; scrollbar-width: thin; } .upa-tabs button { white-space: nowrap; }
