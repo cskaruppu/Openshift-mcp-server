@@ -363,6 +363,20 @@ async function verify(req, deps) {
   else { req.status = "verifying"; step(req, `TLS check: ${ok}/${hosts.length} host(s) present the new certificate yet — the router may still be reloading`, "warning"); }
 }
 
+/** Raise the PKI-team ticket for a request that has a CSR but no ticket yet (run where ServiceNow is configured). */
+export async function raisePkiTicket(id, { createIncident, pkiGroup = null }) {
+  const req = await getRequest(id);
+  if (!req || req.status !== "waiting_pki" || req.ticket || !req.csr || !createIncident) return req;
+  const t = await createIncident({
+    shortDescription: `Certificate request ${req.id}: ${req.request.commonName} (${req.cluster})`,
+    description: `Please issue a certificate for ${req.request.dnsNames.join(", ")}.\nCurrent issuer: ${req.target.issuer}. Current expiry: ${req.target.oldNotAfter}.\nUsed by: ${(req.target.used || []).map((u) => u.label).join("; ") || req.target.namespace + "/" + req.target.name}.\nUpload the issued certificate (PEM) in TCS Agentic AI on request ${req.id}; it is installed with the key kept on the cluster.\n\n${req.csr}`,
+    category: "request", urgency: "2", impact: "3", ...(pkiGroup ? { assignmentGroup: pkiGroup } : {}),
+  });
+  req.ticket = t?.number || t?.result?.number || null;
+  if (req.ticket) step(req, `Request ${req.ticket} sent to the PKI team with the CSR (raised by the hub)`);
+  return save(req);
+}
+
 /** Requests that need polling. */
 export async function openRequests() {
   return ((await kvGet(K.requests)) || []).filter((r) => ["ordered", "issuing", "refreshing", "verifying"].includes(r.status)).map((r) => r.id);

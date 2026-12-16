@@ -18,6 +18,13 @@ const items = (r) => (Array.isArray(r) ? r : r?.items || []);
 const matches = (sel = {}, labels = {}) => Object.keys(sel.matchLabels || {}).length > 0 && Object.entries(sel.matchLabels).every(([k, v]) => labels[k] === v);
 const BOOTSTRAP = /^system:(serviceaccount:openshift-machine-config-operator:node-bootstrapper|node:[\w.-]+)$/;
 
+/** One line for a check item, whatever fields that check uses. */
+const itemText = (i = {}) => {
+  const name = i.name || i.alertname || i.labels?.alertname || i.resource || i.kind || i.namespace || null;
+  const what = [i.issue, i.message || i.summary || i.description].filter(Boolean).join(" — ");
+  return name && what ? `${name}: ${what}` : name || what || "";
+};
+
 const COVERED = new Set(["Installed Operators (OLM)", "Pod Disruption Budgets"]); // the impact analysis covers these per item
 
 /** Build the list. data = collectImpactData(); certs = buildCertInventory() or null. */
@@ -52,8 +59,8 @@ export function buildItems(rec, { data = {}, preflight = null, certs = null } = 
     add({
       id: `check:${c.category}`, severity: c.status === "fail" ? "blocker" : "warning", source: `Health check · ${c.category}`,
       title: `${c.category}: ${c.status === "fail" ? "failed" : "warning"}`, detail: c.details || "",
-      recommendation: c.recommendation || (c.items || []).slice(0, 3).map((i) => `${i.name}: ${i.issue || ""}${i.message ? ` — ${i.message}` : ""}`).join("; ") || "Review this check before the upgrade",
-      fix: { mode: "guided", label: "Open guided steps", steps: (c.items || []).slice(0, 6).map((i) => `${i.name}: ${i.message || i.issue || ""}`).filter(Boolean) },
+      recommendation: c.recommendation || (c.items || []).slice(0, 3).map(itemText).filter(Boolean).join("; ") || `Review the ${c.category} check before the upgrade`,
+      fix: { mode: "guided", label: "Open guided steps", steps: (c.items || []).slice(0, 6).map(itemText).filter(Boolean).concat((c.items || []).length ? [] : [c.details || `Review the ${c.category} check`]) },
     });
   }
 

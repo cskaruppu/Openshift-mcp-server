@@ -92,7 +92,8 @@ export const RISK_REASON_MIN = 15;
 export async function raiseChange(id, { snow = null, who = "operator", startDate = "", endDate = "", acceptRisk = null, store = STORE, now = Date.now } = {}) {
   const rec = await store.getAssessment(id);
   if (!rec) throw Object.assign(new Error("Assessment not found"), { status: 404 });
-  if (rec.change?.number && rec.change.status !== "rejected") return rec;
+  // A change saved locally is sent to ServiceNow as soon as ServiceNow is reachable.
+  if (rec.change?.number && rec.change.status !== "rejected" && !(rec.change.status === "local" && snow?.configured)) return rec;
   const at = new Date(now()).toISOString();
   let riskAccepted = null;
   const openBlockers = (rec.items || []).filter((i) => ["blocker", "drain"].includes(i.severity) && i.status === "open").map((i) => i.title);
@@ -112,7 +113,8 @@ export async function raiseChange(id, { snow = null, who = "operator", startDate
     "Note: for a minor upgrade, OpenShift itself refuses to start while an operator reports Upgradeable=False; that needs the vendor fix or an explicit force at execution, which is a separate decision.",
   ].join("\n") : "");
   if (!snow?.configured) {
-    return store.updateAssessment(id, { change: { number: `LOCAL-${rec.id}`, sysId: null, status: "local", state: "Saved locally (ServiceNow not connected)", raisedBy: who, raisedAt: at, updatedAt: at, riskAccepted }, locked: rec.locked || { by: "system", at, reason: `Change LOCAL-${rec.id} raised` } });
+    // Not locked: a local change is not an open change.
+    return store.updateAssessment(id, { change: { number: `LOCAL-${rec.id}`, sysId: null, status: "local", state: "Saved locally (ServiceNow not connected)", raisedBy: who, raisedAt: at, updatedAt: at, riskAccepted } });
   }
   const risk = riskAccepted || rec.verdict === "fix_first" ? "high" : (rec.vm.restart.length || rec.apps.outages.length) ? "moderate" : "low";
   const created = await snow.create({
@@ -157,6 +159,7 @@ export async function setLock(id, who, on = true, { isAdmin = false, reason = ""
     return store.updateAssessment(id, { locked: { by: who, at: new Date(now()).toISOString(), reason: String(reason || "").slice(0, 300) || null } });
   }
   if (!rec.locked) return rec;
+  if (!effectiveLock(rec)) return store.updateAssessment(id, { locked: null, unlocked: { by: who, at: new Date(now()).toISOString() } });
   const changeOpen = rec.change && ["pending", "approved"].includes(rec.change.status);
   if (!isAdmin && (rec.locked.by !== who || changeOpen)) {
     throw Object.assign(new Error(changeOpen ? `Locked while change ${rec.change.number} is open; only an administrator can unlock it` : `Locked by ${rec.locked.by}; only they or an administrator can unlock it`), { status: 403 });
@@ -164,11 +167,24 @@ export async function setLock(id, who, on = true, { isAdmin = false, reason = ""
   return store.updateAssessment(id, { locked: null, unlocked: { by: who, at: new Date(now()).toISOString() } });
 }
 
+/**
+ * The lock that really holds. A change saved only locally (ServiceNow not
+ * reachable from where it was raised) is not an open change, so its automatic
+ * lock does not hold; a person's lock and a running upgrade always do.
+ */
+export function effectiveLock(rec = {}) {
+  const l = rec.locked;
+  if (!l) return null;
+  if (l.by === "system" && rec.change?.status === "local" && !rec.execution?.startedAt) return null;
+  return l;
+}
+
 /** Remove an assessment. A locked one cannot be removed until it is unlocked. */
 export async function removeAssessment(id, who, { store = STORE } = {}) {
   const rec = await store.getAssessment(id);
   if (!rec) throw Object.assign(new Error("Assessment not found"), { status: 404 });
-  if (rec.locked) throw Object.assign(new Error(`${rec.id} is locked${rec.locked.by === "system" ? ` (change ${rec.change?.number || ""} raised)` : ` by ${rec.locked.by}`}; unlock it first`), { status: 409, code: "locked" });
+  if (rec.execution?.startedAt && !rec.validation?.done) throw Object.assign(new Error(`${rec.id}: the upgrade is running; it can be removed after the post-upgrade check`), { status: 409, code: "running" });
+  if (effectiveLock(rec)) throw Object.assign(new Error(`${rec.id} is locked${rec.locked.by === "system" ? ` (change ${rec.change?.number || ""} raised)` : ` by ${rec.locked.by}`}; unlock it first`), { status: 409, code: "locked" });
   await store.deleteAssessment(id);
   return rec;
 }

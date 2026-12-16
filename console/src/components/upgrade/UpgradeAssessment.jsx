@@ -21,6 +21,8 @@ const when = (iso) => { try { return new Date(iso).toLocaleString([], { day: "nu
 const IconStar = ({ on }) => <svg width="13" height="13" viewBox="0 0 24 24" fill={on ? "currentColor" : "none"} stroke="currentColor" strokeWidth="2"><polygon points="12 2 15.1 8.6 22 9.3 16.8 14 18.2 21 12 17.3 5.8 21 7.2 14 2 9.3 8.9 8.6 12 2"/></svg>;
 const IconLock = ({ open }) => <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><rect x="4" y="11" width="16" height="10" rx="2"/>{open ? <path d="M8 11V7a4 4 0 0 1 7.5-2"/> : <path d="M8 11V7a4 4 0 0 1 8 0v4"/>}</svg>;
 const IconX = () => <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>;
+/** A lock from a change saved only locally does not hold (the server agrees). */
+const effLock = (r) => (r?.locked && !(r.locked.by === "system" && r.change?.status === "local" && !r.execution?.startedAt) ? r.locked : null);
 const lockText = (l) => (l ? (l.by === "system" ? l.reason || "Locked: change raised" : `Locked by ${l.by}${l.reason ? `: ${l.reason}` : ""}`) : "");
 
 export const openAssessment = (id, tab = null) => { window.__upaWant = { id, tab }; window.dispatchEvent(new CustomEvent("upa:open", { detail: { id, tab } })); };
@@ -80,7 +82,7 @@ function useActions(rec, cluster, setRec) {
     catch (e) { showToast(e.message, "error"); }
   };
   const lock = async () => {
-    const on = !rec.locked;
+    const on = !effLock(rec);
     const reason = on ? (window.prompt(`Lock ${rec.id} so it cannot be removed. Reason (optional):`, "") ?? null) : "";
     if (on && reason === null) return;
     setBusy("lock");
@@ -95,6 +97,8 @@ function ChangePill({ change }) {
   return <><span className={`upa-pill ${change.status === "approved" || change.status === "closed" ? "ok" : change.status === "rejected" ? "bad" : "info"}`}>{change.number} · {CHANGE[change.status] || change.state}</span>{change.riskAccepted && <span className="upa-pill bad" title={`Accepted by ${change.riskAccepted.by}: ${change.riskAccepted.reason}`}>Risk accepted</span>}</>;
 }
 
+/** Records saved before the fix may carry "undefined:" from a check item with no name. */
+const clean = (t) => String(t || "").replace(/(^|;\s*)undefined:\s*/g, "$1").replace(/^[\s:;—-]+|[\s:;—-]+$/g, "").trim();
 const STAGES = [["readiness", "Readiness"], ["fix", "Fix blockers"], ["change", "Change"], ["window", "Window"], ["upgrade", "Upgrade"], ["monitor", "Monitor"], ["validate", "Validate"]];
 const SEV = { blocker: { mark: "✕", tone: "bad" }, drain: { mark: "!", tone: "bad" }, impact: { mark: "!", tone: "warn" }, warning: { mark: "i", tone: "info" } };
 export const openCert = (id, certId) => { window.__upaWant = { id, tab: "certs", certId }; window.dispatchEvent(new CustomEvent("upa:open", { detail: { id, tab: "certs", certId } })); };
@@ -143,7 +147,7 @@ function ItemRow({ it, rec, ia, full }) {
       <div className="upa-blk-h"><b>{done ? "✓" : sev.mark} {it.title}</b>{it.tag && <span className="upa-pill warn">{it.tag}</span>}{!done && ["auto", "window"].includes(it.fix?.mode) && <span className="upa-pill ok">fixable here</span>}{done && <span className="upa-pill ok">{it.status === "fixed" ? `fixed by ${it.fixed?.by}` : it.status === "scheduled" ? "scheduled for the upgrade start" : `accepted by ${it.accepted?.by}`}</span>}</div>
       <div className="upa-muted">{it.detail}</div>
       {full && <div className="upa-muted"><span className="upa-src">{it.source}</span></div>}
-      {it.recommendation && !done && <div className="upa-rec"><b>Recommended:</b> {it.recommendation}</div>}
+      {clean(it.recommendation) && !done && <div className="upa-rec"><b>Recommended:</b> {clean(it.recommendation)}</div>}
       {done && it.accepted?.reason && <div className="upa-muted">Reason: {it.accepted.reason}</div>}
       {pv && <pre className={`upa-term${pv.ok ? "" : " bad"}`}>{`# dry run — nothing applied yet\n${it.fix?.command || ""}\n${pv.ok ? "✓ " : "✕ "}${pv.text}`}</pre>}
       {!done && rec.status !== "superseded" && !rec.execution?.startedAt && (
@@ -155,7 +159,7 @@ function ItemRow({ it, rec, ia, full }) {
             : <button className="upa-btn p" disabled={ia.busy === it.id} onClick={() => ia.dry(it)}>{ia.busy === it.id ? "Checking…" : `${it.fix.label} · dry run`}</button>)}
           {it.fix?.mode === "accept" && <button className="upa-btn" disabled={ia.busy === it.id} onClick={() => ia.accept(it)}>{it.fix.label}</button>}
           {it.alt?.mode === "accept" && <button className="upa-btn" disabled={ia.busy === it.id} onClick={() => ia.accept(it)}>{it.alt.label}</button>}
-          {(it.fix?.mode === "guided" || it.alt?.mode === "guided") && <details className="upa-guided"><summary>{(it.fix?.mode === "guided" ? it.fix : it.alt).label}</summary><ol className="upa-ol">{((it.fix?.mode === "guided" ? it.fix : it.alt).steps || []).map((x, i) => <li key={i}><code>{x}</code></li>)}</ol></details>}
+          {(it.fix?.mode === "guided" || it.alt?.mode === "guided") && <details className="upa-guided"><summary>{(it.fix?.mode === "guided" ? it.fix : it.alt).label}</summary><ol className="upa-ol">{((it.fix?.mode === "guided" ? it.fix : it.alt).steps || []).map(clean).filter(Boolean).map((x, i) => <li key={i}><code>{x}</code></li>)}</ol></details>}
           {["blocker", "drain"].includes(it.severity) && it.fix?.mode !== "accept" && it.alt?.mode !== "accept" && full && <button className="upa-btn upa-risk-btn" disabled={ia.busy === it.id} onClick={() => ia.accept(it)}>Accept risk…</button>}
         </div>
       )}
@@ -222,7 +226,7 @@ export function AssessmentCard({ data, cluster, onQuery }) {
         <span className="ttl">{rec.auto === "before-window" ? "Re-checked before the window" : rec.auto === "new-version" ? "New version checked" : "Upgrade"} · {rec.cluster === "local" ? "hub" : rec.cluster} {rec.fromVersion} → {rec.targetVersion}</span>
         <span className="upa-pill">{rec.upgradeType}</span>
         <ChangePill change={rec.change} />
-        {rec.locked && <span className="upa-pill" title={lockText(rec.locked)}><IconLock /> Locked</span>}
+        {effLock(rec) && <span className="upa-pill" title={lockText(effLock(rec))}><IconLock /> Locked</span>}
         <button className={`upa-icon${rec.starred ? " on" : ""}`} title={rec.starred ? "Unstar" : "Star"} onClick={act.star}><IconStar on={rec.starred} /></button>
         <span className="upa-id">{rec.id} · {when(rec.at)}{rec.supersedes ? ` · supersedes ${rec.supersedes.replace(/^UPG-\d{4}-/, "")}` : ""}</span>
       </div>
@@ -251,6 +255,7 @@ export function AssessmentCard({ data, cluster, onQuery }) {
       <div className="upa-foot">
         <button className="upa-btn p" onClick={() => openAssessment(rec.id)}>Open details</button>
         {!superseded && !rec.change && rec.verdict !== "blocked" && <button className="upa-btn" disabled={act.busy === "change"} onClick={() => act.raise()}>{act.busy === "change" ? "Raising…" : "Raise change"}</button>}
+        {!superseded && rec.change?.status === "local" && <button className="upa-btn" disabled={act.busy === "change"} title="This change was saved locally because ServiceNow was not reachable. Send it now." onClick={() => act.raise()}>{act.busy === "change" ? "Sending…" : "Send change to ServiceNow"}</button>}
         {!superseded && rec.stage === "window" && <button className="upa-btn p" onClick={() => openAssessment(rec.id, "progress")}>Start upgrade…</button>}
         {!superseded && ["upgrade", "monitor", "validate"].includes(rec.stage) && <button className="upa-btn p" onClick={() => openAssessment(rec.id, "progress")}>{rec.stage === "validate" ? "Run post-upgrade check" : "Follow progress"}</button>}
         {!superseded && !rec.change && rec.verdict === "blocked" && <button className="upa-btn warn" onClick={() => setAccepting((x) => !x)}>Raise change anyway…</button>}
@@ -263,7 +268,7 @@ export function AssessmentCard({ data, cluster, onQuery }) {
         <div className="upa-next">
           {[...(rec.vm?.restart || []), ...(rec.vm?.blocks || [])].slice(0, 1).map((v) => <button key={v.name} onClick={() => { openAssessment(rec.id); onQuery(`why will ${v.name} restart?`); }}>Why will {v.name} restart?</button>)}
           {(rec.apps?.outages || []).slice(0, 1).map((a) => <button key={a.name} onClick={() => { openAssessment(rec.id); onQuery(`what happens to ${a.name} during the upgrade?`); }}>What happens to {a.name}?</button>)}
-          {rec.change && <button onClick={() => onQuery(`check ${rec.change.number}`)}>Check {rec.change.number}</button>}
+          {rec.change && rec.change.status !== "local" && <button onClick={() => onQuery(`check ${rec.change.number}`)}>Check {rec.change.number}</button>}
         </div>
       )}
     </div>
@@ -353,6 +358,7 @@ export function AssessmentPanel({ id, cluster, onClose }) {
             <div className="upa-muted">Raised by {rec.change.raisedBy} · {when(rec.change.raisedAt)} · last checked {when(rec.change.updatedAt)}</div>
             {rec.change.attached?.length > 0 && <div className="upa-muted">Attached: {rec.change.attached.join(" · ")}</div>}
             {rec.change.riskAccepted && <div className="upa-risk" style={{ marginTop: 8 }}><div className="upa-k">Risk accepted</div><div className="upa-muted">By {rec.change.riskAccepted.by} · {when(rec.change.riskAccepted.at)}</div><div style={{ fontSize: ".8rem" }}>{rec.change.riskAccepted.reason}</div><ul className="upa-ol" style={{ marginTop: 4 }}>{rec.change.riskAccepted.blockers.map((b, i) => <li key={i}>{b}</li>)}</ul></div>}
+            {rec.change.status === "local" && <div style={{ margin: "8px 0" }}><div className="upa-muted">Saved locally — ServiceNow was not reachable when it was raised.</div><button className="upa-btn p" disabled={act.busy === "change"} onClick={() => act.raise()}>{act.busy === "change" ? "Sending…" : "Send change to ServiceNow"}</button></div>}
             <p className="upa-muted">This assessment stays here until the change closes. The night before the window it is re-run automatically and any difference is posted into this chat.</p>
           </div>) : (
           <div className="upa-box"><div className="upa-k">No change raised yet</div><p className="upa-muted">Raise a ServiceNow change with this impact written in, and the report and VM / application lists attached.{rec.verdict === "blocked" ? " The pre-check did not pass: you can still raise it by accepting the risk." : ""}</p>
@@ -367,8 +373,8 @@ export function AssessmentPanel({ id, cluster, onClose }) {
           <a className="upa-btn" href={clusterUrl(`/api/upgrade/assessments/${rec.id}/apps.csv`, cluster)}>App CSV</a>
           <button className="upa-btn" onClick={act.copyLink}>Copy link</button>
           <button className="upa-btn" style={{ marginLeft: "auto" }} onClick={act.star}><IconStar on={rec.starred} />&nbsp;{rec.starred ? "Starred" : "Star"}</button>
-          <button className="upa-btn" disabled={act.busy === "lock"} title={rec.locked ? lockText(rec.locked) : "Protect from removal"} onClick={act.lock}><IconLock open={!rec.locked} />&nbsp;{rec.locked ? "Unlock" : "Lock"}</button>
-          <button className="upa-btn" disabled={act.busy === "remove" || !!rec.locked} title={rec.locked ? `${lockText(rec.locked)} — unlock to remove` : "Remove this assessment"} onClick={() => act.remove(onClose)}>Remove</button>
+          <button className="upa-btn" disabled={act.busy === "lock"} title={effLock(rec) ? lockText(effLock(rec)) : "Protect from removal"} onClick={act.lock}><IconLock open={!effLock(rec)} />&nbsp;{effLock(rec) ? "Unlock" : "Lock"}</button>
+          <button className="upa-btn" disabled={act.busy === "remove" || !!effLock(rec) || (!!rec.execution?.startedAt && !rec.validation?.done)} title={effLock(rec) ? `${lockText(effLock(rec))} — unlock to remove` : rec.execution?.startedAt && !rec.validation?.done ? "The upgrade is running" : "Remove this upgrade record"} onClick={() => act.remove(onClose)}>Remove</button>
         </div>
       )}
     </aside>

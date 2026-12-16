@@ -266,3 +266,33 @@ describe("one upgrade record: fix → change → upgrade → monitor → validat
     assert.equal(v.validation.ok, false);
   });
 });
+
+describe("local change, ServiceNow later, and remove", () => {
+  beforeEach(() => STORE._resetStore());
+  it("a change saved locally does not lock the record, can be removed, and is sent once ServiceNow is reachable", async () => {
+    const FLOW = await import("../../src/services/upgrade-assessment-flow.js");
+    const r = await STORE.saveAssessment({ cluster: "cluster01", fromVersion: "4.20.40", targetVersion: "4.20.46", verdict: "ready", items: [], vm: { installed: false, restart: [], blocks: [], migrate: 0, total: 0 }, apps: { outages: [], blocks: [], affected: [], unaffected: 0 }, doFirst: [], platform: {}, operators: { blockers: [], updateFirst: [], rows: [], order: [] }, window: { totalMin: 60, controlPlaneMin: 35, workerRollMin: 0, contingencyMin: 25, workers: 0 } });
+    const local = await FLOW.raiseChange(r.id, { snow: { configured: false }, who: "alice" });
+    assert.equal(local.change.status, "local");
+    assert.equal(FLOW.effectiveLock(local), null);
+    // an old record locked by the system for a local change is not really locked
+    const old = await STORE.updateAssessment(r.id, { locked: { by: "system", reason: "Change LOCAL raised" } });
+    assert.equal(FLOW.effectiveLock(old), null);
+    assert.equal(STORE.summaryOf(old).locked, null);
+    let created = null;
+    const sent = await FLOW.raiseChange(r.id, { snow: { configured: true, create: async (x) => { created = x; return { result: { number: "CHG0031777", sys_id: "abc", state: "-4" } }; } }, who: "alice" });
+    assert.equal(sent.change.number, "CHG0031777");
+    assert.ok(created);
+    assert.ok(FLOW.effectiveLock(sent), "a real ServiceNow change locks it");
+    const r2 = await STORE.saveAssessment({ cluster: "cluster01", fromVersion: "4.20.40", targetVersion: "4.20.47", verdict: "ready", items: [], vm: { installed: false, restart: [], blocks: [], migrate: 0, total: 0 }, apps: { outages: [], blocks: [], affected: [], unaffected: 0 }, doFirst: [], platform: {}, operators: { blockers: [], updateFirst: [], rows: [], order: [] }, window: { totalMin: 60, controlPlaneMin: 35, workerRollMin: 0, contingencyMin: 25, workers: 0 } });
+    await FLOW.raiseChange(r2.id, { snow: { configured: false }, who: "alice" });
+    await FLOW.removeAssessment(r2.id, "alice");
+    assert.equal(await STORE.getAssessment(r2.id), null);
+  });
+  it("a check item without a name never shows 'undefined'", () => {
+    const items = BL.buildItems({ operators: {}, apps: {}, vm: {} }, { preflight: { checks: [{ category: "Firing Alerts", status: "fail", details: "2 alerts", items: [{ alertname: "KubeJobFailed", message: "job failed" }, { issue: "x" }] }] } });
+    const it = items.find((i) => i.id === "check:Firing Alerts");
+    assert.ok(!/undefined/.test(it.recommendation + it.fix.steps.join(" ")), it.recommendation);
+    assert.match(it.recommendation, /KubeJobFailed: job failed/);
+  });
+});

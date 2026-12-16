@@ -1194,6 +1194,21 @@ function upgradeK(cluster) {
     del: (p) => run(() => ocpDelete(p)),
   };
 }
+/**
+ * The post-upgrade check runs on the cluster, which may not reach ServiceNow;
+ * the hub adds its results to the change the first time it reads the record.
+ */
+async function noteValidationOnChange(rec) {
+  const sn = await upgradeSnow();
+  if (!sn.configured || !rec?.validation?.done || rec.validation.changeNoted || !rec.change?.sysId) return rec;
+  const SN = await import("./utils/servicenow-client.js");
+  const UI = await import("./services/upgrade-impact.js");
+  const STORE = await import("./services/upgrade-assessment-store.js");
+  const lines = (rec.validation.rows || []).map((r) => `${r.check}: before ${r.before}, after ${r.after} (${r.result})`).join("\n");
+  await SN.updateRecord("change_request", rec.change.sysId, { work_notes: `Post-upgrade check by TCS Agentic AI (${rec.id}): ${rec.validation.ok ? "PASSED" : "DIFFERENCES FOUND"}\n${lines}\nTemporary changes restored: ${(rec.validation.restored || []).map((r) => r.text).join("; ") || "none"}` });
+  await sn.attach?.("change_request", rec.change.sysId, `${rec.id}-post-upgrade.html`, "text/html", Buffer.from(UI.reportHtml(rec))).catch(() => {});
+  return STORE.updateAssessment(rec.id, { validation: { ...rec.validation, changeNoted: new Date().toISOString() } });
+}
 async function upgradeSnow() {
   const SN = await import("./utils/servicenow-client.js");
   return { configured: !!process.env.SERVICENOW_INSTANCE, create: SN.createChangeRequest, attach: SN.attachFile, getRecord: SN.getRecord };
@@ -1261,6 +1276,7 @@ async function upgradeAssessmentRoute(req, res, url, cluster, who) {
             const lines = (out.validation?.rows || []).map((r) => `${r.check}: before ${r.before}, after ${r.after} (${r.result})`).join("\n");
             await SN.updateRecord("change_request", out.change.sysId, { work_notes: `Post-upgrade check by TCS Agentic AI (${out.id}): ${out.validation.ok ? "PASSED" : "DIFFERENCES FOUND"}\n${lines}\nTemporary changes restored: ${(out.validation.restored || []).map((r) => r.text).join("; ") || "none"}` }).catch(() => {});
             await sn.attach?.("change_request", out.change.sysId, `${out.id}-post-upgrade.html`, "text/html", Buffer.from(UI.reportHtml(out))).catch(() => {});
+            await STORE.updateAssessment(out.id, { validation: { ...out.validation, changeNoted: new Date().toISOString() } }).catch(() => {});
           }
           logAuditTrailEvent({ type: "action_taken", severity: out.validation?.ok ? "info" : "warning", title: `Upgrade ${rec0.id}: post-upgrade check ${out.validation?.ok ? "passed" : "found differences"}`, details: { id: rec0.id }, username: who, source: "ai-ops" });
           return sendJson(res, 200, withStage(out));
@@ -1293,6 +1309,7 @@ async function upgradeAssessmentRoute(req, res, url, cluster, who) {
     }
     if (!action && req.method === "GET") {
       if (rec.change?.sysId && Date.now() - Date.parse(rec.change.updatedAt || 0) > 60_000) rec = await FLOW.refreshChange(rec.id, { getRecord: (await upgradeSnow()).getRecord }).catch(() => rec);
+      rec = await noteValidationOnChange(rec).catch(() => rec);
       const RUNG = await import("./services/upgrade-run.js");
       return sendJson(res, 200, { ...rec, stage: RUNG.stageOf(rec), starred: (rec.starredBy || []).includes(who), starredBy: undefined });
     }
@@ -1544,6 +1561,14 @@ async function certsRoute(req, res, url, who) {
 async function pollCertRequests() {
   try {
     const CP = await import("./services/cert-providers.js");
+    // PKI-team requests approved on a cluster that cannot reach ServiceNow: the hub raises the ticket.
+    if (String(process.env.MCP_MODE || "").toLowerCase() !== "spoke" && process.env.SERVICENOW_INSTANCE) {
+      const SN = await import("./utils/servicenow-client.js");
+      for (const row of await CP.listRequests()) {
+        if (row.status !== "waiting_pki") continue;
+        await CP.raisePkiTicket(row.id, { createIncident: SN.createIncident, pkiGroup: (await CP.getProviderSettings()).providers.find((p) => p.id === "pki-team")?.assignmentGroup || null }).catch(() => {});
+      }
+    }
     for (const id of await CP.openRequests()) {
       const r = await CP.getRequest(id);
       if (!r || !sameCluster(r.cluster, "local")) continue;
@@ -4356,7 +4381,8 @@ async function startSSE() {
         // Upgrade assessments are hub records: lists, reports and downloads are read here and
         // filtered by cluster, so a spoke (on any version) never sees another cluster's list.
         // Running, re-running and raising the change still go to the cluster itself.
-        (p.startsWith("/api/upgrade/assessments") && (req.method === "GET" || req.method === "DELETE" || /\/(star|lock)$/.test(p))) ||
+        // The change request is raised here too: ServiceNow is configured on the hub, not on each cluster.
+        (p.startsWith("/api/upgrade/assessments") && (req.method === "GET" || req.method === "DELETE" || /\/(star|lock|change)$/.test(p))) ||
         // App templates: catalog, sources and onboarding runs are hub records; the
         // deploy itself still goes to the cluster through /api/automation/deploy.
         p.startsWith("/api/app-templates") ||
