@@ -23,6 +23,8 @@ import { readFileSync } from "node:fs";
 import { resolve as resolvePath } from "node:path";
 import { setLLMDefaults, setLLMProxy, setLLMRelay } from "./llm.js";
 import { setDbRelay } from "../utils/db.js";
+import * as SEC from "./security/core.js";
+import { agentSecurityReport, applyHubSecurityPolicy } from "./security/agent-gate.js";
 
 const _spokes = new Map();
 
@@ -101,10 +103,72 @@ if (_skipTLS) {
   console.log("[federation] TLS verification disabled for hub/spoke calls (HUB_TLS_SKIP_VERIFY=true)");
 }
 
-/** fetch() wrapper that applies the federation dispatcher (TLS skip + custom DNS). */
-export function fedFetch(url, opts = {}) {
+function rawFetch(url, opts = {}) {
   if (_fedDispatcher) opts.dispatcher = _fedDispatcher;
   return fetch(url, opts);
+}
+
+// ---------------------------------------------------------------------------
+// Hub → agent credential. When the hub calls an agent that can check
+// credentials, it presents that cluster's own credential (or the shared token,
+// only to an agent that itself signs in with it) and marks the call as the
+// hub's. Older agents get exactly the request they got before. If an agent in
+// Enforce refuses the hub, the hub retries once with the other valid
+// credential and then falls back to Monitor for that cluster on its own.
+// ---------------------------------------------------------------------------
+const AGENT_PUBLIC = new Set(["/healthz", "/readyz", "/metrics"]);
+
+function spokeForUrl(target) {
+  let best = null;
+  for (const [key, s] of _spokes) {
+    const base = s.spokeUrl;
+    if (!base) continue;
+    if (target === base || target.startsWith(base + "/") || target.startsWith(base + "?")) {
+      if (!best || base.length > best.base.length) best = { key, base };
+    }
+  }
+  return best ? best.key : null;
+}
+
+function withHeaders(h, extra) {
+  if (h && typeof h.set === "function" && typeof h.entries === "function") {
+    const out = new Headers(h);
+    for (const [k, v] of Object.entries(extra)) out.set(k, v);
+    return out;
+  }
+  const out = {};
+  const drop = new Set(Object.keys(extra).map((k) => k.toLowerCase()));
+  for (const [k, v] of Object.entries(h || {})) if (!drop.has(k.toLowerCase())) out[k] = v;
+  return { ...out, ...extra };
+}
+
+const refusedByAgent = (r) => r.status === 401 && r.headers.get("x-tcs-agent-auth") === "refused";
+
+/** fetch() wrapper that applies the federation dispatcher (TLS skip + custom DNS). */
+export async function fedFetch(url, opts = {}) {
+  if (!SEC.IS_HUB) return rawFetch(url, opts);
+  const target = String(url);
+  let path = "";
+  try { path = new URL(target).pathname; } catch { /* not a URL: plain fetch */ }
+  const cluster = path && !AGENT_PUBLIC.has(path) ? spokeForUrl(target) : null;
+  const cred = cluster ? SEC.hubCredentialFor(cluster) : null;
+  if (!cred) return rawFetch(url, opts);
+
+  const signed = (c) => ({ ...opts, headers: withHeaders(opts.headers, { Authorization: `Bearer ${c}`, "X-TCS-Hub-Call": "1" }) });
+  const first = await rawFetch(url, signed(cred));
+  SEC.noteHubCall(cluster);
+  if (!refusedByAgent(first)) return first;
+
+  const replayable = opts.body == null || typeof opts.body === "string" || opts.body instanceof Uint8Array;
+  const alt = replayable ? SEC.alternateCredentialFor(cluster, cred) : null;
+  if (alt) {
+    const second = await rawFetch(url, signed(alt));
+    if (!refusedByAgent(second)) return second;
+    SEC.onHubCallRefused(cluster, path);
+    return second;
+  }
+  SEC.onHubCallRefused(cluster, path);
+  return first;
 }
 
 /** Build a readable reason from a fetch error — undici hides the real cause. */
@@ -383,6 +447,7 @@ function startHealthCheck() {
       }
     }
   }, 30_000);
+  _heartbeatCheckTimer.unref?.();
 }
 
 let _lastLLMConfigHash = "";
@@ -438,6 +503,7 @@ export async function startSpokeMode(hubUrl, clusterName, spokeUrl, platform) {
           spokeUrl,
           platform,
           version: "1.2.0",
+          security: agentSecurityReport(),
         }),
         signal: AbortSignal.timeout(15000),
       });
@@ -446,6 +512,7 @@ export async function startSpokeMode(hubUrl, clusterName, spokeUrl, platform) {
         const regData = await resp.json().catch(() => ({}));
         console.log(`[spoke] Registered with hub: ${hubUrl}`);
         applyHubLLMConfig(regData.llmConfig, hubUrl);
+        applyHubSecurityPolicy(regData.security);
         if (regData.dbRelay && !_dbRelayActive) {
           setDbRelay(hubUrl, hubToken, fedFetch);
           _dbRelayActive = true;
@@ -492,6 +559,7 @@ export async function startSpokeMode(hubUrl, clusterName, spokeUrl, platform) {
           mcpVersion: _spokeVersion,
           buildHash: process.env.BUILD_HASH || null,
           startedAt: _spokeStartedAt,
+          security: agentSecurityReport(),
         }),
         // Same timeout as registration — a route slow enough to fail this
         // would have failed registration too. (5s silently dropped every
@@ -506,6 +574,7 @@ export async function startSpokeMode(hubUrl, clusterName, spokeUrl, platform) {
         _hbFailures = 0;
         const hbData = await resp.json().catch(() => ({}));
         applyHubLLMConfig(hbData.llmConfig, hubUrl);
+        applyHubSecurityPolicy(hbData.security);
         if (hbData.dbRelay && !_dbRelayActive) {
           setDbRelay(hubUrl, hubToken, fedFetch);
           _dbRelayActive = true;

@@ -9,7 +9,7 @@ import { gzipSync } from "node:zlib";
 import { dirname } from "node:path";
 import { ocpGet, ocpFetch, ocpDelete } from "../utils/openshift-client.js";
 import { getPlatform, isOpenShiftFamily } from "../platform/index.js";
-import { callLLM, setLLMDefaults } from "./llm.js";
+import { callLLM, setLLMDefaults, setConfiguredEndpoints, endpointConfigured } from "./llm.js";
 import { query as dbQuery, isEnabled as dbEnabled } from "../utils/db.js";
 import { validateUpgradeVersion } from "../tools/upgrade-preflight.js";
 import { getComplianceResults, runComplianceScan } from "../tools/compliance-scanner.js";
@@ -97,17 +97,22 @@ async function saveSettingsToDB(settings) {
  * Used server-side to resolve real API keys when the client sends a masked
  * or empty key. The client never holds the real secret — the server does.
  */
+function noteEndpoints(settings) {
+  try { setConfiguredEndpoints(Object.values(settings?.providers || {}).map((c) => c?.apiUrl).filter((u) => /^https?:\/\//i.test(u || ""))); } catch { /* best effort */ }
+  return settings;
+}
+
 export async function loadStoredLLMSettings() {
   try {
     const fromDB = await loadSettingsFromDB();
-    if (fromDB && fromDB.providers) return fromDB;
+    if (fromDB && fromDB.providers) return noteEndpoints(fromDB);
   } catch (e) {
     console.warn("[loadStoredLLMSettings] DB read failed:", e.message);
   }
   try {
     const raw = await readFile(LLM_SETTINGS_PATH, "utf8");
     const parsed = JSON.parse(raw);
-    if (parsed && parsed.providers) return parsed;
+    if (parsed && parsed.providers) return noteEndpoints(parsed);
   } catch (e) {
     console.warn("[loadStoredLLMSettings] File read failed:", e.message);
   }
@@ -196,20 +201,24 @@ export async function getActiveLLMConfig() {
  * provider config the client omitted or masked) from server-side storage.
  * A masked key looks like "****abcd" or "configured". Mutates and returns opts.
  */
-export async function resolveLLMOpts(opts = {}) {
+export async function resolveLLMOpts(opts = {}, { quiet = false } = {}) {
   const provider = opts.provider;
   if (!provider || provider === "none") return opts;
-  const keyLooksMasked = !opts.apiKey || /^\*{2,}/.test(opts.apiKey) || opts.apiKey === "configured";
-  // If the client supplied a real key and a URL, trust it as-is.
-  if (!keyLooksMasked && opts.apiUrl) return opts;
+  // The endpoint and key always come from the stored settings. A caller's own
+  // endpoint or key is ignored: otherwise anyone able to start a chat could
+  // send the stored key to a server of their choosing (OWASP API7 / LLM02).
+  const callerUrl = opts.apiUrl;
+  const callerKeyReal = !!opts.apiKey && !/^\*{2,}/.test(opts.apiKey) && opts.apiKey !== "configured" && opts.apiKey !== "hub-managed";
+  delete opts.apiUrl;
+  delete opts.apiKey;
   try {
     const stored = await loadStoredLLMSettings();
     const cfg = stored?.providers?.[provider];
     if (cfg) {
-      if (keyLooksMasked && cfg.apiKey && !/^\*{2,}/.test(cfg.apiKey) && cfg.apiKey !== "configured") {
+      if (cfg.apiKey && !/^\*{2,}/.test(cfg.apiKey) && cfg.apiKey !== "configured") {
         opts.apiKey = cfg.apiKey;
       }
-      if (!opts.apiUrl && cfg.apiUrl) opts.apiUrl = cfg.apiUrl;
+      if (cfg.apiUrl) opts.apiUrl = cfg.apiUrl;
       if (!opts.model && cfg.model) opts.model = cfg.model;
       if (provider === "azure") {
         if (!opts.azureDeployment && cfg.deployment) opts.azureDeployment = cfg.deployment;
@@ -221,6 +230,10 @@ export async function resolveLLMOpts(opts = {}) {
     }
   } catch (e) {
     console.error(`[resolveLLMOpts] Failed to resolve credentials for "${provider}":`, e.message);
+  }
+  const norm = (u) => String(u || "").trim().replace(/\/+$/, "").toLowerCase();
+  if (!quiet && ((callerUrl && norm(callerUrl) !== norm(opts.apiUrl) && !endpointConfigured(callerUrl)) || callerKeyReal)) {
+    import("./security/core.js").then((S) => S.recordEvent({ type: "ignored", severity: "warn", title: "Ignored · model endpoint or key sent with a request", detail: `Provider ${provider}: the configured endpoint and key were used` })).catch(() => {});
   }
   // If the key is still masked after resolution, clear it so resolveOpts()
   // in callLLM falls through to module-level defaults (which may have been
@@ -311,9 +324,16 @@ export async function handleLLMSettingsPost(req, res) {
     // previously configured, preserve the existing real key. The Settings GET
     // endpoint masks keys ("****abcd" / "configured") before returning them to
     // the UI, so a save round-trip always echoes masked values back.
+    const normUrl = (u) => String(u || "").trim().replace(/\/+$/, "").toLowerCase();
     for (const [name, cfg] of Object.entries(providers)) {
       const keyIsMasked = !cfg.apiKey || /^\*{2,}/.test(cfg.apiKey) || cfg.apiKey === "configured";
       if (keyIsMasked && existingProviders[name]?.apiKey && !/^\*{2,}/.test(existingProviders[name].apiKey)) {
+        // The stored key stays with the endpoint it was entered for. Moving it to
+        // a new endpoint needs the key typed again (no silent redirection).
+        const before = existingProviders[name].apiUrl;
+        if (cfg.apiUrl && before && normUrl(cfg.apiUrl) !== normUrl(before)) {
+          return json(res, 400, { error: `Re-enter the API key for "${name}" when changing its endpoint`, field: `${name}.apiKey` });
+        }
         cfg.apiKey = existingProviders[name].apiKey;
       }
     }
@@ -341,6 +361,7 @@ export async function handleLLMSettingsPost(req, res) {
       fallbackChain: body.fallbackChain || DEFAULT_LLM_SETTINGS.fallbackChain,
     };
 
+    noteEndpoints(settings);
     const savedToDB = await saveSettingsToDB(settings);
     const savedToFile = await writeFile(LLM_SETTINGS_PATH, JSON.stringify(settings, null, 2), "utf8").then(() => true).catch(() => false);
     const provCount = Object.values(settings.providers).filter(c => c.enabled || c.apiKey).length;

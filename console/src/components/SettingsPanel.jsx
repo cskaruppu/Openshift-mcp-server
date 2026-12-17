@@ -4,6 +4,7 @@ import { useViewStore } from "../store/viewStore";
 import { useThemeStore } from "../store/themeStore";
 import { showToast } from "../store/toastStore";
 import { refreshCommandCenterEnabled } from "./commandcenter/CommandCenter";
+import SecurityTab from "./SecurityTab";
 
 /* ------------------------------------------------------------------ */
 /*  Constants                                                          */
@@ -32,6 +33,7 @@ const TABS = [
   { key: "notifications", label: "Notifications" },
   { key: "flags", label: "Feature Flags" },
   { key: "privateai", label: "Private AI" },
+  { key: "security", label: "Security" },
   { key: "appearance", label: "Appearance" },
   { key: "docs", label: "Documents" },
 ];
@@ -1642,6 +1644,7 @@ export function SettingsPanel({ open, onClose }) {
       case "notifications": return <NotificationsTab />;
       case "flags": return <FeatureFlagsTab />;
       case "privateai": return <PrivateAITab />;
+      case "security": return <SecurityTab />;
       case "appearance": return <AppearanceTab theme={theme} toggleTheme={toggleTheme} />;
       case "docs": return <DocumentsTab />;
       default: return null;

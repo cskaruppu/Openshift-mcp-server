@@ -162,7 +162,40 @@ export function getSupportedProviders() {
   return ["private", "openai", "azure", "anthropic", "ollama", "none"];
 }
 
+// ---------------------------------------------------------------------------
+// Configured model endpoints only (OWASP API7 SSRF, LLM02). A model URL that
+// arrives with a request is used only when it is one the hub has configured
+// (Settings → LLM, the deployment's env, or a public provider endpoint).
+// Anything else is ignored together with the key that came with it, so the
+// stored key can never be sent to a server a caller picked.
+// ---------------------------------------------------------------------------
+const normEndpoint = (u) => String(u || "").trim().replace(/\/+$/, "").toLowerCase();
+const _envEndpoints = new Set([
+  process.env.LLM_API_URL, process.env.CHAT_DEEP_API_URL, process.env.PRIVATE_AI_LARGE_URL, process.env.PRIVATE_AI_SMALL_URL,
+  process.env.AZURE_OPENAI_ENDPOINT, "https://api.openai.com", "https://api.openai.com/v1", "https://api.anthropic.com",
+].filter(Boolean).map(normEndpoint));
+let _storedEndpoints = new Set();
+/** Called whenever the stored model settings are read or saved. */
+export function setConfiguredEndpoints(urls = []) {
+  _storedEndpoints = new Set(urls.filter(Boolean).map(normEndpoint));
+}
+export function endpointConfigured(u) {
+  const n = normEndpoint(u);
+  if (!n) return true;
+  return n === normEndpoint(DEFAULT_API_URL) || _envEndpoints.has(n) || _storedEndpoints.has(n);
+}
+function noteIgnoredEndpoint(u) {
+  let host = "";
+  try { host = new URL(u).host; } catch { host = String(u).slice(0, 60); }
+  console.warn(`[llm] Ignored a model endpoint that is not configured: ${host}`);
+  import("./security/core.js").then((S) => S.recordEvent({ type: "ignored", severity: "warn", title: "Ignored · model endpoint that is not configured", detail: `${host} — the configured endpoint and key were used instead` })).catch(() => {});
+}
+
 function resolveOpts(opts = {}) {
+  if (opts.apiUrl && !_relayUrl && !endpointConfigured(opts.apiUrl)) {
+    noteIgnoredEndpoint(opts.apiUrl);
+    opts = { ...opts, apiUrl: undefined, apiKey: undefined };
+  }
   const resolved = {
     provider: opts.provider || defaultProvider(),
     apiUrl: opts.apiUrl || DEFAULT_API_URL,
@@ -506,6 +539,16 @@ function applyTier(opts) {
   return d ? { ...opts, ...d } : opts;
 }
 
+let _airsMod = null;
+/** The Prisma AIRS module when screening is on for this process (the hub), else null. */
+async function airsFor() {
+  if (_relayUrl) return null; // agents: the hub screens the relayed call
+  try {
+    _airsMod = _airsMod || await import("./security/airs.js");
+    return _airsMod.airsActive() ? _airsMod : null;
+  } catch { return null; }
+}
+
 export async function callLLM({ messages, ...opts }) {
   opts = applyTier(opts);
   const original = messages;
@@ -518,9 +561,16 @@ export async function callLLM({ messages, ...opts }) {
   if (relayPrivate) o = { ...o, images: opts.images || o.images, conversationId: opts.conversationId, metadata: opts.metadata, userId: opts.userId };
   else if (o.provider === "private") ({ o, routed, messages } = await routePrivate(o, original, messages, opts));
   if (!relayPrivate) validateLLMConfig(o);
-  const t0 = Date.now();
   let provider = o.provider;
   let model = o.azureDeployment || o.model || null;
+  // Prisma AIRS runtime screening (hub only, when switched on in Settings → Security).
+  const airs = await airsFor();
+  const screenMeta = { model, user: opts.userId || null, where: opts.agentId ? `Agent ${opts.agentId}` : "" };
+  if (airs) {
+    const v = await airs.screenPrompt(messages, screenMeta);
+    if (v.block) return { text: v.notice, toolCalls: [], blocked: true, servedModel: null, tier: opts.tier || "default" };
+  }
+  const t0 = Date.now();
   try {
     let result;
     if (_relayUrl) {
@@ -533,6 +583,10 @@ export async function callLLM({ messages, ...opts }) {
     // Usage lives inside the provider's raw body, not beside it.
     _recordTelemetry({ provider, model, durationMs: Date.now() - t0, success: true, usage: normaliseUsage(result?.raw), stop: normaliseStopReason(result?.raw), conversationId: opts.conversationId, agentId: opts.agentId, agentVersion: opts.agentVersion });
     if (routed) completePrivate(routed, { ms: Date.now() - t0, ok: true, usage: normaliseUsage(result?.raw), toolCalls: result?.toolCalls, text: result?.text });
+    if (airs && result?.text) {
+      const v = await airs.screenResponse(messages, result.text, screenMeta);
+      if (v.block) result = { ...result, text: v.notice, toolCalls: [], blocked: true };
+    }
     if (result && typeof result === "object" && !result.servedModel) { result.servedModel = model; result.tier = opts.tier || "default"; }
     return result;
   } catch (err) {
@@ -559,6 +613,15 @@ export async function callLLMStream({ messages, onDelta, onToolCall, ...opts }) 
   if (relayPrivate) o = { ...o, images: opts.images || o.images, conversationId: opts.conversationId, metadata: opts.metadata, userId: opts.userId };
   else if (o.provider === "private") ({ o, routed, messages } = await routePrivate(o, original, messages, opts));
   if (!relayPrivate) validateLLMConfig(o);
+  const airs = await airsFor();
+  const screenMeta = { model: o.azureDeployment || o.model || null, user: opts.userId || null, where: opts.agentId ? `Agent ${opts.agentId}` : "" };
+  if (airs) {
+    const v = await airs.screenPrompt(messages, screenMeta);
+    if (v.block) {
+      if (onDelta) onDelta(v.notice);
+      return { text: v.notice, toolCalls: [], blocked: true, servedModel: null, tier: opts.tier || "default" };
+    }
+  }
   const t0 = Date.now();
   let firstTokenMs = null;
   const hooks = { onDelta: onDelta ? (d) => { if (firstTokenMs == null) firstTokenMs = Date.now() - t0; return onDelta(d); } : onDelta, onToolCall };
@@ -576,6 +639,15 @@ export async function callLLMStream({ messages, onDelta, onToolCall, ...opts }) 
     else result = { text: "", toolCalls: [] };
     _recordTelemetry({ provider, model, durationMs: Date.now() - t0, success: true, usage: normaliseUsage(result?.raw), stop: normaliseStopReason(result?.raw), conversationId: opts.conversationId, agentId: opts.agentId, agentVersion: opts.agentVersion, streaming: true });
     if (routed) completePrivate(routed, { ms: Date.now() - t0, ok: true, usage: normaliseUsage(result?.raw), firstTokenMs, toolCalls: result?.toolCalls, text: result?.text });
+    if (airs && result?.text) {
+      // The text has already streamed; in Block mode the answer's tool calls are
+      // dropped (nothing runs on its say-so) and a notice closes the answer.
+      const v = await airs.screenResponse(messages, result.text, screenMeta);
+      if (v.block) {
+        if (onDelta) onDelta(`\n\n${v.notice}`);
+        result = { ...result, toolCalls: [], blocked: true };
+      }
+    }
     if (result && typeof result === "object" && !result.servedModel) { result.servedModel = model; result.tier = opts.tier || "default"; }
     return result;
   } catch (err) {

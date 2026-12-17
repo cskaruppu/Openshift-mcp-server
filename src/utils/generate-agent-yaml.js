@@ -28,6 +28,12 @@ const APP_LABEL = "agentic-ai-agent";
  * @param {string} hubApiToken   - Hub API token for spoke auth
  * @returns {string} The YAML manifest as a string
  */
+/** Namespace and CLI the install file uses for a platform. */
+export function agentInstallTarget(platform) {
+  const p = PLATFORMS[platform] || PLATFORMS.k8s;
+  return { ns: p.ns, cli: p.cli };
+}
+
 export function generateAgentYAML(platform, clusterName, apiUrl, allowActions, hubServerUrl, hubApiToken) {
   const p = PLATFORMS[platform] || PLATFORMS.k8s;
   const ns = p.ns;

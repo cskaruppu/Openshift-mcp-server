@@ -141,22 +141,11 @@ export function hooksAfterReturn(src, afterName) {
 }
 
 /**
- * Known, unfixed, and deliberately not hidden.
- *
- * ConnectClusterModal has the same defect this check was written for:
- * `if (!open) return null` at the top, another useCallback further down. It is
- * mounted permanently and toggled by its `open` prop, so the hook count changes
- * every time the modal opens — and there is a componentDidCatch named after
- * this very component a few lines above it, which reads like it has already
- * crashed once and been wrapped rather than fixed.
- *
- * ClusterPickerView.jsx is protected by CLAUDE.md, so this is recorded here
- * instead of being quietly repaired. Remove the entry when it is fixed; the
- * check will keep it honest.
+ * Known offences, by "file:line — message". Empty: ConnectClusterModal's
+ * copyCurl (a useCallback after `if (!open) return null`) is now a plain
+ * function. Add an entry here only for a defect you are not allowed to fix.
  */
-const KNOWN = new Set([
-  "console/src/views/ClusterPickerView.jsx:606 — ConnectClusterModal() calls useCallback() after returning at line 583",
-]);
+const KNOWN = new Set([]);
 
 test("no React hook is called after an early return", () => {
   const offences = [];

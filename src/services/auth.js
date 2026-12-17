@@ -11,6 +11,7 @@
 import { randomBytes, createHash, timingSafeEqual, scryptSync } from "node:crypto";
 import { cacheGet, cacheSet } from "../utils/cache.js";
 import { query as dbQuery } from "../utils/db.js";
+import * as SEC from "./security/core.js";
 
 const SESSION_TTL = parseInt(process.env.SESSION_TTL || "86400", 10); // 24 hours
 const PASSWORD_MAX_AGE_DAYS = parseInt(process.env.PASSWORD_MAX_AGE_DAYS || "90", 10);
@@ -334,13 +335,65 @@ export function checkPermission(req, permission) {
   if (AUTH_MODE === "none") return true;
   // The shared API token is the deployment's admin credential (a token login
   // with it already becomes "admin"); a bearer call with it is the same holder.
-  if (req.user?.method === "token" && req.user?.name === "api-client") return true;
+  if ((req.user?.method === "token" || req.user?.method === "hub-credential") && req.user?.name === "api-client") return true;
   const username = req.user?.name || "anonymous";
   return hasPermission(username, permission);
 }
 
 export function getRoles() {
   return ROLES;
+}
+
+// Admin-only routes and agent-only routes, checked once, right after login.
+const MANAGE_ROUTES = [
+  ["POST", /^\/api\/agent\/(push-rbac-update|rollout-restart)$/],
+  ["POST", /^\/api\/agent\/[^/]+\/(reconnect|rbac-sync|redeploy)$/],
+  ["DELETE", /^\/api\/agent\/[^/]+$/],
+  ["GET", /^\/api\/agent\/yaml-cmd\/[^/]+$/],
+  ["GET", /^\/api\/spoke\/(join-token|join-config)$/],
+  ["*", /^\/api\/security\/(?!credential\/)/],
+];
+// Approving or rolling back a change is an Operator's or Admin's call, never a Viewer's.
+const WRITE_ROUTES = [
+  ["POST", /^\/api\/plans\/[^/]+\/(approve|rollback)$/],
+  ["PATCH", /^\/api\/plans\/[^/]+\/steps\/[^/]+$/],
+  ["POST", /^\/api\/intelligence\/incident-sessions\/[\w-]+\/(approve|reject|dry-run|replan)$/],
+];
+const AGENT_ONLY = new Set(["/api/llm/relay", "/api/db/query", "/api/spoke/register", "/api/spoke/heartbeat"]);
+
+/**
+ * Returns null when the request may go on, else { status, error }.
+ *  - Integration settings (model keys, ServiceNow, vCenter, notifications) can
+ *    be changed or tested by an admin only: a test call can carry a stored key.
+ *  - Restart / redeploy / remove a cluster agent, and agent install commands:
+ *    admins only.
+ *  - The model relay, database relay and spoke registration are for cluster
+ *    agents (their own credential or the shared hub token), not for people.
+ * GET /api/security/* is open to any signed-in user; changes need an admin.
+ */
+export function routeGuard(req, url, opts = {}) {
+  if (AUTH_MODE === "none") return null;
+  const p = url.pathname;
+  const m = req.method;
+  if (AGENT_ONLY.has(p)) {
+    const agent = req.user?.method === "cluster-credential" || req.user?.name === "api-client";
+    if (!agent) {
+      if (!opts.quiet) SEC.recordEvent({ type: "blocked", title: `Blocked · ${p} is for cluster agents`, detail: `Signed-in user ${req.user?.name || "unknown"}`, path: p, user: req.user?.name || null, client: SEC.clientOf(req) });
+      return { status: 403, error: "This endpoint is for cluster agents only" };
+    }
+    return null;
+  }
+  const settingsWrite = p.startsWith("/api/settings/") && m !== "GET";
+  const manage = settingsWrite || MANAGE_ROUTES.some(([meth, re]) => (meth === "*" ? m !== "GET" : meth === m) && re.test(p));
+  if (manage && !checkPermission(req, "manage")) {
+    if (!opts.quiet) SEC.recordEvent({ type: "blocked", title: `Blocked · admin action by ${req.user?.name || "unknown"}`, detail: `${m} ${p}`, path: p, user: req.user?.name || null, client: SEC.clientOf(req) });
+    return { status: 403, error: "This action needs the Admin role" };
+  }
+  if (WRITE_ROUTES.some(([meth, re]) => meth === m && re.test(p)) && !checkPermission(req, "write")) {
+    if (!opts.quiet) SEC.recordEvent({ type: "blocked", title: `Blocked · approval by ${req.user?.name || "unknown"} (Viewer)`, detail: `${m} ${p}`, path: p, user: req.user?.name || null, client: SEC.clientOf(req) });
+    return { status: 403, error: "Approving or rolling back a change needs the Operator or Admin role" };
+  }
+  return null;
 }
 
 const PUBLIC_PATHS = new Set([
@@ -353,50 +406,102 @@ const STATIC_EXT = new Set([".html", ".css", ".js", ".png", ".svg", ".ico", ".js
 function isPublicPath(pathname) {
   if (PUBLIC_PATHS.has(pathname)) return true;
   if (pathname.startsWith("/assets/") || pathname === "/favicon.ico") return true;
-  if (pathname.startsWith("/api/agent/")) return true;
   const dot = pathname.lastIndexOf(".");
   if (dot > 0 && !pathname.startsWith("/api/") && STATIC_EXT.has(pathname.slice(dot))) return true;
   return false;
+}
+
+// ── /api/agent/* used to be public as a whole. It is now split three ways:
+//   • the reporting endpoints of the older agent build: Monitor first (logged,
+//     still served), Enforce from Settings → Security once nothing uses them;
+//   • install-file and credential downloads: a one-time code or an admin login;
+//   • everything else (status, scans, restart, redeploy, remove…): a login.
+export const LEGACY_AGENT_PATHS = new Set([
+  "/api/agent/register", "/api/agent/heartbeat", "/api/agent/report",
+  "/api/agent/channel", "/api/agent/channel/register-tools", "/api/agent/tool-response",
+  "/api/agent/rbac-manifest",
+]);
+export function isCodeGatedPath(pathname) {
+  return /^\/api\/agent\/yaml\/[^/]+$/.test(pathname) || /^\/api\/security\/credential\/[^/]+$/.test(pathname);
+}
+// A cluster's own credential opens only what an agent needs from its hub.
+const AGENT_SCOPE = new Set(["/api/spoke/register", "/api/spoke/heartbeat", "/api/llm/relay", "/api/db/query", ...LEGACY_AGENT_PATHS]);
+export const inAgentScope = (pathname) => AGENT_SCOPE.has(pathname);
+
+/** "public" | "code" | "legacy" | "login" — used by the request gate and the self-check. */
+export function classifyPath(pathname) {
+  if (isPublicPath(pathname) || pathname === "/") return "public";
+  if (isCodeGatedPath(pathname)) return "code";
+  if (LEGACY_AGENT_PATHS.has(pathname)) return "legacy";
+  return "login";
 }
 
 export function getAuthMode() {
   return AUTH_MODE;
 }
 
-export async function authMiddleware(req, res, url) {
-  if (AUTH_MODE === "none") return true;
-  if (isPublicPath(url.pathname)) return true;
-  if (url.pathname === "/") return true;
-
+/** Who is calling: a session, the shared token, a cluster credential, or an OpenShift user. */
+async function identify(req, res, url) {
   const sessionId = extractSessionId(req);
   if (sessionId) {
     const session = await getSession(sessionId);
-    if (session && session.expiresAt > Date.now()) {
-      req.user = session.user;
-      return true;
+    if (session && session.expiresAt > Date.now()) return session.user;
+  }
+  const authHeader = req.headers.authorization;
+  if (!authHeader) return null;
+  const provided = authHeader.replace(/^Bearer\s+/i, "").trim();
+  if (AUTH_MODE === "token" && API_TOKEN) {
+    const providedBuf = Buffer.from(provided);
+    const expectedBuf = Buffer.from(API_TOKEN);
+    if (providedBuf.length === expectedBuf.length && timingSafeEqual(providedBuf, expectedBuf)) {
+      return { name: "api-client", method: "token" };
     }
   }
+  if (!SEC.IS_HUB) {
+    // On an agent, the hub presents this agent's own hub credential.
+    const own = process.env.HUB_API_TOKEN || "";
+    if (own.length >= 16) {
+      const a = Buffer.from(provided), w = Buffer.from(own);
+      if (a.length === w.length && timingSafeEqual(a, w)) return { name: "api-client", method: "hub-credential" };
+    }
+  }
+  if (provided.startsWith(SEC.CREDENTIAL_PREFIX)) {
+    const c = SEC.verifyCredential(provided);
+    if (!c) return null;
+    if (!AGENT_SCOPE.has(url.pathname)) {
+      SEC.recordEvent({ type: "blocked", title: "Cluster credential used outside agent scope", detail: `${c.cluster} → ${req.method} ${url.pathname}`, cluster: c.cluster, path: url.pathname, client: SEC.clientOf(req) });
+      sendJson(res, 403, { error: "A cluster credential can only be used for agent calls to the hub" });
+      return "refused";
+    }
+    return { name: `cluster:${c.cluster}`, method: "cluster-credential", cluster: c.cluster, gen: c.gen };
+  }
+  if (authHeader.startsWith("Bearer ")) {
+    const user = await validateOAuthToken(provided);
+    if (user) return user;
+  }
+  return null;
+}
 
-  // Check Authorization header (for API/MCP clients)
-  const authHeader = req.headers.authorization;
-  if (authHeader) {
-    if (AUTH_MODE === "token" && API_TOKEN) {
-      const provided = authHeader.replace(/^Bearer\s+/i, "");
-      const providedBuf = Buffer.from(provided);
-      const expectedBuf = Buffer.from(API_TOKEN);
-      if (providedBuf.length === expectedBuf.length && timingSafeEqual(providedBuf, expectedBuf)) {
-        req.user = { name: "api-client", method: "token" };
-        return true;
-      }
-    }
-    if (authHeader.startsWith("Bearer ")) {
-      const token = authHeader.slice(7);
-      const user = await validateOAuthToken(token);
-      if (user) {
-        req.user = user;
-        return true;
-      }
-    }
+export async function authMiddleware(req, res, url) {
+  if (AUTH_MODE === "none") return true;
+  const kind = classifyPath(url.pathname);
+  if (kind === "public") return true;
+
+  const who = await identify(req, res, url);
+  if (who === "refused") return false;
+  if (who) {
+    req.user = who;
+    return true;
+  }
+
+  // Install files and credentials: the route checks the one-time code itself.
+  if (kind === "code") return true;
+  if (kind === "legacy") {
+    SEC.noteLegacyUnauthenticated(url.pathname, SEC.clientOf(req));
+    if (SEC.legacyMode() !== "enforce") return true;
+  } else if (url.pathname.startsWith("/api/") && req.headers["sec-fetch-site"] !== "same-origin") {
+    // Not the console's own page (which signs in first): worth a security event.
+    SEC.recordEvent({ type: "blocked", title: `Blocked · ${req.method} ${url.pathname.replace(/\/[^/]{24,}$/, "/…")} without login`, path: url.pathname, client: SEC.clientOf(req) });
   }
 
   // Unauthenticated

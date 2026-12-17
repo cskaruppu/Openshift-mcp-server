@@ -58,7 +58,8 @@ import { registerProvisioningTools } from "./tools/provisioning.js";
 import { registerPreflightTools } from "./tools/upgrade-preflight.js";
 import { registerAppChangeWatcherTools, scanForChanges, getChangeLog, getWatchedNamespaces, getBaselines, discoverAppNamespaces, autoDiscoverAndWatch, scanGitOpsDrift, getChangeTimeline, getTimelineStats, addNamespaces, removeNamespaces, initNamespaceBaselines, acknowledgeChange, agreeChange, dismissChange, getWorkloadsByNamespace, getTrackedWorkloadCount, rehydrateTrackedNamespaces, initTrackedNamespaces, getChangeHistory, getLastScanTime, getLastChangeTime, getHealthStreak, analyzeChangeImpact, bulkAction, getWorkloadTimeline, scanConfigChanges, scoreNamespaceRecommendations, generateRiskExplanation, detectChangeCorrelations } from "./tools/app-change-watcher.js";
 import { registerImageVulnScannerTools, runImageScan, getScanResults, getScanHistory, getComplianceCache, getImageAgeCache, detectScanSources } from "./tools/image-vulnerability-scanner.js";
-import { authMiddleware, registerAuthRoutes, handleTokenLogin, handleUserManagement, getAuthMode, loadUserRoles, getUserRole, setUserRole, getAllUserRoles, checkPermission, getRoles, getUserNamespaces, canAccessNamespace, filterByNamespace, createUser, listUsers, changePassword } from "./services/auth.js";
+import { authMiddleware, registerAuthRoutes, handleTokenLogin, handleUserManagement, getAuthMode, loadUserRoles, getUserRole, setUserRole, getAllUserRoles, checkPermission, getRoles, getUserNamespaces, canAccessNamespace, filterByNamespace, createUser, listUsers, changePassword, routeGuard } from "./services/auth.js";
+import * as SEC from "./services/security/core.js";
 import { runRCA, runNamespaceRCA, getActiveInvestigations, getRCAHistory } from "./tools/rca-engine.js";
 import { getNetworkTopology, getClusterTopology, getExposedServices, getUnprotectedNamespaces } from "./tools/network-topology.js";
 import { getNamespaceTopology } from "./tools/namespace-topology.js";
@@ -394,6 +395,14 @@ const MCP_MODE = (process.env.MCP_MODE || "hub").toLowerCase(); // hub | spoke |
 // "local-cluster" pattern). Requests with ?cluster=local are routed to it
 // through the same spoke pipeline as every other cluster when registered.
 const HUB_AGENT_CLUSTER = process.env.HUB_AGENT_CLUSTER || "hub-cluster";
+// Clusters the hub knows (connected agents plus the hub's own agent), for
+// Settings → Security and its hourly self-check.
+function securityKnownClusters() {
+  const out = new Map();
+  for (const [k, a] of _connectedAgents) out.set(String(k).toLowerCase(), { name: a.clusterName || k, platform: a.platform || null, status: a.status || null, lastHeartbeat: a.lastHeartbeat || null, source: a.source || null, version: a.mcpVersion || a.agentVersion || null });
+  if (hasSpoke(HUB_AGENT_CLUSTER) && !out.has(HUB_AGENT_CLUSTER.toLowerCase())) out.set(HUB_AGENT_CLUSTER.toLowerCase(), { name: HUB_AGENT_CLUSTER, platform: "openshift", status: "live", source: "hub" });
+  return [...out.values()];
+}
 // AI Intelligence views worked out live by each cluster's own agent (its
 // proactive monitor and predictions). These go to that cluster, never the hub's list.
 const LIVE_INTEL_RE = /^\/api\/intelligence\/(insights|predictions|dashboard)(\/|$)/;
@@ -2219,6 +2228,13 @@ function buildDesiredRBACRules(platform, withActions = false) {
   return rules;
 }
 
+/**
+ * Model settings as sent to cluster agents: the key stays on the hub. Agents
+ * send every model call through the hub's relay, which uses the hub's own
+ * settings, so they only need to know a key exists ("hub-managed").
+ */
+const agentLLMConfig = (cfg) => SEC.agentLLMConfig(cfg);
+
 function sendJson(res, status, body) {
   res.writeHead(status, { "Content-Type": "application/json" });
   res.end(JSON.stringify(body));
@@ -3662,6 +3678,20 @@ async function startSSE() {
     await loadPolicies();
     await loadChannels();
     await initAuditLog();
+    // Platform security: per-cluster credentials, one-time codes, events, the
+    // hourly self-check and the optional Prisma AIRS screening (hub only).
+    try {
+      const SECI = await import("./services/security/core.js");
+      await SECI.initSecurity();
+      const AIRS = await import("./services/security/airs.js");
+      await AIRS.loadAirs();
+      if (MCP_MODE !== "spoke") {
+        const SC = await import("./services/security/self-check.js");
+        SC.scheduleSelfCheck({ port: PORT, knownClusters: securityKnownClusters });
+      }
+    } catch (err) {
+      console.warn("[startup] Platform security init:", err.message);
+    }
     await initQueryTracer();
     await initIncidentManager();
     await initChangeTimeline();
@@ -4403,6 +4433,27 @@ async function startSSE() {
     // Auth middleware — protect non-public routes
     const authOk = await authMiddleware(req, res, url);
     if (!authOk) return;
+
+    // Agent login on a cluster's agent (Off / Monitor / Enforce, set from the hub).
+    if (MCP_MODE === "spoke") {
+      const { agentAuthGate } = await import("./services/security/agent-gate.js");
+      if (!agentAuthGate(req, res, url)) return;
+    }
+    // Admin-only and agent-only routes.
+    {
+      const blocked = routeGuard(req, url);
+      if (blocked) return sendJson(res, blocked.status, { error: blocked.error });
+    }
+    // Settings → Security (hub), and the code-gated credential download.
+    if (url.pathname.startsWith("/api/security/")) {
+      const { handleSecurityRoutes } = await import("./services/security/routes.js");
+      const handled = await handleSecurityRoutes(req, res, url, {
+        readJsonBody, sendJson, generateAgentYAML, checkPermission, MCP_MODE, PORT,
+        hubUrlFor: (r) => process.env.HUB_EXTERNAL_URL || process.env.HUB_SERVER_URL || `${r.headers["x-forwarded-proto"] || "https"}://${r.headers.host}`,
+        knownClusters: securityKnownClusters,
+      });
+      if (handled) return;
+    }
 
     // Attribute Automation Hub work to the agent that did it. Registered here,
     // after auth so an unauthenticated probe is not recorded as agent activity,
@@ -7921,6 +7972,10 @@ async function startSSE() {
       const body = await readJsonBody(req);
       const { clusterName, spokeUrl, platform, version } = body;
       if (!clusterName || !spokeUrl) return sendJson(res, 400, { error: "clusterName and spokeUrl required" });
+      // A cluster's own credential registers that cluster only.
+      const bindErr = SEC.noteAgentCredential(req.user, clusterName);
+      if (bindErr) return sendJson(res, 403, { error: bindErr });
+      const secPolicy = SEC.onAgentReport(clusterName, body.security);
       const entry = registerSpoke(clusterName, spokeUrl, { platform, version });
       // "hub-cluster" is the management cluster's own MCP server (the ACM
       // local-cluster pattern) — it must NOT appear as a separate cluster
@@ -7928,11 +7983,11 @@ async function startSSE() {
       if (clusterName === HUB_AGENT_CLUSTER || clusterName.toLowerCase() === HUB_AGENT_CLUSTER.toLowerCase()) {
         console.log(`[spoke] Local MCP server registered: ${spokeUrl} — this cluster's data plane now served by the spoke pipeline`);
         saveHubAgentSpoke({ spokeUrl, platform }).catch(() => {});
-        const localLlmCfg = await getActiveLLMConfig().catch(() => null);
+        const localLlmCfg = agentLLMConfig(await getActiveLLMConfig().catch(() => null));
         const regHubProto = req.headers["x-forwarded-proto"] || "https";
         const regHubHost = req.headers.host || "";
         if (localLlmCfg && regHubHost) localLlmCfg.relayUrl = `${regHubProto}://${regHubHost}/api/llm/relay`;
-        return sendJson(res, 200, { ok: true, message: `Local MCP server "${clusterName}" registered`, hubVersion: "1.2.0", llmConfig: localLlmCfg });
+        return sendJson(res, 200, { ok: true, message: `Local MCP server "${clusterName}" registered`, hubVersion: "1.2.0", llmConfig: localLlmCfg, security: secPolicy });
       }
       // Also register in _connectedAgents so the cluster picker sees it
       const existingKey = findClusterKey(clusterName);
@@ -7958,18 +8013,21 @@ async function startSSE() {
       // Fetch summary from spoke so dashboard shows version/nodes/pods immediately
       fetchSpokeSummary(existingKey || clusterName, entry.spokeUrl).catch(() => {});
 
-      const regLlmCfg = await getActiveLLMConfig().catch(() => null);
+      const regLlmCfg = agentLLMConfig(await getActiveLLMConfig().catch(() => null));
       const regProto = req.headers["x-forwarded-proto"] || "https";
       const regHost = req.headers.host || "";
       if (regLlmCfg && regHost) regLlmCfg.relayUrl = `${regProto}://${regHost}/api/llm/relay`;
       const _regDbReady = await dbEnabled();
-      return sendJson(res, 200, { ok: true, message: `Spoke "${clusterName}" registered`, hubVersion: "1.2.0", llmConfig: regLlmCfg, dbRelay: _regDbReady });
+      return sendJson(res, 200, { ok: true, message: `Spoke "${clusterName}" registered`, hubVersion: "1.2.0", llmConfig: regLlmCfg, dbRelay: _regDbReady, security: secPolicy });
     }
 
     if (url.pathname === "/api/spoke/heartbeat" && req.method === "POST") {
       const body = await readJsonBody(req);
       const { clusterName, spokeUrl: hbSpokeUrl, platform: hbPlatform, ts, uptime, memMB, healthy, mcpVersion, buildHash, startedAt: spokeStartedAt } = body;
       if (!clusterName) return sendJson(res, 400, { error: "clusterName required" });
+      const hbBindErr = SEC.noteAgentCredential(req.user, clusterName);
+      if (hbBindErr) return sendJson(res, 403, { error: hbBindErr });
+      const hbSecPolicy = SEC.onAgentReport(clusterName, body.security);
       // Self-healing: re-register the spoke if the registry was lost (e.g.
       // control-plane restart) — the heartbeat carries everything needed.
       if (hbSpokeUrl && !hasSpoke(clusterName)) {
@@ -8014,14 +8072,14 @@ async function startSSE() {
         if (spokeStartedAt) agent.mcpStartedAt = spokeStartedAt;
         _connectedAgents.set(key, agent);
       }
-      const hbLlmCfg = await getActiveLLMConfig().catch(() => null);
+      const hbLlmCfg = agentLLMConfig(await getActiveLLMConfig().catch(() => null));
       const hubProto = req.headers["x-forwarded-proto"] || "https";
       const hubHost = req.headers.host || "";
       if (hbLlmCfg && hubHost) {
         hbLlmCfg.relayUrl = `${hubProto}://${hubHost}/api/llm/relay`;
       }
       const _hbDbReady = await dbEnabled();
-      return sendJson(res, 200, { ok: true, hubVersion: MCP_VERSION, llmConfig: hbLlmCfg, dbRelay: _hbDbReady });
+      return sendJson(res, 200, { ok: true, hubVersion: MCP_VERSION, llmConfig: hbLlmCfg, dbRelay: _hbDbReady, security: hbSecPolicy });
     }
 
     // LLM relay — spoke pods route LLM calls through the hub so they don't
@@ -8031,18 +8089,27 @@ async function startSSE() {
       console.log(`[llm-relay] Request received: provider=${body?.provider || "?"}, messages=${body?.messages?.length ?? 0}`);
       if (!body || !body.messages) return sendJson(res, 400, { error: "messages required" });
       try {
+        // The model endpoint and key always come from the hub's own settings.
+        // Whatever an agent sends for them is ignored (older agents still send
+        // the values the hub gave them; anything else is recorded).
+        const relayOpts = { provider: body.provider, model: body.model, azureDeployment: body.azureDeployment, azureApiVersion: body.azureApiVersion };
+        const { resolveLLMOpts } = await import("./services/dashboard-api.js");
+        await resolveLLMOpts(relayOpts);
+        if (body.apiUrl && relayOpts.apiUrl && String(body.apiUrl).replace(/\/+$/, "") !== String(relayOpts.apiUrl).replace(/\/+$/, "")) {
+          SEC.recordEvent({ type: "ignored", title: "Ignored · model address sent to the relay", detail: `${req.user?.cluster || req.user?.name || "caller"} asked for another endpoint; the hub's own setting was used`, cluster: req.user?.cluster || null, path: url.pathname });
+        }
         const result = await callLLM({
           messages: body.messages,
-          provider: body.provider,
-          apiUrl: body.apiUrl,
-          apiKey: body.apiKey,
-          model: body.model,
+          provider: relayOpts.provider,
+          apiUrl: relayOpts.apiUrl,
+          apiKey: relayOpts.apiKey,
+          model: relayOpts.model,
           maxTokens: body.maxTokens || 2000,
           temperature: body.temperature ?? 0.3,
           system: body.system || null,
           tools: body.tools || null,
-          azureDeployment: body.azureDeployment,
-          azureApiVersion: body.azureApiVersion,
+          azureDeployment: relayOpts.azureDeployment,
+          azureApiVersion: relayOpts.azureApiVersion,
           // Private AI from an agent: the hub routes it (its models, its records).
           ...(Array.isArray(body.images) && body.images.length ? { images: body.images } : {}),
           ...(body.conversationId ? { conversationId: body.conversationId } : {}),
@@ -8064,6 +8131,20 @@ async function startSSE() {
       if (MCP_MODE === "spoke") return sendJson(res, 403, { error: "relay not available on spoke" });
       const body = await readJsonBody(req);
       if (!body || !body.text) return sendJson(res, 400, { error: "text required" });
+      {
+        // Agents may use the relay for their records, never for the hub's
+        // security records (credential key, codes, settings). Reads of other
+        // sensitive tables are recorded, not refused, so no agent feature breaks.
+        const qText = String(body.text);
+        const qParams = Array.isArray(body.params) ? body.params : [];
+        const who = req.user?.cluster || req.user?.name || "unknown";
+        if (qParams.some((x) => typeof x === "string" && x.startsWith("security.")) || /['"]security\.[a-z-]+['"]/i.test(qText)) {
+          SEC.recordEvent({ type: "blocked", severity: "critical", title: "Blocked · database relay asked for security records", detail: `Caller ${who}`, cluster: req.user?.cluster || null, path: url.pathname, client: SEC.clientOf(req) });
+          return sendJson(res, 403, { error: "Security records are not available through the database relay" });
+        }
+        const sensitive = /\b(cluster_credentials|users)\b/i.test(qText) ? (qText.match(/\b(cluster_credentials|users)\b/i)[1]) : qParams.includes("llm_settings") ? "llm_settings" : null;
+        if (sensitive) SEC.recordEvent({ type: "logged", severity: "info", title: `Logged · agent read a sensitive table`, detail: `${who} · ${sensitive} via database relay · allowed`, cluster: req.user?.cluster || null, path: url.pathname });
+      }
       try {
         const result = await dbQuery(body.text, body.params || []);
         if (!result) return sendJson(res, 503, { error: "database unavailable" });
@@ -8078,24 +8159,35 @@ async function startSSE() {
       return sendJson(res, 200, { spokes: getSpokeStatus() });
     }
 
+    // The hub token is no longer handed out: each cluster gets its own
+    // credential (POST /api/security/install, or Settings → Security).
     if (url.pathname === "/api/spoke/join-token" && req.method === "GET") {
-      return sendJson(res, 200, { token: process.env.MCP_API_TOKEN || "" });
+      return sendJson(res, 200, { token: "", perCluster: true, message: "The hub token is no longer handed out. Connect New Cluster creates a credential for that cluster only." });
     }
 
     if (url.pathname === "/api/spoke/join-config" && req.method === "GET") {
       const platform = url.searchParams.get("platform") || "openshift";
       const clusterName = url.searchParams.get("clusterName") || "<cluster-name>";
-      const hubToken = process.env.MCP_API_TOKEN || "";
       const hubHost = req.headers.host || "hub.example.com";
       const hubProto = req.headers["x-forwarded-proto"] || "https";
       const hubUrl = `${hubProto}://${hubHost}`;
+      // A credential for this cluster only, fetched on the cluster with a one-time code.
+      let hubToken = "";
+      let hubTokenArg = "<cluster-credential>";
+      if (clusterName !== "<cluster-name>") {
+        try {
+          hubToken = SEC.issueCredential(clusterName, req.user?.name || null);
+          const oneTime = SEC.createCode({ kind: "credential", cluster: clusterName, by: req.user?.name || null });
+          hubTokenArg = `"$(curl -fsSL '${hubUrl}/api/security/credential/${encodeURIComponent(clusterName)}?code=${oneTime.code}')"`;
+        } catch { /* no key store yet: leave the placeholder */ }
+      }
       const image = process.env.MCP_IMAGE || "quay.io/karuppucs/openshift-mcp-server:latest";
       const spokeNs = platform === "openshift" ? "openshift-mcp" : "tcs-agentic-system";
 
       const command = [
         "./deploy/mcp/deploy.sh",
         `--hub-url ${hubUrl}`,
-        `--hub-token ${hubToken || "<hub-token>"}`,
+        `--hub-token ${hubTokenArg}`,
         `--cluster-name ${clusterName}`,
         `--platform ${platform}`,
         ...(platform === "openshift" ? ["--tls-skip"] : []),
@@ -8287,10 +8379,22 @@ spec:
     // -----------------------------------------------------------------------
     // Agent API — receives reports from remote TCS agents on clusters
     // -----------------------------------------------------------------------
+    // Legacy agent endpoints accept unauthenticated callers (older lightweight
+    // agents). They may never overwrite a cluster that a signed-in agent owns.
+    const legacyRefuse = (name) => {
+      if (req.user || !name) return false;
+      const key = findClusterKey(String(name));
+      const owned = hasSpoke(String(name)) || (key && _connectedAgents.get(key)?.source === "spoke");
+      if (!owned) return false;
+      SEC.recordEvent({ type: "blocked", severity: "warn", title: "Blocked · unsigned report for a managed cluster", detail: `${url.pathname} claimed ${name} without a credential`, cluster: String(name), path: url.pathname, client: SEC.clientOf(req) });
+      sendJson(res, 401, { error: "This cluster is managed by a signed-in agent. Unsigned reports are refused." });
+      return true;
+    };
     if (url.pathname === "/api/agent/register" && req.method === "POST") {
       const body = await readJsonBody(req);
       const { clusterName, platform, agentVersion, agentType, capabilities, apiUrl: agentApiUrl, actionsEnabled } = body;
       if (!clusterName) return sendJson(res, 400, { error: "clusterName required" });
+      if (legacyRefuse(clusterName)) return;
 
       // Merge with existing entry: match by exact name, case-insensitive name, or API URL
       const existingKey = findClusterKey(clusterName, agentApiUrl);
@@ -8330,6 +8434,7 @@ spec:
       const body = await readJsonBody(req);
       const { clusterName, seq, ts, uptime, memMB, healthy, lastReportAge, mcpVersion, buildHash, startedAt: agentStartedAt } = body;
       if (!clusterName) return sendJson(res, 400, { error: "clusterName required" });
+      if (legacyRefuse(clusterName)) return;
       const key = findClusterKey(clusterName) || clusterName;
       const agent = _connectedAgents.get(key);
       if (agent) {
@@ -8351,6 +8456,7 @@ spec:
       const body = await readJsonBody(req);
       const { clusterName, platform, report } = body;
       if (!clusterName || !report) return sendJson(res, 400, { error: "clusterName and report required" });
+      if (legacyRefuse(clusterName)) return;
 
       // Find existing entry by name (case-insensitive) to avoid duplicates
       const existingKey = findClusterKey(clusterName);
@@ -8550,9 +8656,28 @@ spec:
         const agent = _connectedAgents.get(clusterName);
         const proto = req.headers["x-forwarded-proto"] || "https";
         const hubUrl = process.env.HUB_EXTERNAL_URL || process.env.HUB_SERVER_URL || `${proto}://${req.headers.host}`;
-        const platform = url.searchParams.get("platform") || agent?.platform || "openshift";
-        const hubToken = process.env.MCP_API_TOKEN || "";
-        const yaml = generateAgentYAML(platform, agent?.clusterName || clusterName, agent?.apiUrl || "", !!agent?.actionsEnabled, hubUrl, hubToken);
+        // A one-time code (from Connect New Cluster) or an admin login. The file
+        // carries a credential for this cluster only — never the hub token.
+        const code = url.searchParams.get("code");
+        let grant = null;
+        if (code) {
+          const client = SEC.clientOf(req);
+          if (SEC.codeAttemptsBlocked(client)) return sendJson(res, 429, { error: "Too many wrong codes; try again in 10 minutes" });
+          grant = SEC.consumeCode(code, "join", rawName, client);
+          if (!grant) {
+            SEC.recordEvent({ type: "blocked", title: "Blocked · install file with a wrong or used code", detail: `cluster ${rawName}`, path: url.pathname, client });
+            return sendJson(res, 401, { error: "This code is wrong, expired or already used. Create a new one in Connect New Cluster." });
+          }
+        } else if (getAuthMode() !== "none" && !(req.user && checkPermission(req, "manage"))) {
+          const selfProbe = req.headers["x-tcs-self-check"] === "1" && /^(::ffff:)?127\.0\.0\.1$|^::1$/.test(req.socket?.remoteAddress || "");
+          if (!selfProbe) SEC.recordEvent({ type: "blocked", title: "Blocked · install file requested without a code", path: url.pathname, client: SEC.clientOf(req) });
+          return sendJson(res, 401, { error: "Install files need a one-time code from Connect New Cluster, or an admin login" });
+        }
+        let clusterCred = "";
+        try { clusterCred = SEC.issueCredential(grant?.cluster || agent?.clusterName || clusterName, grant?.by || req.user?.name || null); }
+        catch (e) { return sendJson(res, e.status || 503, { error: e.message }); }
+        const platform = grant?.platform || url.searchParams.get("platform") || agent?.platform || "openshift";
+        const yaml = generateAgentYAML(platform, grant?.cluster || agent?.clusterName || clusterName, grant?.apiUrl || agent?.apiUrl || "", grant ? grant.allowActions : !!agent?.actionsEnabled, hubUrl, clusterCred);
         res.writeHead(200, {
           "Content-Type": "application/x-yaml",
           "Content-Disposition": `attachment; filename=agentic-ai-agent-${platform}.yaml`,
@@ -8573,11 +8698,15 @@ spec:
         const hubUrl = process.env.HUB_EXTERNAL_URL || process.env.HUB_SERVER_URL || `${proto}://${req.headers.host}`;
         const platform = url.searchParams.get("platform") || agent?.platform || "openshift";
         const cli = platform === "openshift" ? "oc" : "kubectl";
-        const hubToken = process.env.MCP_API_TOKEN || "";
-        const yaml = generateAgentYAML(platform, agent?.clusterName || clusterName, agent?.apiUrl || "", !!agent?.actionsEnabled, hubUrl, hubToken);
+        let clusterCred = "";
+        try { clusterCred = SEC.issueCredential(agent?.clusterName || clusterName, req.user?.name || null); }
+        catch (e) { return sendJson(res, e.status || 503, { error: e.message }); }
+        const yaml = generateAgentYAML(platform, agent?.clusterName || clusterName, agent?.apiUrl || "", !!agent?.actionsEnabled, hubUrl, clusterCred);
         const encodedName = encodeURIComponent(clusterName);
+        const oneTime = SEC.createCode({ kind: "join", cluster: agent?.clusterName || clusterName, platform, allowActions: !!agent?.actionsEnabled, apiUrl: agent?.apiUrl || "", by: req.user?.name || null });
         return sendJson(res, 200, {
-          curl: `curl -sL ${hubUrl}/api/agent/yaml/${encodedName} | ${cli} apply -f -`,
+          curl: `curl -fsSL "${hubUrl}/api/agent/yaml/${encodedName}?code=${oneTime.code}" | ${cli} apply -f -`,
+          codeExpiresAt: oneTime.expiresAt,
           apply: `${cli} apply -f agentic-ai-agent-${platform}.yaml`,
           yaml,
         });

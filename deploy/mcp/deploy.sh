@@ -64,6 +64,7 @@ set -euo pipefail
 # ---------------------------------------------------------------------------
 HUB_URL=""
 HUB_TOKEN=""
+HUB_TOKEN_EXPLICIT=false
 HUB_CONTEXT=""
 HUB_NS="openshift-mcp"
 CLUSTER_NAME=""
@@ -96,7 +97,7 @@ fi
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --hub-url)        HUB_URL="$2"; shift 2 ;;
-    --hub-token)      HUB_TOKEN="$2"; shift 2 ;;
+    --hub-token)      HUB_TOKEN="$2"; HUB_TOKEN_EXPLICIT=true; shift 2 ;;
     --hub-context)    HUB_CONTEXT="$2"; shift 2 ;;
     --hub-namespace)  HUB_NS="$2"; shift 2 ;;
     --cluster-name)   CLUSTER_NAME="$2"; shift 2 ;;
@@ -599,6 +600,14 @@ EOF
 
 # 3. ConfigMap + Secrets
 next "Creating ConfigMap and Secrets..."
+
+# A cluster moved to its own credential (Settings → Security → Cluster trust)
+# keeps it when this script is re-run. Only an explicit --hub-token replaces it.
+EXISTING_HUB_TOKEN=$($CLI get secret agentic-ai-agent-secrets -n "$NS" -o jsonpath='{.data.HUB_API_TOKEN}' 2>/dev/null | base64 -d 2>/dev/null || echo "")
+if [ "$HUB_TOKEN_EXPLICIT" != "true" ] && [ "${EXISTING_HUB_TOKEN#tcsc_}" != "$EXISTING_HUB_TOKEN" ]; then
+  HUB_TOKEN="$EXISTING_HUB_TOKEN"
+  echo "  ✓ Keeping this cluster's own hub credential (pass --hub-token to replace it)"
+fi
 
 # Egress proxy for LLM calls (Azure/OpenAI/Anthropic). The agent runs the
 # chat pipeline, so it needs the SAME egress path to the LLM provider as the

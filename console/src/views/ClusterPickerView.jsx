@@ -416,9 +416,37 @@ function ConnectClusterModal({ open, onClose, onConnected, editCluster }) {
   const isEdit = !!editCluster;
   const fileRef = useRef(null);
 
+  // The install file carries a credential for this cluster alone, and the
+  // one-liner a single-use code; the hub token is never handed to the browser.
+  const [install, setInstall] = useState(null); // { code, expiresAt } | { error }
+  const [nowTick, setNowTick] = useState(Date.now());
+  const requestInstall = useCallback(async () => {
+    if (!name.trim() || !platform) return;
+    try {
+      const r = await fetch("/api/security/install", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ clusterName: name.trim(), platform, allowActions, apiUrl: apiUrl || "" }),
+      });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(r.status === 403 ? "Only an admin can create install codes. Ask an admin to connect this cluster." : (d.error || `HTTP ${r.status}`));
+      setHubToken(d.credential || "");
+      setInstall({ code: d.code, expiresAt: d.expiresAt });
+    } catch (e) {
+      setHubToken("");
+      setInstall({ error: e.message });
+    }
+  }, [name, platform, allowActions, apiUrl]);
   useEffect(() => {
-    fetch("/api/spoke/join-token").then(r => r.json()).then(d => setHubToken(d.token || "")).catch(() => {});
-  }, []);
+    if (step === "yaml") requestInstall();
+    else setInstall(null);
+  }, [step]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    if (step !== "yaml" || !install?.expiresAt) return undefined;
+    const t = setInterval(() => setNowTick(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, [step, install?.expiresAt]);
+  const codeLeft = install?.expiresAt ? Math.max(0, Math.floor((Date.parse(install.expiresAt) - nowTick) / 1000)) : 0;
 
   useEffect(() => {
     if (step !== "yaml" || !name.trim()) { setAgentStatus(null); return; }
@@ -549,7 +577,7 @@ function ConnectClusterModal({ open, onClose, onConnected, editCluster }) {
       if (!res.ok) throw new Error(data.error || "Failed to register cluster");
 
       if (isHubTokenMode) {
-        setStatus({ type: "ok", msg: "Cluster registered! Deploy the agent YAML below — the hub token is pre-configured." });
+        setStatus({ type: "ok", msg: "Cluster registered! Run the command below on the cluster: it installs the agent with a credential made for this cluster only." });
       } else if (data.connectionTest?.ok) {
         setStatus({ type: "ok", msg: "Cluster registered and API reachable! Deploy the agent YAML to enable real-time monitoring." });
       } else {
@@ -601,14 +629,17 @@ function ConnectClusterModal({ open, onClose, onConnected, editCluster }) {
   const hubUrl = window.location.origin;
   const cliTool = PLATFORMS[platform]?.cli || "kubectl";
   const safeClusterName = (name || "cluster").replace(/[^a-zA-Z0-9_-]/g, "-").toLowerCase();
-  const curlCmd = `curl -sL ${hubUrl}/api/agent/yaml/${encodeURIComponent(safeClusterName)} | ${cliTool} apply -f -`;
+  const curlCmd = install?.code
+    ? `curl -fsSL "${hubUrl}/api/agent/yaml/${encodeURIComponent(safeClusterName)}?code=${install.code}" | ${cliTool} apply -f -`
+    : "";
 
-  const copyCurl = useCallback(() => {
+  // A plain function, not a hook: this runs after `if (!open) return null`.
+  const copyCurl = () => {
     navigator.clipboard.writeText(curlCmd).then(
       () => showToast("Command copied to clipboard", "ok"),
       () => showToast("Copy failed", "err")
     );
-  }, [curlCmd]);
+  };
 
   // Portal to document.body — the `.cluster-picker > *` rule forces
   // `position: relative; z-index: 1` on direct children, trapping this
@@ -687,22 +718,17 @@ function ConnectClusterModal({ open, onClose, onConnected, editCluster }) {
               {/* Auth tabs */}
               <div className="ccm-auth">
                 <div className="ccm-auth-tabs">
-                  <button className={"ccm-auth-tab" + (authTab === "hubtoken" ? " active" : "")} onClick={() => setAuthTab("hubtoken")}>Hub Token (Recommended)</button>
+                  <button className={"ccm-auth-tab" + (authTab === "hubtoken" ? " active" : "")} onClick={() => setAuthTab("hubtoken")}>Own Credential (Recommended)</button>
                   <button className={"ccm-auth-tab" + (authTab === "token" ? " active" : "")} onClick={() => setAuthTab("token")}>Bearer Token</button>
                   <button className={"ccm-auth-tab" + (authTab === "kubeconfig" ? " active" : "")} onClick={() => setAuthTab("kubeconfig")}>Kubeconfig</button>
                 </div>
 
                 {authTab === "hubtoken" && (
                   <div className="ccm-field">
-                    <label>Hub API Token</label>
+                    <label>Cluster credential</label>
                     <div style={{ background: "#f0fdf4", border: "1px solid #bbf7d0", borderRadius: 8, padding: "12px 16px", fontSize: 13, color: "#166534", marginBottom: 8 }}>
-                      The hub token is auto-configured in the generated YAML. Just enter the cluster name, select platform, and deploy — the spoke agent will authenticate with the hub automatically.
+                      The hub creates a credential for this cluster alone and puts it in the generated YAML. It can join this cluster and nothing else, and it can be revoked without touching other clusters. The hub token is never included.
                     </div>
-                    {hubToken && (
-                      <div style={{ fontFamily: "monospace", fontSize: 12, color: "#64748b", wordBreak: "break-all", background: "#f8fafc", padding: "8px 12px", borderRadius: 6, border: "1px solid #e2e8f0" }}>
-                        {hubToken.slice(0, 12)}{"•".repeat(20)}{hubToken.slice(-8)}
-                      </div>
-                    )}
                   </div>
                 )}
 
@@ -833,12 +859,31 @@ function ConnectClusterModal({ open, onClose, onConnected, editCluster }) {
                 <span style={{ fontSize: 16 }}>&#9889;</span>
                 <span style={{ fontWeight: 700, fontSize: 14 }}>Quick Deploy (One Command)</span>
               </div>
-              <p className="ccm-deploy-desc">Run this on the target cluster to download and apply the agent YAML in one step:</p>
-              <div className="ccm-curl-box">
-                <code>{curlCmd}</code>
-                <button className="ccm-curl-copy" onClick={copyCurl} title="Copy command">
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg>
-                </button>
+              <p className="ccm-deploy-desc">Run this on {name.trim() || "the target cluster"} (logged in with {cliTool} as cluster-admin) to download and apply the agent YAML in one step:</p>
+              {install?.error ? (
+                <div className="ccm-sec-err">{install.error}</div>
+              ) : !install?.code ? (
+                <div className="ccm-deploy-desc">Creating a one-time code…</div>
+              ) : (
+                <>
+                  <div className="ccm-curl-box">
+                    <code>{curlCmd}</code>
+                    <button className="ccm-curl-copy" onClick={copyCurl} title="Copy command" disabled={codeLeft <= 0}>
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg>
+                    </button>
+                  </div>
+                  <div className="ccm-sec-chips">
+                    <span className="ccm-sec-chip">One-time code</span>
+                    <span className={"ccm-sec-chip" + (codeLeft > 0 ? "" : " red")}>{codeLeft > 0 ? `Expires in ${Math.floor(codeLeft / 60)}:${String(codeLeft % 60).padStart(2, "0")}` : "Expired"}</span>
+                    <span className="ccm-sec-chip">{safeClusterName} only</span>
+                    <span className="ccm-sec-chip green">Hub token not included</span>
+                    <button type="button" className="ccm-sec-chip btn" onClick={requestInstall}>New code ↻</button>
+                  </div>
+                </>
+              )}
+              <div className="ccm-sec-note">
+                <span>✓</span>
+                <div>The install file carries a credential made for <b>{safeClusterName}</b> alone. It can join this cluster and nothing else, and it can be revoked without touching other clusters. The command stops working once it is used.</div>
               </div>
             </div>
 
@@ -889,7 +934,7 @@ function ConnectClusterModal({ open, onClose, onConnected, editCluster }) {
                 {agentStatus === "live" && <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="var(--ok)" strokeWidth="2.5" strokeLinecap="round"><path d="M20 6L9 17l-5-5"/></svg>}
                 {agentStatus === "polling" && <span className="ccm-tracker-spinner" />}
                 {agentStatus === "registered" && <span className="ccm-tracker-spinner" />}
-                <span>{agentDetail}</span>
+                <span>{agentDetail}{agentStatus !== "live" ? " Starts in Monitor: logs unauthenticated calls, blocks nothing." : ""}</span>
               </div>
               {agentStatus === "live" && (
                 <button className="ccm-tracker-done" onClick={onClose}>

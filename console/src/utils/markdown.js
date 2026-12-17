@@ -21,7 +21,13 @@ function inlineMd(text) {
   text = text.replace(/\[OK\]/g, '<span class="status-ok">[OK]</span>');
   text = text.replace(/\[INFO\]/g, '<span class="status-info">[INFO]</span>');
   // Links: [text](url)
-  text = text.replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+  // Model output is untrusted (a planted pod log can steer it): only http(s),
+  // mailto and same-site links survive, and quotes cannot break the attribute.
+  text = text.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (m, label, href) => {
+    const h = String(href).trim();
+    const safe = /^(https?:\/\/|mailto:|\/(?!\/)|#)/i.test(h) ? h.replace(/"/g, "&quot;").replace(/'/g, "&#39;") : "#";
+    return `<a href="${safe}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+  });
   // Bold + italic
   text = text.replace(/\*\*\*(.+?)\*\*\*/g, "<strong><em>$1</em></strong>");
   text = text.replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>");
